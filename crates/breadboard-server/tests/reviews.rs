@@ -254,16 +254,28 @@ async fn agent_reviewers_use_the_same_records_and_chat_push_path() {
     let auth = format!("Bearer {}", app.token);
     let key = project_and_issue(&base, &auth).await;
 
-    // The agent is owned by a different user than the requester. A third user
-    // is neither, so only the agent identity can authorize its outcome.
-    let owner_id = add_user_with_token(&app, 3, "agentowner", "owner-token-abcdef").await;
-    let owner_auth = "Bearer owner-token-abcdef";
-    let _other_id = add_user_with_token(&app, 4, "other", "other-token-abcdef").await;
-    let other_auth = "Bearer other-token-abcdef";
+    // The requester is a separate editor. Agents are owner-only, so the
+    // instance owner registers the agent and authorizes its outcome.
+    let requester_id = add_user_with_token(&app, 3, "requester", "requester-token-abcdef").await;
+    let requester_auth = "Bearer requester-token-abcdef";
+    let _bystander_id = add_user_with_token(&app, 4, "bystander", "bystander-token-abcdef").await;
+    let bystander_auth = "Bearer bystander-token-abcdef";
+    let project_id: i64 = sqlx::query_scalar("SELECT id FROM projects WHERE key = 'BREAD'")
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO project_shares (project_id, user_id, role, created_at) VALUES (?1, ?2, 'editor', '2026-01-01T00:00:00Z')",
+    )
+    .bind(project_id)
+    .bind(requester_id)
+    .execute(&app.db)
+    .await
+    .unwrap();
 
     let registered: Value = c
         .post(format!("{base}/api/agents/register"))
-        .header("authorization", owner_auth)
+        .header("authorization", &auth)
         .json(&json!({ "agent_name": "Zesty Rye" }))
         .send()
         .await
@@ -277,7 +289,7 @@ async fn agent_reviewers_use_the_same_records_and_chat_push_path() {
     // inferred as an agent, canonicalized, and pushed to its chat inbox.
     let created: Value = c
         .post(format!("{base}/api/issues/{key}/reviews"))
-        .header("authorization", &auth)
+        .header("authorization", requester_auth)
         .json(&json!({
             "reviewer": "Zesty Rye",
             "pr_number": 42,
@@ -291,7 +303,7 @@ async fn agent_reviewers_use_the_same_records_and_chat_push_path() {
         .unwrap();
     assert_eq!(created["reviewer_kind"], "agent");
     assert_eq!(created["reviewer"], "zesty rye");
-    assert_eq!(created["reviewer_id"], json!(owner_id));
+    assert_eq!(created["reviewer_id"], json!(1));
 
     // The agent is woken through the existing chat push inbox.
     let pushes: i64 =
@@ -322,7 +334,7 @@ async fn agent_reviewers_use_the_same_records_and_chat_push_path() {
     // The requester cannot approve their own request.
     let self_approve = c
         .patch(format!("{base}/api/reviews/{id}"))
-        .header("authorization", &auth)
+        .header("authorization", requester_auth)
         .json(&json!({ "state": "approved" }))
         .send()
         .await
@@ -332,7 +344,7 @@ async fn agent_reviewers_use_the_same_records_and_chat_push_path() {
     // A different agent name does not authorize the outcome.
     let wrong = c
         .patch(format!("{base}/api/reviews/{id}"))
-        .header("authorization", other_auth)
+        .header("authorization", bystander_auth)
         .json(&json!({ "state": "approved", "agent_name": "Snazzy Bagel" }))
         .send()
         .await
@@ -342,7 +354,7 @@ async fn agent_reviewers_use_the_same_records_and_chat_push_path() {
     // The named agent, written hyphenated, can approve.
     let ok: Value = c
         .patch(format!("{base}/api/reviews/{id}"))
-        .header("authorization", other_auth)
+        .header("authorization", &auth)
         .json(&json!({ "state": "approved", "agent_name": "zesty-rye" }))
         .send()
         .await

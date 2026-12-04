@@ -466,19 +466,6 @@ async fn claim_security_and_resolution() {
     let other_auth = format!("Bearer {other_token}");
 
     ensure_project(&c, &base, &auth).await;
-    // Claim security is about two users who can both reach the project.
-    let project_id: i64 = sqlx::query_scalar("SELECT id FROM projects WHERE key = 'AGENT'")
-        .fetch_one(&app.db)
-        .await
-        .unwrap();
-    sqlx::query(
-        "INSERT INTO project_shares (project_id, user_id, role, created_at) VALUES (?1, ?2, 'editor', '2026-01-01T00:00:00Z')",
-    )
-    .bind(project_id)
-    .bind(other_id)
-    .execute(&app.db)
-    .await
-    .unwrap();
     let created = create_issue(&c, &base, &auth, "guarded work").await;
     let key = created["key"].as_str().unwrap().to_string();
 
@@ -523,7 +510,8 @@ async fn claim_security_and_resolution() {
         .unwrap();
     assert_eq!(mismatch.status(), 409);
 
-    // Another user cannot heartbeat, release by id, or steal the claim.
+    // Claims and agent state are instance-owner only; another user is refused
+    // before the claim handler can inspect the issue.
     let other_put = c
         .put(format!("{base}/api/issues/{key}/claim"))
         .header("authorization", &other_auth)
@@ -531,7 +519,7 @@ async fn claim_security_and_resolution() {
         .send()
         .await
         .unwrap();
-    assert_eq!(other_put.status(), 404);
+    assert_eq!(other_put.status(), 403);
     let other_release = c
         .delete(format!("{base}/api/claims/{claim_id}"))
         .header("authorization", &other_auth)
@@ -546,7 +534,7 @@ async fn claim_security_and_resolution() {
         .send()
         .await
         .unwrap();
-    assert_eq!(other_claim.status(), 409);
+    assert_eq!(other_claim.status(), 403);
 
     // An agent that queued an intent and then took the work ends up with one
     // claim, and heartbeat/release by key keep working without ?agent=.

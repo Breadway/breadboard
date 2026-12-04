@@ -6,11 +6,12 @@
 //! - **Local dev**: `POST /auth/dev-login` when `BREADBOARD_DEV_LOGIN=1`, so the
 //!   API is testable without a registered OAuth app. Never enable in production.
 
-use axum::extract::{FromRef, FromRequestParts, Query, State};
+use axum::extract::{FromRef, FromRequestParts, Query, Request, State};
 use axum::http::request::Parts;
-use axum::http::{header, StatusCode};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::middleware::Next;
 use axum::response::{IntoResponse, Redirect, Response};
-use axum::{Json, RequestPartsExt};
+use axum::Json;
 use axum_extra::extract::cookie::{Cookie, CookieJar, SameSite};
 use breadboard_core::{GitProvider, User};
 use chrono::{Duration, Utc};
@@ -79,54 +80,114 @@ where
 
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
         let app = AppState::from_ref(state);
+        Ok(AuthUser(authenticate(&app, &parts.headers).await?))
+    }
+}
 
-        // 1. Bearer token (CLI/TUI).
-        if let Some(value) = parts.headers.get(header::AUTHORIZATION) {
-            if let Some(token) = value.to_str().ok().and_then(|v| v.strip_prefix("Bearer ")) {
-                let hash = sha256_hex(token.trim());
-                let user_id: Option<i64> =
-                    sqlx::query_scalar("SELECT user_id FROM api_tokens WHERE token_hash = ?1")
-                        .bind(&hash)
-                        .fetch_optional(&app.db)
-                        .await?;
-                if let Some(uid) = user_id {
-                    sqlx::query("UPDATE api_tokens SET last_used = ?2 WHERE token_hash = ?1")
-                        .bind(&hash)
-                        .bind(Utc::now().to_rfc3339())
-                        .execute(&app.db)
-                        .await
-                        .ok();
-                    return Ok(AuthUser(store::get_user(&app.db, uid).await?));
-                }
-                return Err(AppError::Unauthorized);
-            }
-        }
-
-        // 2. Session cookie (web).
-        let jar = parts.extract::<CookieJar>().await.unwrap_or_default();
-        if let Some(cookie) = jar.get(SESSION_COOKIE) {
-            let hash = sha256_hex(cookie.value());
-            let row: Option<(i64, String)> =
-                sqlx::query_as("SELECT user_id, expires_at FROM sessions WHERE token_hash = ?1")
+/// Resolve a bearer token or session cookie to a user. Shared by the extractor
+/// and the owner-only route guard so both enforce the same credentials.
+pub async fn authenticate(app: &AppState, headers: &HeaderMap) -> AppResult<User> {
+    // 1. Bearer token (CLI/TUI).
+    if let Some(value) = headers.get(header::AUTHORIZATION) {
+        if let Some(token) = value.to_str().ok().and_then(|v| v.strip_prefix("Bearer ")) {
+            let hash = sha256_hex(token.trim());
+            let user_id: Option<i64> =
+                sqlx::query_scalar("SELECT user_id FROM api_tokens WHERE token_hash = ?1")
                     .bind(&hash)
                     .fetch_optional(&app.db)
                     .await?;
-            if let Some((uid, expires_at)) = row {
-                let live = chrono::DateTime::parse_from_rfc3339(&expires_at)
-                    .map(|e| e > Utc::now())
-                    .unwrap_or(false);
-                if live {
-                    return Ok(AuthUser(store::get_user(&app.db, uid).await?));
-                }
-                sqlx::query("DELETE FROM sessions WHERE token_hash = ?1")
+            if let Some(uid) = user_id {
+                sqlx::query("UPDATE api_tokens SET last_used = ?2 WHERE token_hash = ?1")
                     .bind(&hash)
+                    .bind(Utc::now().to_rfc3339())
                     .execute(&app.db)
                     .await
                     .ok();
+                return store::get_user(&app.db, uid).await;
             }
+            return Err(AppError::Unauthorized);
         }
+    }
 
-        Err(AppError::Unauthorized)
+    // 2. Session cookie (web).
+    let jar = CookieJar::from_headers(headers);
+    if let Some(cookie) = jar.get(SESSION_COOKIE) {
+        let hash = sha256_hex(cookie.value());
+        let row: Option<(i64, String)> =
+            sqlx::query_as("SELECT user_id, expires_at FROM sessions WHERE token_hash = ?1")
+                .bind(&hash)
+                .fetch_optional(&app.db)
+                .await?;
+        if let Some((uid, expires_at)) = row {
+            let live = chrono::DateTime::parse_from_rfc3339(&expires_at)
+                .map(|e| e > Utc::now())
+                .unwrap_or(false);
+            if live {
+                return store::get_user(&app.db, uid).await;
+            }
+            sqlx::query("DELETE FROM sessions WHERE token_hash = ?1")
+                .bind(&hash)
+                .execute(&app.db)
+                .await
+                .ok();
+        }
+    }
+
+    Err(AppError::Unauthorized)
+}
+
+/// The instance owner is the oldest account. Agents, chat, usage and operator
+/// approvals are not project-scoped, so they are restricted to that account
+/// until per-user agent ownership exists.
+pub async fn is_instance_owner(app: &AppState, user_id: i64) -> AppResult<bool> {
+    let oldest: Option<i64> = sqlx::query_scalar("SELECT MIN(id) FROM users")
+        .fetch_one(&app.db)
+        .await?;
+    Ok(oldest == Some(user_id))
+}
+
+/// Paths that expose agent, chat, usage or operator state rather than a
+/// project the caller may have been shared into.
+fn owner_only_surface(path: &str) -> bool {
+    path == "/agents"
+        || path.starts_with("/agents/")
+        || path == "/chat"
+        || path.starts_with("/chat/")
+        || path == "/usage"
+        || path.starts_with("/usage/")
+        || path == "/approvals"
+        || path.starts_with("/approvals/")
+        || path == "/maintenance"
+        || path.starts_with("/maintenance/")
+        || path == "/freezes"
+        || path.starts_with("/freezes/")
+        || path == "/claims"
+        || path.starts_with("/claims/")
+        || path == "/sessions"
+        || path.starts_with("/sessions/")
+        || path.ends_with("/claim")
+        || (path.starts_with("/issues/")
+            && (path.ends_with("/sessions") || path.ends_with("/handoffs")))
+}
+
+/// Reject every non-owner request to an agent, chat, usage or operator surface.
+pub async fn owner_surface_guard(
+    State(app): State<AppState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let raw = req.uri().path();
+    let path = raw.strip_prefix("/api").unwrap_or(raw);
+    if !owner_only_surface(path) {
+        return next.run(req).await;
+    }
+    match authenticate(&app, req.headers()).await {
+        Ok(user) => match is_instance_owner(&app, user.id).await {
+            Ok(true) => next.run(req).await,
+            Ok(false) => AppError::Forbidden.into_response(),
+            Err(error) => error.into_response(),
+        },
+        Err(error) => error.into_response(),
     }
 }
 
