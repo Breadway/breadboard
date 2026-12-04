@@ -27,7 +27,19 @@ read/write, Pull requests read/write and Metadata read (no Contents access).
 Download the private key and mount it read-only at the path in
 `BREADBOARD_GITHUB_PRIVATE_KEY_PATH` (add a `- /host/github-app.pem:/etc/breadboard/github-app.pem:ro`
 volume to `packaging/compose.yaml`). The App's client id and secret are the
-sign-in credentials.
+sign-in credentials. The client secret and webhook secret are supplied through
+a host-owned env_file so they never live in the repo or the main `.env`:
+
+```yaml
+services:
+  breadboard:
+    env_file:
+      - /etc/breadboard/github-secrets.env
+```
+
+On Hestia, `breadway-secret-cache.service` renders the two values from
+Vaultwarden into `/var/lib/breadway-secrets/breadboard-github-client.env` and
+`breadboard-github-webhook.env`, and the host override lists those files.
 
 ## 3. Run it
 
@@ -45,10 +57,12 @@ BREADBOARD_BACKUP_DIR=/var/backups/breadboard
 # Optional GitHub App (sign-in + repo sync). Mount the PEM into the container.
 BREADBOARD_GITHUB_APP_ID=...
 BREADBOARD_GITHUB_CLIENT_ID=...
-BREADBOARD_GITHUB_CLIENT_SECRET=...
-BREADBOARD_GITHUB_WEBHOOK_SECRET=$(openssl rand -hex 32)
 BREADBOARD_GITHUB_APP_SLUG=breadboard
 BREADBOARD_GITHUB_PRIVATE_KEY_PATH=/etc/breadboard/github-app.pem
+# The client secret and webhook secret are not read from this file. Put them
+# in a host-owned env_file and add it to a compose override, for example:
+#   BREADBOARD_GITHUB_CLIENT_SECRET=...
+#   BREADBOARD_GITHUB_WEBHOOK_SECRET=$(openssl rand -hex 32)
 EOF
 chmod 600 .env
 mkdir -p /var/backups/breadboard

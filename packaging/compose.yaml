@@ -45,8 +45,9 @@ services:
       BREADBOARD_FORGEJO_API_TOKEN: ${BREADBOARD_FORGEJO_API_TOKEN:-}
       BREADBOARD_GITHUB_APP_ID: ${BREADBOARD_GITHUB_APP_ID:-}
       BREADBOARD_GITHUB_CLIENT_ID: ${BREADBOARD_GITHUB_CLIENT_ID:-}
-      BREADBOARD_GITHUB_CLIENT_SECRET: ${BREADBOARD_GITHUB_CLIENT_SECRET:-}
-      BREADBOARD_GITHUB_WEBHOOK_SECRET: ${BREADBOARD_GITHUB_WEBHOOK_SECRET:-}
+      # Client secret and webhook secret are supplied by a host-owned env_file
+      # (for Hestia, breadway-secret-cache writes them). Do not bake them into
+      # the repo or duplicate them in .env.
       BREADBOARD_GITHUB_APP_SLUG: ${BREADBOARD_GITHUB_APP_SLUG:-breadboard}
       BREADBOARD_GITHUB_PRIVATE_KEY_PATH: ${BREADBOARD_GITHUB_PRIVATE_KEY_PATH:-}
       # Room compaction. The default reaches llama.cpp on the Docker host.
