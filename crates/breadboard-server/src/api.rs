@@ -1369,6 +1369,7 @@ pub async fn list_chat_rooms(
     user: AuthUser,
     Query(q): Query<ChatQuery>,
 ) -> AppResult<Json<Vec<breadboard_core::ChatRoom>>> {
+    let owner = auth::is_instance_owner(&app, user.0.id).await?;
     let (viewer, reader) = match q.agent.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(name) => {
             if !store::user_has_agent(&app.db, user.0.id, name).await? {
@@ -1377,10 +1378,15 @@ pub async fn list_chat_rooms(
             let member = store::agent_member(name);
             (Some(member.clone()), Some(member))
         }
-        None => (None, Some(store::human_member(&user.0.login))),
+        None => {
+            let human = store::human_member(&user.0.login);
+            // The owner keeps the old admin view of every DM. Everyone else
+            // only sees DMs they are a member of.
+            (if owner { None } else { Some(human.clone()) }, Some(human))
+        }
     };
     let mut rooms = store::chat_rooms(&app.db, viewer.as_deref(), reader.as_deref()).await?;
-    if !auth::is_instance_owner(&app, user.0.id).await? {
+    if !owner {
         rooms.retain(|room| room.kind == breadboard_core::ChatRoomKind::Dm);
     }
     Ok(Json(rooms))
@@ -1586,7 +1592,15 @@ pub async fn delete_chat_message(
             }
             member
         }
-        None => store::human_member(&user.0.login),
+        None => {
+            let human = store::human_member(&user.0.login);
+            if !auth::is_instance_owner(&app, user.0.id).await?
+                && message.author_member != human
+            {
+                return Err(crate::error::AppError::forbidden());
+            }
+            human
+        }
     };
 
     if !store::delete_chat_message(&app.db, id, &actor).await? {
@@ -1657,9 +1671,12 @@ pub async fn open_dm(
 /// would move without touching them.
 pub async fn repair_chat_identity(
     State(app): State<AppState>,
-    _user: AuthUser,
+    user: AuthUser,
     Json(body): Json<breadboard_core::dto::RepairChatIdentity>,
 ) -> AppResult<Json<breadboard_core::dto::ChatIdentityRepair>> {
+    if !auth::is_instance_owner(&app, user.0.id).await? {
+        return Err(AppError::Forbidden);
+    }
     Ok(Json(
         store::repair_chat_identity(&app.db, &body.old_name, &body.new_name, body.dry_run).await?,
     ))

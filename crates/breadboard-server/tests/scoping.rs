@@ -32,6 +32,7 @@ async fn chat_agents_and_roadmap_are_scoped_to_the_caller() {
     let base = format!("http://{}", app.addr);
     let owner = format!("Bearer {}", app.token);
     let friend = format!("Bearer {}", add_user(&app, 2, "friend").await);
+    add_user(&app, 3, "third").await;
 
     // The owner can create a shared room and DM the friend by login.
     let room: Value = c
@@ -63,7 +64,20 @@ async fn chat_agents_and_roadmap_are_scoped_to_the_caller() {
         .iter()
         .any(|m| m == "human:friend"));
 
-    // The friend sees the DM but not the owner's shared room.
+    // A DM between the owner and a different person is not visible to the friend.
+    let other_dm: Value = c
+        .post(format!("{base}/api/chat/dm"))
+        .header("authorization", &owner)
+        .json(&json!({ "with": "third" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let other_dm_id = other_dm["id"].as_i64().unwrap();
+
+    // The friend sees the DM but not the owner's shared room or other DMs.
     let rooms: Vec<Value> = c
         .get(format!("{base}/api/chat/rooms"))
         .header("authorization", &friend)
@@ -75,6 +89,7 @@ async fn chat_agents_and_roadmap_are_scoped_to_the_caller() {
         .unwrap();
     assert!(rooms.iter().any(|r| r["id"] == dm_id));
     assert!(!rooms.iter().any(|r| r["id"] == room_id));
+    assert!(!rooms.iter().any(|r| r["id"] == other_dm_id));
 
     // The friend can post in the DM and is refused in the shared room.
     assert_eq!(
