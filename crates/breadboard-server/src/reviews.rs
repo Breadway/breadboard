@@ -21,7 +21,7 @@ use sqlx::SqlitePool;
 
 use crate::auth::AuthUser;
 use crate::error::{AppError, AppResult};
-use crate::{notify, store, AppState};
+use crate::{access, notify, store, AppState};
 
 /// How long an unresolved request may sit untouched before one escalation.
 /// Kept as a constant so every deployment agrees on the threshold; a request
@@ -661,10 +661,10 @@ pub struct ReviewQuery {
 
 pub async fn list_issue_reviews(
     State(app): State<AppState>,
-    _user: AuthUser,
+    user: AuthUser,
     Path(key): Path<String>,
 ) -> AppResult<Json<Vec<ReviewRequestRecord>>> {
-    let issue = store::get_issue_by_key(&app.db, &key).await?;
+    let issue = access::require_issue_read(&app.db, user.0.id, &key).await?;
     Ok(Json(list_for_issue(&app.db, issue.id, false).await?))
 }
 
@@ -675,7 +675,7 @@ pub async fn create_review_request(
     Json(body): Json<NewReviewRequest>,
 ) -> AppResult<(StatusCode, Json<ReviewRequestRecord>)> {
     body.validate().map_err(AppError::bad_request)?;
-    let issue = store::get_issue_by_key(&app.db, &key).await?;
+    let issue = access::require_issue_edit(&app.db, user.0.id, &key).await?;
     let request = create(&app.db, &issue, &body, &user.0).await?;
     notify_created(&app, &request, &issue, &user.0).await;
     publish(&app, &request, false);
@@ -684,22 +684,24 @@ pub async fn create_review_request(
 
 pub async fn list_reviews(
     State(app): State<AppState>,
-    _user: AuthUser,
+    user: AuthUser,
     Query(query): Query<ReviewQuery>,
 ) -> AppResult<Json<Vec<ReviewRequestRecord>>> {
     let outstanding_only = query.outstanding.unwrap_or(false);
+    let accessible = access::accessible_issue_ids(&app.db, user.0.id).await?;
     if let Some(key) = query.issue.as_deref().filter(|s| !s.trim().is_empty()) {
-        let issue = store::get_issue_by_key(&app.db, key).await?;
+        let issue = access::require_issue_read(&app.db, user.0.id, key).await?;
         return Ok(Json(
             list_for_issue(&app.db, issue.id, outstanding_only).await?,
         ));
     }
     if let Some(reviewer) = query.reviewer.as_deref().filter(|s| !s.trim().is_empty()) {
-        return Ok(Json(
-            list_for_reviewer(&app.db, reviewer, outstanding_only).await?,
-        ));
+        let mut rows = list_for_reviewer(&app.db, reviewer, outstanding_only).await?;
+        rows.retain(|r| accessible.contains(&r.issue_id));
+        return Ok(Json(rows));
     }
     let mut rows = list_outstanding(&app.db).await?;
+    rows.retain(|r| accessible.contains(&r.issue_id));
     if let Some(limit) = query.limit {
         rows.truncate(limit.min(500) as usize);
     }

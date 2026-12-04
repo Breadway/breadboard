@@ -20,7 +20,7 @@ use breadboard_core::{ArtifactKind, IssueArtifact};
 
 use crate::auth::AuthUser;
 use crate::error::{AppError, AppResult};
-use crate::{store, AppState};
+use crate::{access, store, AppState};
 
 /// Absolute ceiling for one artifact, matching the largest per-kind limit.
 pub const MAX_ARTIFACT_BYTES: usize = 50 * 1024 * 1024;
@@ -445,10 +445,10 @@ async fn resolve_uploader(
 
 pub async fn list(
     State(app): State<AppState>,
-    _user: AuthUser,
+    user: AuthUser,
     Path(key): Path<String>,
 ) -> AppResult<Json<Vec<IssueArtifact>>> {
-    let issue = store::get_issue_by_key(&app.db, &key).await?;
+    let issue = access::require_issue_read(&app.db, user.0.id, &key).await?;
     Ok(Json(list_artifacts(&app.db, issue.id).await?))
 }
 
@@ -458,6 +458,7 @@ pub async fn upload(
     Path(key): Path<String>,
     mut multipart: Multipart,
 ) -> AppResult<(StatusCode, Json<IssueArtifact>)> {
+    access::require_issue_edit(&app.db, user.0.id, &key).await?;
     let mut filename = "file".to_string();
     let mut mime = None;
     let mut bytes = Vec::new();
@@ -612,10 +613,11 @@ pub async fn upload_base64(
 
 pub async fn download(
     State(app): State<AppState>,
-    _user: AuthUser,
+    user: AuthUser,
     Path(id): Path<i64>,
 ) -> AppResult<Response> {
     let stored = get_artifact(&app.db, id).await?;
+    access::require_read_project(&app.db, user.0.id, stored.artifact.issue_id).await?;
     if stored.artifact.expires_at <= Utc::now() {
         return Err(AppError::Expired);
     }

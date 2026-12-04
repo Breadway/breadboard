@@ -1,18 +1,19 @@
 # breadboard
 
 Issue tracker for the bread ecosystem: a Linear-lite planning layer that sits on
-top of Forgejo (`git.breadway.dev`).
+top of Forgejo (`git.breadway.dev`) and GitHub.
 
-Forgejo stays the place issues are filed and discussed. breadboard adds what a
-per-repo issue list can't give you:
+Forgejo and GitHub stay the place issues are filed and discussed. breadboard
+adds what a per-repo issue list can't give you:
 
 - **cross-repo epics**: one epic spans `bread`, `breadbar`, `bos`, …
 - **a board that spans every repo**: every in-flight task in one place
 - **cycles** (the sprint concept), priorities, estimates
 - **a roadmap** view for native (non-repo) planning items
+- **project sharing**: invite a GitHub or Forgejo teammate as viewer or editor
 
-…and keeps breadboard and Forgejo in **bidirectional sync** (webhooks in, API
-writeback, periodic reconcile, per-field last-write-wins with an append-only
+…and keeps breadboard and the git host in **bidirectional sync** (webhooks in,
+API writeback, periodic reconcile, per-field last-write-wins with an append-only
 audit log).
 
 ## Philosophy
@@ -65,7 +66,8 @@ has a "dev login" box, so you can skip the Forgejo OAuth round-trip locally.
 
 Config: `~/.config/breadboard/breadboard.toml` (server) and
 `~/.config/breadboard/cli.toml` (CLI). Every key is optional; secrets can also
-come from `BREADBOARD_*` env vars.
+come from `BREADBOARD_*` env vars. GitHub sign-in and sync are optional and
+configured under `[github]`; see `Documentation.md` and `packaging/DEPLOY.md`.
 
 ## Deployment
 

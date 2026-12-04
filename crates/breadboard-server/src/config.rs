@@ -29,6 +29,7 @@ pub struct Config {
     /// only the API is served; the Vite dev server handles the UI in dev.
     pub web_dir: Option<PathBuf>,
     pub forgejo: ForgejoConfig,
+    pub github: GitHubConfig,
     pub notifications: NotificationConfig,
     pub summary: SummaryConfig,
     pub usage: UsageConfig,
@@ -312,6 +313,31 @@ pub struct ForgejoConfig {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
+pub struct GitHubConfig {
+    /// GitHub App id (the numeric id, not the client id).
+    pub app_id: String,
+    /// OAuth client id / secret for "Sign in with GitHub". For a GitHub App
+    /// these are the App's own client credentials.
+    pub client_id: String,
+    pub client_secret: String,
+    /// The app slug used to build the installation URL, e.g. `breadboard`.
+    pub app_slug: String,
+    /// PEM private key for signing GitHub App JWTs. Prefer `private_key_path`
+    /// in deployment; an inline key is accepted for tests.
+    pub private_key: String,
+    /// File containing the PEM private key. Read at startup when inline is
+    /// empty.
+    pub private_key_path: Option<PathBuf>,
+    /// Shared secret for `X-Hub-Signature-256` on app webhooks.
+    pub webhook_secret: String,
+    /// GitHub API base. Override only for GitHub Enterprise.
+    pub api_url: String,
+    /// Browser base, used for OAuth and installation redirects.
+    pub web_url: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
 pub struct SummaryConfig {
     /// OpenAI-compatible chat completions endpoint used to compact a room.
     /// Empty disables compaction with a clear error.
@@ -345,6 +371,7 @@ impl Default for Config {
             upload_dir: None,
             web_dir: None,
             forgejo: ForgejoConfig::default(),
+            github: GitHubConfig::default(),
             notifications: NotificationConfig::default(),
             summary: SummaryConfig::default(),
             usage: UsageConfig::default(),
@@ -366,6 +393,45 @@ impl Default for ForgejoConfig {
             reconcile_interval_mins: 10,
             repos: Vec::new(),
         }
+    }
+}
+
+impl Default for GitHubConfig {
+    fn default() -> Self {
+        Self {
+            app_id: String::new(),
+            client_id: String::new(),
+            client_secret: String::new(),
+            app_slug: "breadboard".to_string(),
+            private_key: String::new(),
+            private_key_path: None,
+            webhook_secret: String::new(),
+            api_url: "https://api.github.com".to_string(),
+            web_url: "https://github.com".to_string(),
+        }
+    }
+}
+
+impl GitHubConfig {
+    /// Whether sign-in and sync can be offered. The private key is checked by
+    /// the GitHub client at startup, not here, so the login button can still
+    /// appear while a key is being fixed.
+    pub fn is_configured(&self) -> bool {
+        !self.client_id.is_empty() && !self.client_secret.is_empty() && !self.app_id.is_empty()
+    }
+
+    /// Inline PEM key, or the file it points at. Startup fails loudly when the
+    /// key is configured but unreadable.
+    pub fn private_key(&self) -> anyhow::Result<String> {
+        if !self.private_key.trim().is_empty() {
+            return Ok(self.private_key.clone());
+        }
+        if let Some(path) = &self.private_key_path {
+            return std::fs::read_to_string(path).map_err(|e| {
+                anyhow::anyhow!("reading github.private_key_path {}: {e}", path.display())
+            });
+        }
+        anyhow::bail!("github.private_key or github.private_key_path is required")
     }
 }
 
@@ -485,6 +551,33 @@ impl Config {
             if let Ok(n) = v.parse() {
                 self.forgejo.reconcile_interval_mins = n;
             }
+        }
+        if let Ok(v) = std::env::var("BREADBOARD_GITHUB_APP_ID") {
+            self.github.app_id = v;
+        }
+        if let Ok(v) = std::env::var("BREADBOARD_GITHUB_CLIENT_ID") {
+            self.github.client_id = v;
+        }
+        if let Ok(v) = std::env::var("BREADBOARD_GITHUB_CLIENT_SECRET") {
+            self.github.client_secret = v;
+        }
+        if let Ok(v) = std::env::var("BREADBOARD_GITHUB_APP_SLUG") {
+            self.github.app_slug = v;
+        }
+        if let Ok(v) = std::env::var("BREADBOARD_GITHUB_PRIVATE_KEY") {
+            self.github.private_key = v;
+        }
+        if let Ok(v) = std::env::var("BREADBOARD_GITHUB_PRIVATE_KEY_PATH") {
+            self.github.private_key_path = Some(PathBuf::from(v));
+        }
+        if let Ok(v) = std::env::var("BREADBOARD_GITHUB_WEBHOOK_SECRET") {
+            self.github.webhook_secret = v;
+        }
+        if let Ok(v) = std::env::var("BREADBOARD_GITHUB_API_URL") {
+            self.github.api_url = v;
+        }
+        if let Ok(v) = std::env::var("BREADBOARD_GITHUB_WEB_URL") {
+            self.github.web_url = v;
         }
         if let Ok(v) = std::env::var("BREADBOARD_NOTIFICATIONS_DAILY_DIGEST") {
             self.notifications.daily_digest = matches!(v.as_str(), "1" | "true" | "yes");

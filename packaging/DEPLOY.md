@@ -17,6 +17,18 @@ Note the client id and secret.
 A Forgejo personal access token with `write:issue` + `write:repository` scope,
 used for sync writeback.
 
+## 2b. A GitHub App (optional)
+
+Create a GitHub App with webhook URL
+`https://issues.example.com/webhooks/github` and setup URL
+`https://issues.example.com/auth/github/install/callback`. Subscribe to
+`issues`, `issue_comment`, `pull_request` and `installation`. Grant Issues
+read/write, Pull requests read/write and Metadata read (no Contents access).
+Download the private key and mount it read-only at the path in
+`BREADBOARD_GITHUB_PRIVATE_KEY_PATH` (add a `- /host/github-app.pem:/etc/breadboard/github-app.pem:ro`
+volume to `packaging/compose.yaml`). The App's client id and secret are the
+sign-in credentials.
+
 ## 3. Run it
 
 ```sh
@@ -30,6 +42,13 @@ BREADBOARD_FORGEJO_OAUTH_CLIENT_SECRET=...
 BREADBOARD_FORGEJO_WEBHOOK_SECRET=$(openssl rand -hex 32)
 BREADBOARD_FORGEJO_API_TOKEN=...
 BREADBOARD_BACKUP_DIR=/var/backups/breadboard
+# Optional GitHub App (sign-in + repo sync). Mount the PEM into the container.
+BREADBOARD_GITHUB_APP_ID=...
+BREADBOARD_GITHUB_CLIENT_ID=...
+BREADBOARD_GITHUB_CLIENT_SECRET=...
+BREADBOARD_GITHUB_WEBHOOK_SECRET=$(openssl rand -hex 32)
+BREADBOARD_GITHUB_APP_SLUG=breadboard
+BREADBOARD_GITHUB_PRIVATE_KEY_PATH=/etc/breadboard/github-app.pem
 EOF
 chmod 600 .env
 mkdir -p /var/backups/breadboard

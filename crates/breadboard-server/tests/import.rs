@@ -84,12 +84,24 @@ async fn harness(deny: bool) -> (common::TestApp, FakeForgejo) {
     });
     let app =
         common::spawn_with_forgejo(Some((format!("http://{addr}"), "fake-token".into()))).await;
-    store::upsert_project_for_repo(&app.db, "TST", "test", "Breadway/test")
-        .await
-        .unwrap();
-    store::upsert_repo(&app.db, "Breadway/test", true)
-        .await
-        .unwrap();
+    store::upsert_project_for_repo(
+        &app.db,
+        "TST",
+        "test",
+        "Breadway/test",
+        breadboard_core::GitProvider::Forgejo,
+        Some(1),
+    )
+    .await
+    .unwrap();
+    store::upsert_repo(
+        &app.db,
+        breadboard_core::GitProvider::Forgejo,
+        "Breadway/test",
+        true,
+    )
+    .await
+    .unwrap();
     (app, fake)
 }
 
@@ -260,7 +272,10 @@ async fn repositoryless_import_stays_local() {
             key: "ROAD".into(),
             name: "Roadmap".into(),
             forgejo_repo: None,
+            provider: Default::default(),
+            visibility: None,
         },
+        None,
     )
     .await
     .unwrap();

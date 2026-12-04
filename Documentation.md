@@ -356,17 +356,28 @@ neither is valid.
 
 | Method | Path | Notes |
 | --- | --- | --- |
-| `GET` | `/healthz` | `{ status, version, db, dev_login }`; `503` if the DB is unreachable |
+| `GET` | `/healthz` | `{ status, version, db, dev_login, github_login, forgejo_login }`; `503` if the DB is unreachable. The two login flags say whether that provider has credentials configured |
 | `GET` | `/events` | Authenticated SSE stream of `BoardEvent` (see below); browser EventSource sends the session cookie, CLI/TUI clients use a bearer token |
-| `GET` | `/auth/login` | redirect to Forgejo OAuth2 authorize (sets a state cookie) |
-| `GET` | `/auth/callback` | exchange code, upsert user, set session, redirect to `/` |
+| `GET` | `/auth/login` | redirect to Forgejo OAuth2 authorize (sets a state cookie). When already signed in, links the Forgejo identity to the current user |
+| `GET` | `/auth/callback` | exchange code, resolve or link the identity, set session, redirect to `/` |
+| `GET` | `/auth/github/login` | redirect to GitHub OAuth2 authorize (sets a state cookie). When already signed in, links GitHub to the current user |
+| `GET` | `/auth/github/callback` | exchange code, resolve or link the GitHub identity, set session, redirect to `?next` |
+| `GET` | `/auth/github/install` | signed-in only: redirect to the GitHub App installation page (sets an install state cookie) |
+| `GET` | `/auth/github/install/callback` | GitHub App setup URL: records the installation and binds it to the signed-in user |
+| `POST` | `/auth/github/disconnect` | remove the GitHub identity from the current user; `204`. Installations stay until uninstalled on GitHub |
 | `POST` | `/auth/logout` | clear the session; `204` |
 | `POST` | `/auth/dev-login` | `{ login, name? }` → session; **only when `BREADBOARD_DEV_LOGIN=1`**, else `403` |
 | `GET` | `/api/me` | current user |
-| `GET` | `/api/projects` | list |
-| `POST` | `/api/projects` | `{ key, name, forgejo_repo? }`; `key` = uppercase letters/digits; `201` |
-| `GET` | `/api/projects/{id}` | one project |
-| `PATCH` | `/api/projects/{id}` | `{ name?, archived?, forgejo_repo? }` (`forgejo_repo: null` detaches) |
+| `GET` | `/api/connections` | `{ forgejo_configured, github_configured, forgejo: { connected, login?, avatar_url? }, github: { … }, github_installations: [{ id, account_login, account_type }] }` |
+| `GET` | `/api/users?q=` | search users by login or display name (minimum 2 characters, max 20) for the share dialog |
+| `GET` | `/api/projects` | projects the user can read: `{ id, key, name, forgejo_repo, provider, owner_id, visibility, member_count, next_number, archived }` |
+| `POST` | `/api/projects` | `{ key, name, forgejo_repo?, provider?, visibility? }`; `key` = uppercase letters/digits; `visibility` defaults to `private`; creator becomes owner; `forgejo_repo` accepts `owner/name`, `github:owner/name` or `forgejo:owner/name`; `201` |
+| `GET` | `/api/projects/{id}` | one project (owner or member, or public) |
+| `PATCH` | `/api/projects/{id}` | `{ name?, archived?, visibility?, provider?, forgejo_repo? }` (`forgejo_repo: null` detaches; a `github:`/`forgejo:` prefix sets the provider). Owner only |
+| `GET` | `/api/projects/{id}/shares` | owner plus explicit members: `[{ user_id, login, display_name, avatar_url, role }]`; owner role is `owner`, members are `editor` or `viewer` |
+| `POST` | `/api/projects/{id}/shares` | owner only: `{ login, role: "editor"\|"viewer" }`. The login may be on any linked provider; `201` |
+| `PATCH` | `/api/projects/{id}/shares/{user_id}` | owner only: `{ role }`; `204` |
+| `DELETE` | `/api/projects/{id}/shares/{user_id}` | owner only; `204` |
 | `GET` | `/api/epics` | list; each is `{ …epic, progress: {status→count}, total }` |
 | `POST` | `/api/epics` | `{ key, title, description?, project_id? }`; `201` |
 | `GET` | `/api/epics/{id}` | one epic with `progress` / `total` |
@@ -458,12 +469,15 @@ issues. Markdown imports use the same issue-creation rule.
 | `GET`/`PUT` | `/api/usage/settings` | `{ spend_warn_usd }`: the global billed-spend threshold. `0` disables the warning; cost above zero then reports `over_threshold: false`. Allowance consumption is reported against allowance windows and never counts toward this threshold |
 | `POST` | `/api/usage/import` | import now. Body `{ path? }`; defaults to `usage.opencode_db`. Returns `{ path, sessions, rows, skipped_sessions }`. Importing the same session again replaces its rows, so totals never double count. A missing database file is a `500`; no configured path is a `400` |
 | `GET` | `/api/agents/{name}/events` | per-agent activity timeline, newest first: `{ events[], has_more, next_before }`; each event is `{ id, agent_name, kind, issue_id?, issue_key?, pr_url?, pr_number?, room_id?, message_id?, summary, detail?, actor?, at }`. `kind` is `registered`, `claimed`, `released`, `state_change`, `paused`, `removed`, `pr_opened`, `pr_merged`, `ci_result`, `chat_sent` or `handoff`. Filter with a comma-separated `kind`, bound with RFC 3339 `since` / `until`, and page with `limit` (1-200, default 50) plus `before` from the previous page's `next_before`. Rows are written where the action happens and retained for 90 days; a kind whose action does not exist yet simply has no rows |
-| `GET` | `/api/repos` | synced repos: `{ repo, project_key, enabled, last_synced_at }` |
-| `POST` | `/api/repos` | `{ repo: "owner/name", key, name? }`: maps the repo to a project (created if absent), enables sync, kicks an initial import. `201` |
-| `DELETE` | `/api/repos/{owner}/{name}` | disables sync for the repo (keeps imported data). `204` |
+| `GET` | `/api/repos` | synced repos visible to the user: `{ provider, repo, project_key, enabled, last_synced_at }` |
+| `POST` | `/api/repos` | `{ repo, key, name?, provider? }`: maps the repo to a project (created if absent), enables sync, kicks an initial import. `repo` accepts `owner/name`, `github:owner/name` or `forgejo:owner/name`; the prefix wins over `provider`. `provider` is `forgejo` (default) or `github`; a GitHub repo must be covered by an App installation. `201` |
+| `DELETE` | `/api/repos/{owner}/{name}?provider=` | disables sync for the repo (keeps imported data). `204` |
+| `GET` | `/api/github/repos` | repositories visible to the signed-in user through linked GitHub App installations: `[{ full_name, private, installation }]` |
+| `POST` | `/api/github/connect` | first-run helper: `{ repos: [{ repo, key?, name? }] }`; connects each App-visible repo to a private project, deriving a unique key from the repo name when `key` is omitted. Existing mappings are returned unchanged; per-repo failures are collected in `errors[]`. Returns `{ connected: RepoView[], errors: string[] }` |
 | `POST` | `/api/sync/reconcile` | run a reconcile pass now (background). `202 { "ok": true }` |
 | `POST` | `/api/import` | `{ project, markdown, dry_run?, repair? }`: headings → epics, checklist items → issues (`[x]` creates closed/done remotely too); returns created/skipped entries, `remote_would_create[]`, and `pending_writebacks[]` (`key`, `error`). Ordinary imports mirror only cards created in that request. Set `repair: true` to retry existing unlinked matches; combine with `dry_run: true` to list local keys that would be created remotely without writing. Duplicate item titles in one outline and multiply-matched existing cards are rejected as ambiguous. |
-| `POST` | `/webhooks/forgejo` | inbound sync: **no session auth**; HMAC-SHA256 over the raw body in `X-Forgejo-Signature` (or `X-Gitea-Signature`), verified against `forgejo.webhook_secret`. Handles `issues` and `issue_comment` events for enabled repos; always `200` once authenticated (reconcile is the safety net); `401` on a bad signature |
+| `POST` | `/webhooks/forgejo` | inbound sync: **no session auth**; HMAC-SHA256 over the raw body in `X-Forgejo-Signature` (or `X-Gitea-Signature`), verified against `forgejo.webhook_secret`. Handles `issues`, `issue_comment` and `pull_request` events for enabled repos; always `200` once authenticated (reconcile is the safety net); `401` on a bad signature |
+| `POST` | `/webhooks/github` | GitHub App webhook: **no session auth**; HMAC-SHA256 in `X-Hub-Signature-256` (`sha256=` prefix), verified against `github.webhook_secret`. Handles `issues`, `issue_comment`, `pull_request` and `installation` events; unknown or disabled repos are `200` |
 
 **Usage stats**: input is the SQLite database OpenCode writes on the machine
 running an agent (`session_v2` plus per-message rows in `session_message`). The
@@ -918,6 +932,67 @@ an issue whose creation webhook was missed are not reconciled (webhook only).
 **Scope:** only repos in `repo_sync_state` with `enabled = 1`, each mapped to a
 project via `projects.forgejo_repo` (`POST /api/repos`). Issues in an enabled
 repo with no mapped project are skipped with a warning.
+
+## GitHub sync
+
+A GitHub App covers both sign-in and repository access. The user authorizes the
+app, then installs it on the account or organization that owns the repos. The
+personal OAuth token is used once to read the profile and is never stored; all
+repo traffic uses short-lived installation tokens cached in memory.
+
+First-run flow: a new GitHub user with no App installation and no owned or shared
+project is sent from the OAuth callback to the App installation page, then back
+to `/settings?welcome=github`. Settings lists the installation's repositories
+with checkboxes and suggested project keys; **Connect selected** calls
+`POST /api/github/connect`. A user who already owns or was shared into a project
+is never forced through installation, and the picker has a **Not now** control.
+
+Configuration (`[github]` in `breadboard.toml`, or `BREADBOARD_GITHUB_*`):
+
+| key | env | notes |
+| --- | --- | --- |
+| `app_id` | `BREADBOARD_GITHUB_APP_ID` | numeric App id |
+| `client_id`, `client_secret` | `BREADBOARD_GITHUB_CLIENT_ID` / `_CLIENT_SECRET` | App OAuth credentials |
+| `app_slug` | `BREADBOARD_GITHUB_APP_SLUG` | installation URL, default `breadboard` |
+| `private_key` / `private_key_path` | `BREADBOARD_GITHUB_PRIVATE_KEY` / `_PRIVATE_KEY_PATH` | PEM used to sign App JWTs |
+| `webhook_secret` | `BREADBOARD_GITHUB_WEBHOOK_SECRET` | verifies `X-Hub-Signature-256` |
+| `api_url`, `web_url` | `BREADBOARD_GITHUB_API_URL` / `_WEB_URL` | GitHub Enterprise only |
+
+App setup: webhook URL `{public_url}/webhooks/github`; setup URL
+`{public_url}/auth/github/install/callback`; subscribe to `issues`,
+`issue_comment`, `pull_request` and `installation` events; grant Issues
+read/write, Pull requests read/write and Metadata read. No Contents permission
+is needed.
+
+Inbound applies the same fields as Forgejo. The reconcile pass walks every
+enabled repo with its provider client, so a repo is fetched from the host it
+actually lives on. `installation` webhooks record or remove the installation so
+a repo cannot sync without a valid token. GitHub issues carry `provider =
+github` and resolve their installation from the repo owner.
+
+One instance maps a given `owner/name` once: the project and issue keys are
+still unique on the repo slug, so the same owner/name cannot be connected on
+Forgejo and GitHub at the same time. Connect the host that owns the canonical
+tracker for that repo.
+
+## Sharing and visibility
+
+Every project has an owner and a `visibility`:
+
+- `public`: every signed-in user can read the project and its issues.
+- `private`: only the owner and explicit members can read it.
+
+Editing always requires the owner or an `editor` share. `viewer` members can
+read and comment. Only the owner can change shares. Projects created before
+ownership existed are `public` and owned by the oldest account, so an upgrade
+does not lock anyone out. New projects are private by default.
+
+Members are added by login across linked identities (`POST
+/api/projects/{id}/shares`), so a GitHub user can be added by their GitHub
+handle even though the row is a breadboard user. Issue lists are filtered by
+the projects the caller can read; direct issue, artifact, review, usage and
+claim routes check the same access. Epics and cycles remain global planning
+views.
 
 ---
 

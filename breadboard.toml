@@ -17,6 +17,17 @@ api_token              = ""    # BREADBOARD_FORGEJO_API_TOKEN  (see memory: forg
 reconcile_interval_mins = 10
 repos = []                     # e.g. ["Breadway/bread", "Breadway/breadbar"]
 
+[github]
+app_id            = ""          # BREADBOARD_GITHUB_APP_ID (numeric)
+client_id         = ""          # BREADBOARD_GITHUB_CLIENT_ID
+client_secret     = ""          # BREADBOARD_GITHUB_CLIENT_SECRET
+app_slug          = "breadboard"
+# private_key_path = ""         # BREADBOARD_GITHUB_PRIVATE_KEY_PATH (PEM file)
+# private_key      = ""         # BREADBOARD_GITHUB_PRIVATE_KEY (inline PEM, tests only)
+webhook_secret    = ""          # BREADBOARD_GITHUB_WEBHOOK_SECRET
+api_url           = "https://api.github.com"
+web_url           = "https://github.com"
+
 [notifications]
 bread_events = true            # emit bread.board.* via bread-emit when present
 breadbar     = true            # desktop notifications through breadbar

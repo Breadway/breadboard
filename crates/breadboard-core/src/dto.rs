@@ -48,6 +48,12 @@ pub struct NewProject {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forgejo_repo: Option<String>,
+    /// Host for `forgejo_repo`. Defaults to Forgejo for old clients.
+    #[serde(default)]
+    pub provider: crate::GitProvider,
+    /// `public` or `private`. New projects are private unless asked otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visibility: Option<String>,
 }
 
 impl NewProject {
@@ -71,6 +77,9 @@ pub struct ProjectPatch {
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived: Option<bool>,
+    /// `public` or `private`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visibility: Option<String>,
     /// `Some(None)` detaches the repo mapping.
     #[serde(
         default,
@@ -78,11 +87,18 @@ pub struct ProjectPatch {
         skip_serializing_if = "Option::is_none"
     )]
     pub forgejo_repo: Option<Option<String>>,
+    /// Provider for the repo mapping. Ignored when `forgejo_repo` is absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<crate::GitProvider>,
 }
 
 impl ProjectPatch {
     pub fn is_empty(&self) -> bool {
-        self.name.is_none() && self.archived.is_none() && self.forgejo_repo.is_none()
+        self.name.is_none()
+            && self.archived.is_none()
+            && self.visibility.is_none()
+            && self.forgejo_repo.is_none()
+            && self.provider.is_none()
     }
 }
 
@@ -699,6 +715,10 @@ pub struct IssueFilter {
     /// Rows to skip, for pagination with `limit`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub offset: Option<u32>,
+    /// Set by the server from the session: only issues in projects this user
+    /// can read. Not part of the public filter contract.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub visible_to_user: Option<i64>,
 }
 
 /// File a review request against an issue and the PR under review.

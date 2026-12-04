@@ -12,10 +12,10 @@ use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::{Json, RequestPartsExt};
 use axum_extra::extract::cookie::{Cookie, CookieJar, SameSite};
-use breadboard_core::User;
+use breadboard_core::{GitProvider, User};
 use chrono::{Duration, Utc};
 use rand::RngCore;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use time::Duration as CookieDuration;
@@ -26,6 +26,10 @@ use crate::{store, AppState};
 pub const SESSION_COOKIE: &str = "bb_session";
 const STATE_COOKIE: &str = "bb_oauth_state";
 const NEXT_COOKIE: &str = "bb_oauth_next";
+const GH_STATE_COOKIE: &str = "bb_gh_state";
+const GH_NEXT_COOKIE: &str = "bb_gh_next";
+const INSTALL_STATE_COOKIE: &str = "bb_gh_install_state";
+const INSTALL_NEXT_COOKIE: &str = "bb_gh_install_next";
 const SESSION_TTL_DAYS: i64 = 30;
 
 /// Only accept a same-origin path as a post-login redirect target.
@@ -124,6 +128,30 @@ where
 
         Err(AppError::Unauthorized)
     }
+}
+
+/// The signed-in user, if any, without rejecting an anonymous request. Used by
+/// OAuth callbacks so "sign in" and "connect this provider" share one path.
+async fn optional_session_user(app: &AppState, jar: &CookieJar) -> AppResult<Option<User>> {
+    let Some(cookie) = jar.get(SESSION_COOKIE) else {
+        return Ok(None);
+    };
+    let hash = sha256_hex(cookie.value());
+    let row: Option<(i64, String)> =
+        sqlx::query_as("SELECT user_id, expires_at FROM sessions WHERE token_hash = ?1")
+            .bind(&hash)
+            .fetch_optional(&app.db)
+            .await?;
+    let Some((uid, expires_at)) = row else {
+        return Ok(None);
+    };
+    let live = chrono::DateTime::parse_from_rfc3339(&expires_at)
+        .map(|e| e > Utc::now())
+        .unwrap_or(false);
+    if !live {
+        return Ok(None);
+    }
+    Ok(Some(store::get_user(&app.db, uid).await?))
 }
 
 async fn create_session(app: &AppState, user_id: i64) -> AppResult<Cookie<'static>> {
@@ -281,12 +309,15 @@ pub async fn callback(
     } else {
         fg_user.full_name.clone()
     };
-    let user = store::upsert_user(
+    let link = optional_session_user(&app, &jar).await?.map(|u| u.id);
+    let user = store::upsert_identity_user(
         &app.db,
-        fg_user.id,
+        GitProvider::Forgejo,
+        &fg_user.id.to_string(),
         &fg_user.login,
         &display,
         fg_user.avatar_url.as_deref(),
+        link,
     )
     .await?;
 
@@ -335,13 +366,311 @@ pub async fn dev_login(
     // Deterministic fake forgejo id from the login.
     let fake_id = -(i64::from(crc32(&body.login)) & 0x7fff_ffff);
     let name = body.name.unwrap_or_else(|| body.login.clone());
-    let user = store::upsert_user(&app.db, fake_id, &body.login, &name, None).await?;
+    let user = store::upsert_identity_user(
+        &app.db,
+        GitProvider::Forgejo,
+        &fake_id.to_string(),
+        &body.login,
+        &name,
+        None,
+        None,
+    )
+    .await?;
     let cookie = create_session(&app, user.id).await?;
     Ok((jar.add(cookie), Json(user)).into_response())
 }
 
 pub async fn me(user: AuthUser) -> Json<User> {
     Json(user.0)
+}
+
+// ---------------------------------------------------------------------------
+// GitHub sign-in and App installation
+// ---------------------------------------------------------------------------
+
+fn short_cookie(name: &'static str, value: String) -> Cookie<'static> {
+    Cookie::build((name, value))
+        .http_only(true)
+        .same_site(SameSite::Lax)
+        .path("/")
+        .max_age(CookieDuration::minutes(10))
+        .build()
+}
+
+#[derive(Debug, Deserialize)]
+pub struct GithubLoginQuery {
+    #[serde(default)]
+    next: Option<String>,
+}
+
+pub async fn github_login(
+    State(app): State<AppState>,
+    jar: CookieJar,
+    Query(q): Query<GithubLoginQuery>,
+) -> AppResult<Response> {
+    if !app.github.is_configured() {
+        return Err(AppError::bad_request(
+            "GitHub sign-in is not configured (github.app_id, client_id, client_secret, private_key)",
+        ));
+    }
+    let state = random_token();
+    let redirect_uri = format!("{}/auth/github/callback", app.config.public_url);
+    let url = format!(
+        "{}/login/oauth/authorize?client_id={}&redirect_uri={}&state={}&allow_signup=true",
+        app.github.web(),
+        urlencoding::encode(app.github.client_id()),
+        urlencoding::encode(&redirect_uri),
+        urlencoding::encode(&state),
+    );
+
+    let mut jar = jar.add(short_cookie(GH_STATE_COOKIE, state));
+    if let Some(next) = safe_next(q.next.as_deref()) {
+        jar = jar.add(short_cookie(GH_NEXT_COOKIE, next));
+    }
+    Ok((jar, Redirect::to(&url)).into_response())
+}
+
+#[derive(Debug, Deserialize)]
+pub struct GithubCallbackQuery {
+    code: String,
+    state: String,
+}
+
+pub async fn github_callback(
+    State(app): State<AppState>,
+    jar: CookieJar,
+    Query(q): Query<GithubCallbackQuery>,
+) -> AppResult<Response> {
+    let expected = jar.get(GH_STATE_COOKIE).map(|c| c.value().to_string());
+    if expected.as_deref() != Some(q.state.as_str()) {
+        return Err(AppError::bad_request("GitHub OAuth state mismatch"));
+    }
+
+    let redirect_uri = format!("{}/auth/github/callback", app.config.public_url);
+    let token = app
+        .github
+        .exchange_code(&q.code, &redirect_uri)
+        .await
+        .map_err(AppError::Other)?;
+    let gh_user = app
+        .github
+        .current_user(&token)
+        .await
+        .map_err(AppError::Other)?;
+
+    let display = gh_user
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .unwrap_or(&gh_user.login)
+        .to_string();
+    let link = optional_session_user(&app, &jar).await?.map(|u| u.id);
+    let user = store::upsert_identity_user(
+        &app.db,
+        GitProvider::Github,
+        &gh_user.id.to_string(),
+        &gh_user.login,
+        &display,
+        gh_user.avatar_url.as_deref(),
+        link,
+    )
+    .await?;
+
+    let cookie = create_session(&app, user.id).await?;
+    let mut next = jar
+        .get(GH_NEXT_COOKIE)
+        .and_then(|c| safe_next(Some(c.value())))
+        .unwrap_or_else(|| "/".to_string());
+    // First GitHub sign-in with nothing to work on yet: send them to the App
+    // installation page, then back to Settings where the repository picker is
+    // waiting. A user who already owns or was shared into a project is left
+    // wherever they were, so a viewer is never forced to install the App.
+    if (next == "/" || next.starts_with("/settings"))
+        && store::list_github_installations_for_user(&app.db, user.id)
+            .await?
+            .is_empty()
+        && !store::user_has_own_or_shared_project(&app.db, user.id).await?
+    {
+        next = format!(
+            "/auth/github/install?next={}",
+            urlencoding::encode("/settings?welcome=github")
+        );
+    }
+    let jar = jar
+        .remove(clear_cookie(GH_STATE_COOKIE))
+        .remove(clear_cookie(GH_NEXT_COOKIE))
+        .add(cookie);
+    Ok((jar, Redirect::to(&next)).into_response())
+}
+
+#[derive(Debug, Deserialize)]
+pub struct GithubInstallQuery {
+    #[serde(default)]
+    next: Option<String>,
+}
+
+pub async fn github_install(
+    State(app): State<AppState>,
+    jar: CookieJar,
+    Query(q): Query<GithubInstallQuery>,
+) -> AppResult<Response> {
+    if !app.github.is_configured() {
+        return Err(AppError::bad_request("GitHub App is not configured"));
+    }
+    if optional_session_user(&app, &jar).await?.is_none() {
+        return Ok(Redirect::to("/auth/github/login?next=/settings").into_response());
+    }
+    let state = random_token();
+    let url = format!(
+        "{}/apps/{}/installations/new?state={}",
+        app.github.web(),
+        urlencoding::encode(app.github.app_slug()),
+        urlencoding::encode(&state),
+    );
+    let mut jar = jar.add(short_cookie(INSTALL_STATE_COOKIE, state));
+    if let Some(next) = safe_next(q.next.as_deref()) {
+        jar = jar.add(short_cookie(INSTALL_NEXT_COOKIE, next));
+    }
+    Ok((jar, Redirect::to(&url)).into_response())
+}
+
+#[derive(Debug, Deserialize)]
+pub struct GithubInstallCallbackQuery {
+    installation_id: i64,
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
+    setup_action: Option<String>,
+}
+
+pub async fn github_install_callback(
+    State(app): State<AppState>,
+    jar: CookieJar,
+    Query(q): Query<GithubInstallCallbackQuery>,
+) -> AppResult<Response> {
+    let expected = jar.get(INSTALL_STATE_COOKIE).map(|c| c.value().to_string());
+    if expected.as_deref() != q.state.as_deref() {
+        return Err(AppError::bad_request("GitHub install state mismatch"));
+    }
+    let Some(user) = optional_session_user(&app, &jar).await? else {
+        return Ok(Redirect::to("/auth/github/login?next=/settings").into_response());
+    };
+
+    if q.setup_action.as_deref() == Some("request") {
+        // Organization owners still need to approve the installation.
+        let next = jar
+            .get(INSTALL_NEXT_COOKIE)
+            .and_then(|c| safe_next(Some(c.value())))
+            .unwrap_or_else(|| "/settings?welcome=github".to_string());
+        return Ok((jar, Redirect::to(&next)).into_response());
+    }
+
+    let info = app
+        .github
+        .get_installation(q.installation_id)
+        .await
+        .map_err(AppError::Other)?;
+    store::upsert_github_installation(
+        &app.db,
+        info.id,
+        info.account.id,
+        &info.account.login,
+        &info.account.kind,
+        Some(user.id),
+    )
+    .await?;
+
+    let next = jar
+        .get(INSTALL_NEXT_COOKIE)
+        .and_then(|c| safe_next(Some(c.value())))
+        .unwrap_or_else(|| "/settings?welcome=github".to_string());
+    let jar = jar
+        .remove(clear_cookie(INSTALL_STATE_COOKIE))
+        .remove(clear_cookie(INSTALL_NEXT_COOKIE));
+    Ok((jar, Redirect::to(&next)).into_response())
+}
+
+pub async fn github_disconnect(
+    State(app): State<AppState>,
+    user: AuthUser,
+) -> AppResult<StatusCode> {
+    store::delete_identity(&app.db, user.0.id, GitProvider::Github).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Serialize)]
+pub struct ConnectionView {
+    connected: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    login: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    avatar_url: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct InstallationView {
+    id: i64,
+    account_login: String,
+    account_type: String,
+}
+
+#[derive(Serialize)]
+pub struct Connections {
+    forgejo_configured: bool,
+    github_configured: bool,
+    forgejo: ConnectionView,
+    github: ConnectionView,
+    github_installations: Vec<InstallationView>,
+}
+
+pub async fn connections(
+    State(app): State<AppState>,
+    user: AuthUser,
+) -> AppResult<Json<Connections>> {
+    let identity = |provider: GitProvider| {
+        let db = app.db.clone();
+        let user_id = user.0.id;
+        async move {
+            let row: Option<(String, Option<String>)> = sqlx::query_as(
+                "SELECT login, avatar_url FROM identities WHERE user_id = ?1 AND provider = ?2",
+            )
+            .bind(user_id)
+            .bind(provider.as_str())
+            .fetch_optional(&db)
+            .await?;
+            Ok::<_, sqlx::Error>(row)
+        }
+    };
+    let (forgejo, github) = tokio::join!(
+        identity(GitProvider::Forgejo),
+        identity(GitProvider::Github)
+    );
+    let forgejo = forgejo?;
+    let github = github?;
+    let installations = store::list_github_installations_for_user(&app.db, user.0.id).await?;
+    Ok(Json(Connections {
+        forgejo_configured: !app.config.forgejo.oauth_client_id.is_empty(),
+        github_configured: app.github.is_configured(),
+        forgejo: ConnectionView {
+            connected: forgejo.is_some(),
+            login: forgejo.as_ref().map(|r| r.0.clone()),
+            avatar_url: forgejo.and_then(|r| r.1),
+        },
+        github: ConnectionView {
+            connected: github.is_some(),
+            login: github.as_ref().map(|r| r.0.clone()),
+            avatar_url: github.and_then(|r| r.1),
+        },
+        github_installations: installations
+            .into_iter()
+            .map(|(id, account_login, account_type)| InstallationView {
+                id,
+                account_login,
+                account_type,
+            })
+            .collect(),
+    }))
 }
 
 /// Tiny CRC32 (dev-login only; not security-sensitive).

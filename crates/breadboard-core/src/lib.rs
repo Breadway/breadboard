@@ -124,6 +124,41 @@ impl IssueType {
     }
 }
 
+/// The git host a project or issue is synced with.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GitProvider {
+    #[default]
+    Forgejo,
+    Github,
+}
+
+impl GitProvider {
+    pub const ALL: [GitProvider; 2] = [GitProvider::Forgejo, GitProvider::Github];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            GitProvider::Forgejo => "forgejo",
+            GitProvider::Github => "github",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "forgejo" => Some(GitProvider::Forgejo),
+            "github" => Some(GitProvider::Github),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            GitProvider::Forgejo => "Forgejo",
+            GitProvider::Github => "GitHub",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum LinkKind {
@@ -211,11 +246,30 @@ pub struct Project {
     /// Key prefix, e.g. `BREAD`, `BAR`, `ROAD`.
     pub key: String,
     pub name: String,
-    /// `owner/repo` on git.breadway.dev, or `None` for a native project.
+    /// `owner/repo` on the configured host, or `None` for a native project.
     pub forgejo_repo: Option<String>,
+    /// Host the repo lives on. Meaningless when `forgejo_repo` is `None`.
+    #[serde(default)]
+    pub provider: GitProvider,
+    /// Account that can always edit and share the project. Legacy projects
+    /// created before ownership existed may be unowned until an admin claims
+    /// them.
+    #[serde(default)]
+    pub owner_id: Option<i64>,
+    /// `public` projects are readable by every signed-in user; `private`
+    /// projects are readable by the owner and project members only.
+    #[serde(default = "default_visibility")]
+    pub visibility: String,
+    /// Number of explicit shares. The owner is not counted.
+    #[serde(default)]
+    pub member_count: i64,
     /// Next issue number for this project's key counter.
     pub next_number: i64,
     pub archived: bool,
+}
+
+fn default_visibility() -> String {
+    "public".to_string()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -250,6 +304,9 @@ pub struct ForgejoRef {
     /// `owner/repo`.
     pub repo: String,
     pub number: i64,
+    /// Host this ref lives on. Older rows and clients default to Forgejo.
+    #[serde(default)]
+    pub provider: GitProvider,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -281,6 +338,9 @@ pub struct Issue {
     pub cycle_id: Option<i64>,
     pub labels: Vec<String>,
     pub links: Vec<IssueLink>,
+    /// Host this issue is synced with. Native issues use the default.
+    #[serde(default)]
+    pub provider: GitProvider,
     /// Most recent handoff note left when a claim was released, when one
     /// exists. Embedded so a board card and the issue drawer can show it
     /// without a second request; the full history is `GET

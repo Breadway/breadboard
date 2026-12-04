@@ -678,6 +678,8 @@ async fn projects(client: &Client, action: ProjectAction) -> Result<()> {
                     key,
                     name,
                     forgejo_repo: None,
+                    provider: Default::default(),
+                    visibility: None,
                 })
                 .await?;
             println!("created project {} ({})", p.key, p.name);

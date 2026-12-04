@@ -24,7 +24,7 @@ pub struct TestApp {
 }
 
 pub async fn spawn() -> TestApp {
-    spawn_full(None, None, |_| {}).await
+    spawn_configured(|_| {}).await
 }
 
 /// Server logs captured by the test subscriber. Tests that must prove a secret
@@ -91,6 +91,11 @@ pub async fn spawn_with_claim_limits(per_agent: i64, per_orchestrator: i64) -> T
 /// Spawn with a prepared usage config (billing modes and allowance tables).
 pub async fn spawn_with_usage(mutate: impl FnOnce(&mut UsageConfig)) -> TestApp {
     spawn_full(None, None, mutate).await
+}
+
+/// Spawn with a config mutator, for tests that need provider credentials.
+pub async fn spawn_configured(configure: impl FnOnce(&mut Config)) -> TestApp {
+    spawn_full_with(None, None, |_| {}, configure).await
 }
 
 async fn spawn_full(
@@ -189,8 +194,12 @@ async fn spawn_full_with(
 
 /// Hex HMAC-SHA256 of `body` with the test webhook secret.
 pub fn sign(body: &[u8]) -> String {
+    sign_with(WEBHOOK_SECRET, body)
+}
+
+pub fn sign_with(secret: &str, body: &[u8]) -> String {
     use hmac::{Hmac, Mac};
-    let mut mac = Hmac::<sha2::Sha256>::new_from_slice(WEBHOOK_SECRET.as_bytes()).unwrap();
+    let mut mac = Hmac::<sha2::Sha256>::new_from_slice(secret.as_bytes()).unwrap();
     mac.update(body);
     hex::encode(mac.finalize().into_bytes())
 }

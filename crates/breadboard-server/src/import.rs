@@ -250,7 +250,10 @@ pub async fn run(state: &AppState, req: &ImportRequest) -> AppResult<ImportResul
                     }
                 }
                 let repo_enabled = if let Some(repo) = &project.forgejo_repo {
-                    matches!(store::repo_enabled(&state.db, repo).await, Ok(true))
+                    matches!(
+                        store::repo_enabled(&state.db, project.provider, repo).await,
+                        Ok(true)
+                    )
                 } else {
                     false
                 };
@@ -262,7 +265,10 @@ pub async fn run(state: &AppState, req: &ImportRequest) -> AppResult<ImportResul
             if req.dry_run {
                 result.issues_created.push(title.clone());
                 let repo_enabled = if let Some(repo) = &project.forgejo_repo {
-                    matches!(store::repo_enabled(&state.db, repo).await, Ok(true))
+                    matches!(
+                        store::repo_enabled(&state.db, project.provider, repo).await,
+                        Ok(true)
+                    )
                 } else {
                     false
                 };

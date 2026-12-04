@@ -4,13 +4,13 @@
 mod common;
 
 use breadboard_core::{BoardEvent, IssueType, LinkKind, Status, SyncSource};
-use breadboard_server::forgejo::{FgComment, FgIssue, FgMilestone, FgUser};
+use breadboard_server::forgejo::{RemoteComment, RemoteIssue, RemoteMilestone, RemoteUser};
 use breadboard_server::{store, sync};
 use chrono::{Duration, Utc};
 use serde_json::json;
 
-fn fg_issue(number: i64, title: &str, updated: chrono::DateTime<Utc>) -> FgIssue {
-    FgIssue {
+fn fg_issue(number: i64, title: &str, updated: chrono::DateTime<Utc>) -> RemoteIssue {
+    RemoteIssue {
         number,
         title: title.into(),
         body: String::new(),
@@ -39,25 +39,43 @@ async fn inbound_import_update_drift_and_echo() {
     let repo = "Breadway/bread";
 
     // Map the repo to a project + enable sync.
-    store::upsert_project_for_repo(&app.db, "BREAD", "bread", repo)
+    store::upsert_project_for_repo(
+        &app.db,
+        "BREAD",
+        "bread",
+        repo,
+        breadboard_core::GitProvider::Forgejo,
+        Some(1),
+    )
+    .await
+    .unwrap();
+    store::upsert_repo(&app.db, breadboard_core::GitProvider::Forgejo, repo, true)
         .await
         .unwrap();
-    store::upsert_repo(&app.db, repo, true).await.unwrap();
-    let project = store::get_project_by_repo(&app.db, repo).await.unwrap();
+    let project = store::get_project_by_repo(&app.db, breadboard_core::GitProvider::Forgejo, repo)
+        .await
+        .unwrap();
 
     // 1. First webhook: imports the issue.
     let mut fg = fg_issue(7, "OSD on wrong monitor", Utc::now());
     fg.assignees = Some(vec![user("riley", 42)]);
     fg.labels = vec![label("bug"), label("ui")];
 
-    sync::apply_issue(&app.state, repo, &fg, SyncSource::ForgejoWebhook)
-        .await
-        .unwrap();
+    sync::apply_issue(
+        &app.state,
+        breadboard_core::GitProvider::Forgejo,
+        repo,
+        &fg,
+        SyncSource::ForgejoWebhook,
+    )
+    .await
+    .unwrap();
 
-    let imported = store::find_issue_by_forgejo(&app.db, repo, 7)
-        .await
-        .unwrap()
-        .expect("issue imported");
+    let imported =
+        store::find_issue_by_forgejo(&app.db, breadboard_core::GitProvider::Forgejo, repo, 7)
+            .await
+            .unwrap()
+            .expect("issue imported");
     assert_eq!(imported.key, "BREAD-1");
     assert_eq!(imported.title, "OSD on wrong monitor");
     assert_eq!(imported.labels, vec!["bug", "ui"]);
@@ -68,9 +86,15 @@ async fn inbound_import_update_drift_and_echo() {
     let before_logs = sync_log_count(&app.db, "title").await;
     let mut echo = fg.clone();
     echo.updated_at = (Utc::now() + Duration::seconds(1)).to_rfc3339();
-    sync::apply_issue(&app.state, repo, &echo, SyncSource::ForgejoWebhook)
-        .await
-        .unwrap();
+    sync::apply_issue(
+        &app.state,
+        breadboard_core::GitProvider::Forgejo,
+        repo,
+        &echo,
+        SyncSource::ForgejoWebhook,
+    )
+    .await
+    .unwrap();
     assert_eq!(sync_log_count(&app.db, "title").await, before_logs);
 
     // 3. Real inbound change, Forgejo newer: applied + logged.
@@ -78,9 +102,15 @@ async fn inbound_import_update_drift_and_echo() {
     changed.title = "OSD renders on the wrong monitor".into();
     changed.state = "closed".into();
     changed.updated_at = (Utc::now() + Duration::seconds(60)).to_rfc3339();
-    sync::apply_issue(&app.state, repo, &changed, SyncSource::ForgejoWebhook)
-        .await
-        .unwrap();
+    sync::apply_issue(
+        &app.state,
+        breadboard_core::GitProvider::Forgejo,
+        repo,
+        &changed,
+        SyncSource::ForgejoWebhook,
+    )
+    .await
+    .unwrap();
     let updated = store::get_issue_by_key(&app.db, "BREAD-1").await.unwrap();
     assert_eq!(updated.title, "OSD renders on the wrong monitor");
     assert_eq!(updated.status, Status::Done); // closed -> done
@@ -92,9 +122,15 @@ async fn inbound_import_update_drift_and_echo() {
     let mut stale = fg.clone();
     stale.title = "a stale title from the past".into();
     stale.updated_at = (Utc::now() - Duration::days(5)).to_rfc3339();
-    sync::apply_issue(&app.state, repo, &stale, SyncSource::ForgejoReconcile)
-        .await
-        .unwrap();
+    sync::apply_issue(
+        &app.state,
+        breadboard_core::GitProvider::Forgejo,
+        repo,
+        &stale,
+        SyncSource::ForgejoReconcile,
+    )
+    .await
+    .unwrap();
     let still = store::get_issue_by_key(&app.db, "BREAD-1").await.unwrap();
     assert_eq!(still.title, "OSD renders on the wrong monitor"); // unchanged
     assert_eq!(sync_log_count(&app.db, "title").await, logs_before_drift); // not logged as a change
@@ -106,15 +142,25 @@ async fn inbound_import_update_drift_and_echo() {
 async fn unmapped_repo_is_skipped() {
     let app = common::spawn().await;
     let repo = "Breadway/unmapped";
-    store::upsert_repo(&app.db, repo, true).await.unwrap();
-    let fg = fg_issue(1, "nope", Utc::now());
-    sync::apply_issue(&app.state, repo, &fg, SyncSource::ForgejoWebhook)
+    store::upsert_repo(&app.db, breadboard_core::GitProvider::Forgejo, repo, true)
         .await
         .unwrap();
-    assert!(store::find_issue_by_forgejo(&app.db, repo, 1)
-        .await
-        .unwrap()
-        .is_none());
+    let fg = fg_issue(1, "nope", Utc::now());
+    sync::apply_issue(
+        &app.state,
+        breadboard_core::GitProvider::Forgejo,
+        repo,
+        &fg,
+        SyncSource::ForgejoWebhook,
+    )
+    .await
+    .unwrap();
+    assert!(
+        store::find_issue_by_forgejo(&app.db, breadboard_core::GitProvider::Forgejo, repo, 1)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -123,15 +169,31 @@ async fn webhook_hmac_gate() {
     let base = format!("http://{}", app.addr);
     let c = reqwest::Client::new();
 
-    store::upsert_project_for_repo(&app.db, "BREAD", "bread", "Breadway/bread")
-        .await
-        .unwrap();
-    store::upsert_repo(&app.db, "Breadway/bread", true)
-        .await
-        .unwrap();
-    let project = store::get_project_by_repo(&app.db, "Breadway/bread")
-        .await
-        .unwrap();
+    store::upsert_project_for_repo(
+        &app.db,
+        "BREAD",
+        "bread",
+        "Breadway/bread",
+        breadboard_core::GitProvider::Forgejo,
+        Some(1),
+    )
+    .await
+    .unwrap();
+    store::upsert_repo(
+        &app.db,
+        breadboard_core::GitProvider::Forgejo,
+        "Breadway/bread",
+        true,
+    )
+    .await
+    .unwrap();
+    let project = store::get_project_by_repo(
+        &app.db,
+        breadboard_core::GitProvider::Forgejo,
+        "Breadway/bread",
+    )
+    .await
+    .unwrap();
     let cycle = store::create_cycle(
         &app.db,
         &breadboard_core::dto::NewCycle {
@@ -183,9 +245,14 @@ async fn webhook_hmac_gate() {
         .unwrap();
     assert_eq!(ok.status(), 200);
 
-    let imported = store::find_issue_by_forgejo(&app.db, "Breadway/bread", 99)
-        .await
-        .unwrap();
+    let imported = store::find_issue_by_forgejo(
+        &app.db,
+        breadboard_core::GitProvider::Forgejo,
+        "Breadway/bread",
+        99,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         imported.unwrap().cycle_id,
         Some(cycle.id),
@@ -197,11 +264,22 @@ async fn webhook_hmac_gate() {
 async fn new_webhook_issues_inherit_unique_cycle_default_but_history_and_prs_do_not() {
     let app = common::spawn().await;
     let repo = "Breadway/bread";
-    store::upsert_project_for_repo(&app.db, "BREAD", "bread", repo)
+    store::upsert_project_for_repo(
+        &app.db,
+        "BREAD",
+        "bread",
+        repo,
+        breadboard_core::GitProvider::Forgejo,
+        Some(1),
+    )
+    .await
+    .unwrap();
+    store::upsert_repo(&app.db, breadboard_core::GitProvider::Forgejo, repo, true)
         .await
         .unwrap();
-    store::upsert_repo(&app.db, repo, true).await.unwrap();
-    let project = store::get_project_by_repo(&app.db, repo).await.unwrap();
+    let project = store::get_project_by_repo(&app.db, breadboard_core::GitProvider::Forgejo, repo)
+        .await
+        .unwrap();
     let cycle = store::create_cycle(
         &app.db,
         &breadboard_core::dto::NewCycle {
@@ -219,36 +297,57 @@ async fn new_webhook_issues_inherit_unique_cycle_default_but_history_and_prs_do_
 
     let mut recent = fg_issue(301, "new external issue", Utc::now());
     recent.created_at = Utc::now().to_rfc3339();
-    sync::apply_issue(&app.state, repo, &recent, SyncSource::ForgejoWebhook)
-        .await
-        .unwrap();
-    let imported = store::find_issue_by_forgejo(&app.db, repo, 301)
-        .await
-        .unwrap()
-        .unwrap();
+    sync::apply_issue(
+        &app.state,
+        breadboard_core::GitProvider::Forgejo,
+        repo,
+        &recent,
+        SyncSource::ForgejoWebhook,
+    )
+    .await
+    .unwrap();
+    let imported =
+        store::find_issue_by_forgejo(&app.db, breadboard_core::GitProvider::Forgejo, repo, 301)
+            .await
+            .unwrap()
+            .unwrap();
     assert_eq!(imported.cycle_id, Some(cycle.id));
 
     let mut historical = fg_issue(302, "old backlog issue", Utc::now());
     historical.created_at = "2020-01-01T00:00:00Z".into();
-    sync::apply_issue(&app.state, repo, &historical, SyncSource::ForgejoReconcile)
-        .await
-        .unwrap();
-    let historical = store::find_issue_by_forgejo(&app.db, repo, 302)
-        .await
-        .unwrap()
-        .unwrap();
+    sync::apply_issue(
+        &app.state,
+        breadboard_core::GitProvider::Forgejo,
+        repo,
+        &historical,
+        SyncSource::ForgejoReconcile,
+    )
+    .await
+    .unwrap();
+    let historical =
+        store::find_issue_by_forgejo(&app.db, breadboard_core::GitProvider::Forgejo, repo, 302)
+            .await
+            .unwrap()
+            .unwrap();
     assert_eq!(historical.cycle_id, None);
 
     let mut pr = fg_issue(303, "pull request", Utc::now());
     pr.created_at = Utc::now().to_rfc3339();
-    pr.pull_request = Some(breadboard_server::forgejo::FgPullRequestStub { merged: false });
-    sync::apply_issue(&app.state, repo, &pr, SyncSource::ForgejoWebhook)
-        .await
-        .unwrap();
-    let pr = store::find_issue_by_forgejo(&app.db, repo, 303)
-        .await
-        .unwrap()
-        .unwrap();
+    pr.pull_request = Some(breadboard_server::forgejo::RemotePullRequestStub { merged: false });
+    sync::apply_issue(
+        &app.state,
+        breadboard_core::GitProvider::Forgejo,
+        repo,
+        &pr,
+        SyncSource::ForgejoWebhook,
+    )
+    .await
+    .unwrap();
+    let pr =
+        store::find_issue_by_forgejo(&app.db, breadboard_core::GitProvider::Forgejo, repo, 303)
+            .await
+            .unwrap()
+            .unwrap();
     assert_eq!(pr.cycle_id, None);
 
     let second = store::create_cycle(
@@ -268,13 +367,20 @@ async fn new_webhook_issues_inherit_unique_cycle_default_but_history_and_prs_do_
     let second_id = second.id;
     let mut conflict = fg_issue(304, "ambiguous defaults", Utc::now());
     conflict.created_at = Utc::now().to_rfc3339();
-    sync::apply_issue(&app.state, repo, &conflict, SyncSource::ForgejoWebhook)
-        .await
-        .unwrap();
-    let imported = store::find_issue_by_forgejo(&app.db, repo, 304)
-        .await
-        .unwrap()
-        .unwrap();
+    sync::apply_issue(
+        &app.state,
+        breadboard_core::GitProvider::Forgejo,
+        repo,
+        &conflict,
+        SyncSource::ForgejoWebhook,
+    )
+    .await
+    .unwrap();
+    let imported =
+        store::find_issue_by_forgejo(&app.db, breadboard_core::GitProvider::Forgejo, repo, 304)
+            .await
+            .unwrap()
+            .unwrap();
     assert_ne!(imported.cycle_id, Some(second_id));
     assert_eq!(imported.cycle_id, None);
 }
@@ -283,11 +389,22 @@ async fn new_webhook_issues_inherit_unique_cycle_default_but_history_and_prs_do_
 async fn reconcile_new_external_issues_inherit_project_cycle_default() {
     let app = common::spawn().await;
     let repo = "Breadway/bread";
-    store::upsert_project_for_repo(&app.db, "BREAD", "bread", repo)
+    store::upsert_project_for_repo(
+        &app.db,
+        "BREAD",
+        "bread",
+        repo,
+        breadboard_core::GitProvider::Forgejo,
+        Some(1),
+    )
+    .await
+    .unwrap();
+    store::upsert_repo(&app.db, breadboard_core::GitProvider::Forgejo, repo, true)
         .await
         .unwrap();
-    store::upsert_repo(&app.db, repo, true).await.unwrap();
-    let project = store::get_project_by_repo(&app.db, repo).await.unwrap();
+    let project = store::get_project_by_repo(&app.db, breadboard_core::GitProvider::Forgejo, repo)
+        .await
+        .unwrap();
     let cycle = store::create_cycle(
         &app.db,
         &breadboard_core::dto::NewCycle {
@@ -305,13 +422,20 @@ async fn reconcile_new_external_issues_inherit_project_cycle_default() {
 
     let mut external = fg_issue(401, "reconcile import", Utc::now());
     external.created_at = Utc::now().to_rfc3339();
-    sync::apply_issue(&app.state, repo, &external, SyncSource::ForgejoReconcile)
-        .await
-        .unwrap();
-    let imported = store::find_issue_by_forgejo(&app.db, repo, 401)
-        .await
-        .unwrap()
-        .unwrap();
+    sync::apply_issue(
+        &app.state,
+        breadboard_core::GitProvider::Forgejo,
+        repo,
+        &external,
+        SyncSource::ForgejoReconcile,
+    )
+    .await
+    .unwrap();
+    let imported =
+        store::find_issue_by_forgejo(&app.db, breadboard_core::GitProvider::Forgejo, repo, 401)
+            .await
+            .unwrap()
+            .unwrap();
     assert_eq!(imported.cycle_id, Some(cycle.id));
 }
 
@@ -319,37 +443,59 @@ async fn reconcile_new_external_issues_inherit_project_cycle_default() {
 async fn pr_import_and_milestone_sync() {
     let app = common::spawn().await;
     let repo = "Breadway/bread";
-    store::upsert_project_for_repo(&app.db, "BREAD", "bread", repo)
+    store::upsert_project_for_repo(
+        &app.db,
+        "BREAD",
+        "bread",
+        repo,
+        breadboard_core::GitProvider::Forgejo,
+        Some(1),
+    )
+    .await
+    .unwrap();
+    store::upsert_repo(&app.db, breadboard_core::GitProvider::Forgejo, repo, true)
         .await
         .unwrap();
-    store::upsert_repo(&app.db, repo, true).await.unwrap();
 
     // A PR (is_pr via pull_request field) with a milestone.
     let mut pr = fg_issue(12, "add the sync engine", Utc::now());
-    pr.pull_request = Some(breadboard_server::forgejo::FgPullRequestStub { merged: false });
-    pr.milestone = Some(FgMilestone {
+    pr.pull_request = Some(breadboard_server::forgejo::RemotePullRequestStub { merged: false });
+    pr.milestone = Some(RemoteMilestone {
         title: "v1.0".into(),
     });
-    sync::apply_issue(&app.state, repo, &pr, SyncSource::ForgejoWebhook)
-        .await
-        .unwrap();
+    sync::apply_issue(
+        &app.state,
+        breadboard_core::GitProvider::Forgejo,
+        repo,
+        &pr,
+        SyncSource::ForgejoWebhook,
+    )
+    .await
+    .unwrap();
 
-    let imported = store::find_issue_by_forgejo(&app.db, repo, 12)
-        .await
-        .unwrap()
-        .unwrap();
+    let imported =
+        store::find_issue_by_forgejo(&app.db, breadboard_core::GitProvider::Forgejo, repo, 12)
+            .await
+            .unwrap()
+            .unwrap();
     assert_eq!(imported.issue_type, IssueType::Pr);
     assert_eq!(imported.milestone.as_deref(), Some("v1.0"));
 
     // Milestone change flows in.
     let mut pr2 = pr.clone();
-    pr2.milestone = Some(FgMilestone {
+    pr2.milestone = Some(RemoteMilestone {
         title: "v1.1".into(),
     });
     pr2.updated_at = (Utc::now() + Duration::seconds(30)).to_rfc3339();
-    sync::apply_issue(&app.state, repo, &pr2, SyncSource::ForgejoReconcile)
-        .await
-        .unwrap();
+    sync::apply_issue(
+        &app.state,
+        breadboard_core::GitProvider::Forgejo,
+        repo,
+        &pr2,
+        SyncSource::ForgejoReconcile,
+    )
+    .await
+    .unwrap();
     let again = store::get_issue_by_key(&app.db, "BREAD-1").await.unwrap();
     assert_eq!(again.milestone.as_deref(), Some("v1.1"));
     assert!(sync_log_count(&app.db, "milestone").await >= 1);
@@ -359,14 +505,29 @@ async fn pr_import_and_milestone_sync() {
 async fn breadboard_comment_absorbs_its_own_echo() {
     let app = common::spawn().await;
     let repo = "Breadway/bread";
-    store::upsert_project_for_repo(&app.db, "BREAD", "bread", repo)
+    store::upsert_project_for_repo(
+        &app.db,
+        "BREAD",
+        "bread",
+        repo,
+        breadboard_core::GitProvider::Forgejo,
+        Some(1),
+    )
+    .await
+    .unwrap();
+    store::upsert_repo(&app.db, breadboard_core::GitProvider::Forgejo, repo, true)
         .await
         .unwrap();
-    store::upsert_repo(&app.db, repo, true).await.unwrap();
     let fg = fg_issue(3, "issue with comments", Utc::now());
-    sync::apply_issue(&app.state, repo, &fg, SyncSource::ForgejoWebhook)
-        .await
-        .unwrap();
+    sync::apply_issue(
+        &app.state,
+        breadboard_core::GitProvider::Forgejo,
+        repo,
+        &fg,
+        SyncSource::ForgejoWebhook,
+    )
+    .await
+    .unwrap();
     let issue = store::get_issue_by_key(&app.db, "BREAD-1").await.unwrap();
 
     // breadboard-authored comment (no external_id; Forgejo not configured in tests).
@@ -376,16 +537,22 @@ async fn breadboard_comment_absorbs_its_own_echo() {
     assert!(local.external_id.is_none());
 
     // The webhook echo of that same comment arrives.
-    let echo = FgComment {
+    let echo = RemoteComment {
         id: 555,
         body: "looks good to me".into(),
         user: None,
         created_at: Utc::now().to_rfc3339(),
         updated_at: Utc::now().to_rfc3339(),
     };
-    sync::apply_comment(&app.state, repo, 3, &echo)
-        .await
-        .unwrap();
+    sync::apply_comment(
+        &app.state,
+        breadboard_core::GitProvider::Forgejo,
+        repo,
+        3,
+        &echo,
+    )
+    .await
+    .unwrap();
 
     let comments = store::list_comments(&app.db, issue.id).await.unwrap();
     assert_eq!(comments.len(), 1, "echo claimed the local comment, no dup");
@@ -400,12 +567,22 @@ async fn breadboard_comment_absorbs_its_own_echo() {
 async fn breadboard_comment_echo_after_writeback_recorded() {
     let app = common::spawn().await;
     let repo = "Breadway/bread";
-    store::upsert_project_for_repo(&app.db, "BREAD", "bread", repo)
+    store::upsert_project_for_repo(
+        &app.db,
+        "BREAD",
+        "bread",
+        repo,
+        breadboard_core::GitProvider::Forgejo,
+        Some(1),
+    )
+    .await
+    .unwrap();
+    store::upsert_repo(&app.db, breadboard_core::GitProvider::Forgejo, repo, true)
         .await
         .unwrap();
-    store::upsert_repo(&app.db, repo, true).await.unwrap();
     sync::apply_issue(
         &app.state,
+        breadboard_core::GitProvider::Forgejo,
         repo,
         &fg_issue(3, "issue with comments", Utc::now()),
         SyncSource::ForgejoWebhook,
@@ -423,16 +600,22 @@ async fn breadboard_comment_echo_after_writeback_recorded() {
         .unwrap();
 
     // Forgejo echoes it back, attributed to the service account (user 7).
-    let echo = FgComment {
+    let echo = RemoteComment {
         id: 900,
         body: "ship it".into(),
         user: Some(user("breadboard-bot", 7)),
         created_at: Utc::now().to_rfc3339(),
         updated_at: (Utc::now() + Duration::seconds(1)).to_rfc3339(),
     };
-    sync::apply_comment(&app.state, repo, 3, &echo)
-        .await
-        .unwrap();
+    sync::apply_comment(
+        &app.state,
+        breadboard_core::GitProvider::Forgejo,
+        repo,
+        3,
+        &echo,
+    )
+    .await
+    .unwrap();
 
     let comments = store::list_comments(&app.db, issue.id).await.unwrap();
     assert_eq!(comments.len(), 1, "echo updated in place, no dup");
@@ -450,12 +633,22 @@ async fn breadboard_comment_echo_after_writeback_recorded() {
 async fn forgejo_origin_comment_imported_once() {
     let app = common::spawn().await;
     let repo = "Breadway/bread";
-    store::upsert_project_for_repo(&app.db, "BREAD", "bread", repo)
+    store::upsert_project_for_repo(
+        &app.db,
+        "BREAD",
+        "bread",
+        repo,
+        breadboard_core::GitProvider::Forgejo,
+        Some(1),
+    )
+    .await
+    .unwrap();
+    store::upsert_repo(&app.db, breadboard_core::GitProvider::Forgejo, repo, true)
         .await
         .unwrap();
-    store::upsert_repo(&app.db, repo, true).await.unwrap();
     sync::apply_issue(
         &app.state,
+        breadboard_core::GitProvider::Forgejo,
         repo,
         &fg_issue(4, "forgejo side chat", Utc::now()),
         SyncSource::ForgejoWebhook,
@@ -464,20 +657,32 @@ async fn forgejo_origin_comment_imported_once() {
     .unwrap();
     let issue = store::get_issue_by_key(&app.db, "BREAD-1").await.unwrap();
 
-    let fg_comment = FgComment {
+    let fg_comment = RemoteComment {
         id: 1234,
         body: "found it in the logs".into(),
         user: Some(user("otherdev", 88)),
         created_at: Utc::now().to_rfc3339(),
         updated_at: Utc::now().to_rfc3339(),
     };
-    sync::apply_comment(&app.state, repo, 4, &fg_comment)
-        .await
-        .unwrap();
+    sync::apply_comment(
+        &app.state,
+        breadboard_core::GitProvider::Forgejo,
+        repo,
+        4,
+        &fg_comment,
+    )
+    .await
+    .unwrap();
     // Redelivery (Forgejo retry, or a reconcile-style re-apply): still one row.
-    sync::apply_comment(&app.state, repo, 4, &fg_comment)
-        .await
-        .unwrap();
+    sync::apply_comment(
+        &app.state,
+        breadboard_core::GitProvider::Forgejo,
+        repo,
+        4,
+        &fg_comment,
+    )
+    .await
+    .unwrap();
 
     let comments = store::list_comments(&app.db, issue.id).await.unwrap();
     assert_eq!(comments.len(), 1);
@@ -494,12 +699,22 @@ async fn forgejo_origin_comment_imported_once() {
 async fn forgejo_comment_edit_updates_in_place() {
     let app = common::spawn().await;
     let repo = "Breadway/bread";
-    store::upsert_project_for_repo(&app.db, "BREAD", "bread", repo)
+    store::upsert_project_for_repo(
+        &app.db,
+        "BREAD",
+        "bread",
+        repo,
+        breadboard_core::GitProvider::Forgejo,
+        Some(1),
+    )
+    .await
+    .unwrap();
+    store::upsert_repo(&app.db, breadboard_core::GitProvider::Forgejo, repo, true)
         .await
         .unwrap();
-    store::upsert_repo(&app.db, repo, true).await.unwrap();
     sync::apply_issue(
         &app.state,
+        breadboard_core::GitProvider::Forgejo,
         repo,
         &fg_issue(5, "edited comment", Utc::now()),
         SyncSource::ForgejoWebhook,
@@ -508,18 +723,34 @@ async fn forgejo_comment_edit_updates_in_place() {
     .unwrap();
     let issue = store::get_issue_by_key(&app.db, "BREAD-1").await.unwrap();
 
-    let mut c = FgComment {
+    let mut c = RemoteComment {
         id: 42,
         body: "frist".into(),
         user: Some(user("typo", 5)),
         created_at: Utc::now().to_rfc3339(),
         updated_at: Utc::now().to_rfc3339(),
     };
-    sync::apply_comment(&app.state, repo, 5, &c).await.unwrap();
+    sync::apply_comment(
+        &app.state,
+        breadboard_core::GitProvider::Forgejo,
+        repo,
+        5,
+        &c,
+    )
+    .await
+    .unwrap();
 
     c.body = "first".into();
     c.updated_at = (Utc::now() + Duration::seconds(30)).to_rfc3339();
-    sync::apply_comment(&app.state, repo, 5, &c).await.unwrap();
+    sync::apply_comment(
+        &app.state,
+        breadboard_core::GitProvider::Forgejo,
+        repo,
+        5,
+        &c,
+    )
+    .await
+    .unwrap();
 
     let comments = store::list_comments(&app.db, issue.id).await.unwrap();
     assert_eq!(comments.len(), 1, "edit updates in place");
@@ -561,16 +792,31 @@ fn drain_drift(
 async fn reconcile_drift_signals_a_missed_webhook() {
     let app = common::spawn().await;
     let repo = "Breadway/bread";
-    store::upsert_project_for_repo(&app.db, "BREAD", "bread", repo)
+    store::upsert_project_for_repo(
+        &app.db,
+        "BREAD",
+        "bread",
+        repo,
+        breadboard_core::GitProvider::Forgejo,
+        Some(1),
+    )
+    .await
+    .unwrap();
+    store::upsert_repo(&app.db, breadboard_core::GitProvider::Forgejo, repo, true)
         .await
         .unwrap();
-    store::upsert_repo(&app.db, repo, true).await.unwrap();
 
     // Import via the webhook fast path.
     let fg = fg_issue(7, "OSD on wrong monitor", Utc::now());
-    sync::apply_issue(&app.state, repo, &fg, SyncSource::ForgejoWebhook)
-        .await
-        .unwrap();
+    sync::apply_issue(
+        &app.state,
+        breadboard_core::GitProvider::Forgejo,
+        repo,
+        &fg,
+        SyncSource::ForgejoWebhook,
+    )
+    .await
+    .unwrap();
 
     let mut rx = app.state.bus.subscribe();
 
@@ -579,9 +825,15 @@ async fn reconcile_drift_signals_a_missed_webhook() {
     let mut changed = fg.clone();
     changed.title = "OSD renders on the wrong monitor".into();
     changed.updated_at = (Utc::now() + Duration::seconds(60)).to_rfc3339();
-    sync::apply_issue(&app.state, repo, &changed, SyncSource::ForgejoReconcile)
-        .await
-        .unwrap();
+    sync::apply_issue(
+        &app.state,
+        breadboard_core::GitProvider::Forgejo,
+        repo,
+        &changed,
+        SyncSource::ForgejoReconcile,
+    )
+    .await
+    .unwrap();
 
     assert_eq!(
         drain_drift(&mut rx),
@@ -606,9 +858,15 @@ async fn reconcile_drift_signals_a_missed_webhook() {
     let mut stale = fg.clone();
     stale.title = "a title from the past".into();
     stale.updated_at = (Utc::now() - Duration::days(5)).to_rfc3339();
-    sync::apply_issue(&app.state, repo, &stale, SyncSource::ForgejoReconcile)
-        .await
-        .unwrap();
+    sync::apply_issue(
+        &app.state,
+        breadboard_core::GitProvider::Forgejo,
+        repo,
+        &stale,
+        SyncSource::ForgejoReconcile,
+    )
+    .await
+    .unwrap();
 
     let drift = drain_drift(&mut rx);
     assert_eq!(drift.len(), 1);
@@ -628,9 +886,15 @@ async fn reconcile_drift_signals_a_missed_webhook() {
     let mut ooo = fg.clone();
     ooo.title = "another stale title".into();
     ooo.updated_at = (Utc::now() - Duration::days(3)).to_rfc3339();
-    sync::apply_issue(&app.state, repo, &ooo, SyncSource::ForgejoWebhook)
-        .await
-        .unwrap();
+    sync::apply_issue(
+        &app.state,
+        breadboard_core::GitProvider::Forgejo,
+        repo,
+        &ooo,
+        SyncSource::ForgejoWebhook,
+    )
+    .await
+    .unwrap();
     assert!(
         drain_drift(&mut rx).is_empty(),
         "webhook path stays silent on divergence"
@@ -646,8 +910,8 @@ fn pr_issue(
     merged: bool,
     body: &str,
     updated: chrono::DateTime<Utc>,
-) -> FgIssue {
-    FgIssue {
+) -> RemoteIssue {
+    RemoteIssue {
         number,
         title: title.into(),
         body: body.into(),
@@ -660,17 +924,26 @@ fn pr_issue(
         assignees: None,
         milestone: None,
         user: None,
-        pull_request: Some(breadboard_server::forgejo::FgPullRequestStub { merged }),
+        pull_request: Some(breadboard_server::forgejo::RemotePullRequestStub { merged }),
         created_at: "2026-09-01T00:00:00Z".into(),
         updated_at: updated.to_rfc3339(),
     }
 }
 
 async fn ensure_repo_and_project(app: &common::TestApp, repo: &str, key: &str) {
-    store::upsert_project_for_repo(&app.db, key, "test", repo)
+    store::upsert_project_for_repo(
+        &app.db,
+        key,
+        "test",
+        repo,
+        breadboard_core::GitProvider::Forgejo,
+        Some(1),
+    )
+    .await
+    .unwrap();
+    store::upsert_repo(&app.db, breadboard_core::GitProvider::Forgejo, repo, true)
         .await
         .unwrap();
-    store::upsert_repo(&app.db, repo, true).await.unwrap();
 }
 
 /// Import a non-PR issue via the sync path to allocate a deterministic breadboard key
@@ -684,14 +957,20 @@ async fn import_target_issue(
 ) -> breadboard_core::Issue {
     let mut fg = fg_issue(number, title, Utc::now());
     fg.labels = labels.iter().map(|n| label(n)).collect();
-    sync::apply_issue(&app.state, repo, &fg, SyncSource::ForgejoWebhook)
-        .await
-        .unwrap();
+    sync::apply_issue(
+        &app.state,
+        breadboard_core::GitProvider::Forgejo,
+        repo,
+        &fg,
+        SyncSource::ForgejoWebhook,
+    )
+    .await
+    .unwrap();
     // The first issue for this project will be <KEY>-1.
     // We don't know the project key here; caller passes it or we fetch.
     // For these tests we always use a fresh project per test so first target is KEY-1.
     // Return by looking up the just-imported number.
-    store::find_issue_by_forgejo(&app.db, repo, number)
+    store::find_issue_by_forgejo(&app.db, breadboard_core::GitProvider::Forgejo, repo, number)
         .await
         .unwrap()
         .unwrap()
@@ -716,9 +995,15 @@ async fn closed_unmerged_pr_does_not_mark_targets_done() {
         "Closes TST-1",
         Utc::now(),
     );
-    sync::apply_issue(&app.state, repo, &pr, SyncSource::ForgejoWebhook)
-        .await
-        .unwrap();
+    sync::apply_issue(
+        &app.state,
+        breadboard_core::GitProvider::Forgejo,
+        repo,
+        &pr,
+        SyncSource::ForgejoWebhook,
+    )
+    .await
+    .unwrap();
 
     let t = store::get_issue_by_key(&app.db, "TST-1").await.unwrap();
     assert_ne!(
@@ -738,9 +1023,15 @@ async fn merged_pr_marks_targets_done() {
     assert_eq!(target.key, "TST-1");
 
     let pr = pr_issue(11, "land it", true, true, "Closes TST-1", Utc::now());
-    sync::apply_issue(&app.state, repo, &pr, SyncSource::ForgejoWebhook)
-        .await
-        .unwrap();
+    sync::apply_issue(
+        &app.state,
+        breadboard_core::GitProvider::Forgejo,
+        repo,
+        &pr,
+        SyncSource::ForgejoWebhook,
+    )
+    .await
+    .unwrap();
 
     let t = store::get_issue_by_key(&app.db, "TST-1").await.unwrap();
     assert_eq!(t.status, Status::Done, "merged PR should cascade done");
@@ -770,9 +1061,15 @@ async fn merged_pr_with_verify_before_done_label_goes_to_review() {
         "Closes TST-1",
         Utc::now(),
     );
-    sync::apply_issue(&app.state, repo, &pr, SyncSource::ForgejoWebhook)
-        .await
-        .unwrap();
+    sync::apply_issue(
+        &app.state,
+        breadboard_core::GitProvider::Forgejo,
+        repo,
+        &pr,
+        SyncSource::ForgejoWebhook,
+    )
+    .await
+    .unwrap();
 
     let t = store::get_issue_by_key(&app.db, "TST-1").await.unwrap();
     assert_eq!(
@@ -795,9 +1092,15 @@ async fn merged_pr_with_verify_before_done_label_goes_to_review() {
     )
     .await
     .unwrap();
-    sync::apply_issue(&app.state, repo, &pr, SyncSource::ForgejoWebhook)
-        .await
-        .unwrap();
+    sync::apply_issue(
+        &app.state,
+        breadboard_core::GitProvider::Forgejo,
+        repo,
+        &pr,
+        SyncSource::ForgejoWebhook,
+    )
+    .await
+    .unwrap();
 
     let t = store::get_issue_by_key(&app.db, "TST-1").await.unwrap();
     assert_eq!(
@@ -839,9 +1142,15 @@ async fn merged_pr_with_outstanding_review_is_held_in_review() {
         "Closes TST-1",
         Utc::now(),
     );
-    sync::apply_issue(&app.state, repo, &pr, SyncSource::ForgejoWebhook)
-        .await
-        .unwrap();
+    sync::apply_issue(
+        &app.state,
+        breadboard_core::GitProvider::Forgejo,
+        repo,
+        &pr,
+        SyncSource::ForgejoWebhook,
+    )
+    .await
+    .unwrap();
 
     let t = store::get_issue_by_key(&app.db, "TST-1").await.unwrap();
     assert_eq!(
@@ -883,9 +1192,15 @@ async fn reopen_pr_does_not_cascade_done() {
 
     // Merge first.
     let pr_done = pr_issue(13, "temp merge", true, true, "Closes TST-1", Utc::now());
-    sync::apply_issue(&app.state, repo, &pr_done, SyncSource::ForgejoWebhook)
-        .await
-        .unwrap();
+    sync::apply_issue(
+        &app.state,
+        breadboard_core::GitProvider::Forgejo,
+        repo,
+        &pr_done,
+        SyncSource::ForgejoWebhook,
+    )
+    .await
+    .unwrap();
     let t = store::get_issue_by_key(&app.db, "TST-1").await.unwrap();
     assert_eq!(t.status, Status::Done);
 
@@ -898,9 +1213,15 @@ async fn reopen_pr_does_not_cascade_done() {
         "Closes TST-1",
         Utc::now() + Duration::seconds(2),
     );
-    sync::apply_issue(&app.state, repo, &pr_open, SyncSource::ForgejoWebhook)
-        .await
-        .unwrap();
+    sync::apply_issue(
+        &app.state,
+        breadboard_core::GitProvider::Forgejo,
+        repo,
+        &pr_open,
+        SyncSource::ForgejoWebhook,
+    )
+    .await
+    .unwrap();
 
     let t2 = store::get_issue_by_key(&app.db, "TST-1").await.unwrap();
     // Reopen of PR must not touch the target status (remains done until explicit move).
@@ -924,7 +1245,14 @@ async fn reconcile_import_waits_for_a_busy_writer() {
     let holder = app.db.begin_with("BEGIN IMMEDIATE").await.unwrap();
     let state = app.state.clone();
     let import = tokio::spawn(async move {
-        sync::apply_issue(&state, repo, &fg, SyncSource::ForgejoReconcile).await
+        sync::apply_issue(
+            &state,
+            breadboard_core::GitProvider::Forgejo,
+            repo,
+            &fg,
+            SyncSource::ForgejoReconcile,
+        )
+        .await
     });
     // Let the import reach its first write while the lock is held.
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
@@ -938,10 +1266,11 @@ async fn reconcile_import_waits_for_a_busy_writer() {
         result.is_ok(),
         "reconcile import failed under contention: {result:?}"
     );
-    let imported = store::find_issue_by_forgejo(&app.db, repo, 500)
-        .await
-        .unwrap()
-        .expect("issue imported despite the busy writer");
+    let imported =
+        store::find_issue_by_forgejo(&app.db, breadboard_core::GitProvider::Forgejo, repo, 500)
+            .await
+            .unwrap()
+            .expect("issue imported despite the busy writer");
     assert_eq!(imported.title, "imported under contention");
 }
 
@@ -957,24 +1286,38 @@ async fn reconcile_heals_closing_links_when_target_arrives_after_pr() {
 
     // Arrival order 1: merged PR referencing a target breadboard has not seen.
     let pr = pr_issue(600, "land it", true, true, "Closes #501", Utc::now());
-    sync::apply_issue(&app.state, repo, &pr, SyncSource::ForgejoWebhook)
-        .await
-        .unwrap();
-    let pr_card = store::find_issue_by_forgejo(&app.db, repo, 600)
-        .await
-        .unwrap()
-        .unwrap();
+    sync::apply_issue(
+        &app.state,
+        breadboard_core::GitProvider::Forgejo,
+        repo,
+        &pr,
+        SyncSource::ForgejoWebhook,
+    )
+    .await
+    .unwrap();
+    let pr_card =
+        store::find_issue_by_forgejo(&app.db, breadboard_core::GitProvider::Forgejo, repo, 600)
+            .await
+            .unwrap()
+            .unwrap();
     assert_eq!(pr_card.issue_type, IssueType::Pr);
 
     // Arrival order 2: the missing target is imported afterwards.
     let target_fg = fg_issue(501, "the missing target", Utc::now());
-    sync::apply_issue(&app.state, repo, &target_fg, SyncSource::ForgejoWebhook)
-        .await
-        .unwrap();
-    let target = store::find_issue_by_forgejo(&app.db, repo, 501)
-        .await
-        .unwrap()
-        .unwrap();
+    sync::apply_issue(
+        &app.state,
+        breadboard_core::GitProvider::Forgejo,
+        repo,
+        &target_fg,
+        SyncSource::ForgejoWebhook,
+    )
+    .await
+    .unwrap();
+    let target =
+        store::find_issue_by_forgejo(&app.db, breadboard_core::GitProvider::Forgejo, repo, 501)
+            .await
+            .unwrap()
+            .unwrap();
     assert!(
         target.links.is_empty(),
         "no closing link exists while the target is the newer arrival"
@@ -982,17 +1325,30 @@ async fn reconcile_heals_closing_links_when_target_arrives_after_pr() {
 
     // Nothing changed on the PR; a reconcile pass must still heal the links
     // and the merged closing cascade idempotently.
-    sync::apply_issue(&app.state, repo, &pr, SyncSource::ForgejoReconcile)
-        .await
-        .unwrap();
-    sync::apply_issue(&app.state, repo, &pr, SyncSource::ForgejoReconcile)
-        .await
-        .unwrap();
+    sync::apply_issue(
+        &app.state,
+        breadboard_core::GitProvider::Forgejo,
+        repo,
+        &pr,
+        SyncSource::ForgejoReconcile,
+    )
+    .await
+    .unwrap();
+    sync::apply_issue(
+        &app.state,
+        breadboard_core::GitProvider::Forgejo,
+        repo,
+        &pr,
+        SyncSource::ForgejoReconcile,
+    )
+    .await
+    .unwrap();
 
-    let target = store::find_issue_by_forgejo(&app.db, repo, 501)
-        .await
-        .unwrap()
-        .unwrap();
+    let target =
+        store::find_issue_by_forgejo(&app.db, breadboard_core::GitProvider::Forgejo, repo, 501)
+            .await
+            .unwrap()
+            .unwrap();
     assert_eq!(
         target.status,
         Status::Done,
@@ -1021,13 +1377,20 @@ async fn contended_closing_transition_links_and_status_land_together() {
 
     let target = import_target_issue(&app, repo, 700, "close atomically", &[]).await;
     let pr = pr_issue(701, "closing pr", true, true, "no refs", Utc::now());
-    sync::apply_issue(&app.state, repo, &pr, SyncSource::ForgejoWebhook)
-        .await
-        .unwrap();
-    let pr_card = store::find_issue_by_forgejo(&app.db, repo, 701)
-        .await
-        .unwrap()
-        .unwrap();
+    sync::apply_issue(
+        &app.state,
+        breadboard_core::GitProvider::Forgejo,
+        repo,
+        &pr,
+        SyncSource::ForgejoWebhook,
+    )
+    .await
+    .unwrap();
+    let pr_card =
+        store::find_issue_by_forgejo(&app.db, breadboard_core::GitProvider::Forgejo, repo, 701)
+            .await
+            .unwrap()
+            .unwrap();
     assert_ne!(target.status, Status::Done);
 
     let holder = app.db.begin_with("BEGIN IMMEDIATE").await.unwrap();
@@ -1095,9 +1458,15 @@ async fn abandoned_pr_does_not_revert_done_completed_by_merged_pr() {
         "Closes TST-1",
         Utc::now(),
     );
-    sync::apply_issue(&app.state, repo, &merged, SyncSource::ForgejoWebhook)
-        .await
-        .unwrap();
+    sync::apply_issue(
+        &app.state,
+        breadboard_core::GitProvider::Forgejo,
+        repo,
+        &merged,
+        SyncSource::ForgejoWebhook,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         store::get_issue_by_key(&app.db, "TST-1")
             .await
@@ -1115,9 +1484,15 @@ async fn abandoned_pr_does_not_revert_done_completed_by_merged_pr() {
         "Closes TST-1",
         Utc::now() + Duration::seconds(5),
     );
-    sync::apply_issue(&app.state, repo, &abandoned, SyncSource::ForgejoWebhook)
-        .await
-        .unwrap();
+    sync::apply_issue(
+        &app.state,
+        breadboard_core::GitProvider::Forgejo,
+        repo,
+        &abandoned,
+        SyncSource::ForgejoWebhook,
+    )
+    .await
+    .unwrap();
 
     let after = store::get_issue_by_key(&app.db, "TST-1").await.unwrap();
     assert_eq!(
@@ -1125,10 +1500,11 @@ async fn abandoned_pr_does_not_revert_done_completed_by_merged_pr() {
         Status::Done,
         "an abandoned PR must not revert work completed by a merged PR"
     );
-    let pr_b = store::find_issue_by_forgejo(&app.db, repo, 911)
-        .await
-        .unwrap()
-        .unwrap();
+    let pr_b =
+        store::find_issue_by_forgejo(&app.db, breadboard_core::GitProvider::Forgejo, repo, 911)
+            .await
+            .unwrap()
+            .unwrap();
     assert!(
         after
             .links
@@ -1141,9 +1517,15 @@ async fn abandoned_pr_does_not_revert_done_completed_by_merged_pr() {
     let mut retitled = abandoned.clone();
     retitled.title = "rejected attempt (retitled)".into();
     retitled.updated_at = (Utc::now() + Duration::seconds(10)).to_rfc3339();
-    sync::apply_issue(&app.state, repo, &retitled, SyncSource::ForgejoReconcile)
-        .await
-        .unwrap();
+    sync::apply_issue(
+        &app.state,
+        breadboard_core::GitProvider::Forgejo,
+        repo,
+        &retitled,
+        SyncSource::ForgejoReconcile,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         store::get_issue_by_key(&app.db, "TST-1")
             .await
@@ -1183,9 +1565,15 @@ async fn abandoned_pr_does_not_revert_a_manually_done_target() {
         "Closes TST-1",
         Utc::now(),
     );
-    sync::apply_issue(&app.state, repo, &abandoned, SyncSource::ForgejoWebhook)
-        .await
-        .unwrap();
+    sync::apply_issue(
+        &app.state,
+        breadboard_core::GitProvider::Forgejo,
+        repo,
+        &abandoned,
+        SyncSource::ForgejoWebhook,
+    )
+    .await
+    .unwrap();
 
     assert_eq!(
         store::get_issue_by_key(&app.db, "TST-1")
@@ -1199,8 +1587,8 @@ async fn abandoned_pr_does_not_revert_a_manually_done_target() {
 
 // --- helpers ---
 
-fn user(login: &str, id: i64) -> FgUser {
-    FgUser {
+fn user(login: &str, id: i64) -> RemoteUser {
+    RemoteUser {
         id,
         login: login.to_string(),
         full_name: String::new(),
@@ -1208,8 +1596,8 @@ fn user(login: &str, id: i64) -> FgUser {
     }
 }
 
-fn label(name: &str) -> breadboard_server::forgejo::FgLabel {
-    breadboard_server::forgejo::FgLabel {
+fn label(name: &str) -> breadboard_server::forgejo::RemoteLabel {
+    breadboard_server::forgejo::RemoteLabel {
         id: 0,
         name: name.to_string(),
     }
@@ -1252,9 +1640,14 @@ async fn reconcile_passes_do_not_overlap() {
 
     let app =
         common::spawn_with_forgejo(Some((format!("http://{addr}"), "fake-token".into()))).await;
-    store::upsert_repo(&app.db, "Breadway/test", true)
-        .await
-        .unwrap();
+    store::upsert_repo(
+        &app.db,
+        breadboard_core::GitProvider::Forgejo,
+        "Breadway/test",
+        true,
+    )
+    .await
+    .unwrap();
 
     let (a, b) = tokio::join!(
         sync::reconcile_once(&app.state),

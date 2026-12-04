@@ -1,0 +1,217 @@
+//! Provider-neutral git host client used by the sync engine.
+//!
+//! Forgejo is a single service-token client. GitHub resolves a per-repository
+//! App installation token before each call, so a GitHub client carries the
+//! installation id it was built for.
+
+use anyhow::anyhow;
+use breadboard_core::GitProvider;
+
+use crate::forgejo::{Forgejo, RemoteComment, RemoteIssue, RemoteIssuePatch};
+use crate::github::GitHubApp;
+
+/// Parse an optional `github:` or `forgejo:` prefix from a repo reference.
+/// Returns the bare `owner/name` plus the provider when one was written.
+pub fn parse_repo_ref(input: &str) -> anyhow::Result<(Option<GitProvider>, String)> {
+    let trimmed = input.trim();
+    let (provider, repo) = if let Some(rest) = trimmed.strip_prefix("github:") {
+        (Some(GitProvider::Github), rest.trim())
+    } else if let Some(rest) = trimmed.strip_prefix("forgejo:") {
+        (Some(GitProvider::Forgejo), rest.trim())
+    } else {
+        (None, trimmed)
+    };
+    let (owner, name) = repo
+        .split_once('/')
+        .ok_or_else(|| anyhow!("repo must be `owner/name`, got {input:?}"))?;
+    if owner.is_empty() || name.is_empty() || name.contains('/') {
+        return Err(anyhow!("repo must be `owner/name`, got {input:?}"));
+    }
+    Ok((provider, repo.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_repo_ref;
+    use breadboard_core::GitProvider;
+
+    #[test]
+    fn repo_prefix_selects_a_provider_and_is_not_stored() {
+        assert_eq!(
+            parse_repo_ref("acme/rocket").unwrap(),
+            (None, "acme/rocket".to_string())
+        );
+        assert_eq!(
+            parse_repo_ref("github:acme/rocket").unwrap(),
+            (Some(GitProvider::Github), "acme/rocket".to_string())
+        );
+        assert_eq!(
+            parse_repo_ref(" forgejo:acme/rocket ").unwrap(),
+            (Some(GitProvider::Forgejo), "acme/rocket".to_string())
+        );
+        assert!(parse_repo_ref("rocket").is_err());
+        assert!(parse_repo_ref("github:").is_err());
+        assert!(parse_repo_ref("owner/name/extra").is_err());
+    }
+}
+
+#[derive(Clone)]
+pub enum GitClient {
+    Forgejo(Forgejo),
+    GitHub {
+        app: GitHubApp,
+        installation_id: i64,
+    },
+}
+
+impl GitClient {
+    pub fn is_configured(&self) -> bool {
+        match self {
+            GitClient::Forgejo(f) => f.is_configured(),
+            GitClient::GitHub { app, .. } => app.is_configured(),
+        }
+    }
+
+    pub async fn issues_since(
+        &self,
+        owner: &str,
+        repo: &str,
+        since: Option<&str>,
+    ) -> anyhow::Result<Vec<RemoteIssue>> {
+        match self {
+            GitClient::Forgejo(f) => f.issues_since(owner, repo, since).await,
+            GitClient::GitHub {
+                app,
+                installation_id,
+            } => app.issues_since(*installation_id, owner, repo, since).await,
+        }
+    }
+
+    pub async fn get_issue(
+        &self,
+        owner: &str,
+        repo: &str,
+        number: i64,
+    ) -> anyhow::Result<RemoteIssue> {
+        match self {
+            GitClient::Forgejo(f) => f.get_issue(owner, repo, number).await,
+            GitClient::GitHub {
+                app,
+                installation_id,
+            } => app.get_issue(*installation_id, owner, repo, number).await,
+        }
+    }
+
+    pub async fn find_import_issue(
+        &self,
+        owner: &str,
+        repo: &str,
+        marker: &str,
+    ) -> anyhow::Result<Option<RemoteIssue>> {
+        match self {
+            GitClient::Forgejo(f) => f.find_import_issue(owner, repo, marker).await,
+            GitClient::GitHub {
+                app,
+                installation_id,
+            } => {
+                app.find_import_issue(*installation_id, owner, repo, marker)
+                    .await
+            }
+        }
+    }
+
+    pub async fn issue_comments(
+        &self,
+        owner: &str,
+        repo: &str,
+        number: i64,
+    ) -> anyhow::Result<Vec<RemoteComment>> {
+        match self {
+            GitClient::Forgejo(f) => f.issue_comments(owner, repo, number).await,
+            GitClient::GitHub {
+                app,
+                installation_id,
+            } => {
+                app.issue_comments(*installation_id, owner, repo, number)
+                    .await
+            }
+        }
+    }
+
+    pub async fn patch_issue(
+        &self,
+        owner: &str,
+        repo: &str,
+        number: i64,
+        patch: RemoteIssuePatch<'_>,
+    ) -> anyhow::Result<()> {
+        match self {
+            GitClient::Forgejo(f) => f.patch_issue(owner, repo, number, patch).await,
+            GitClient::GitHub {
+                app,
+                installation_id,
+            } => {
+                app.patch_issue(*installation_id, owner, repo, number, patch)
+                    .await
+            }
+        }
+    }
+
+    pub async fn replace_labels(
+        &self,
+        owner: &str,
+        repo: &str,
+        number: i64,
+        names: &[String],
+    ) -> anyhow::Result<()> {
+        match self {
+            GitClient::Forgejo(f) => f.replace_labels(owner, repo, number, names).await,
+            GitClient::GitHub {
+                app,
+                installation_id,
+            } => {
+                app.replace_labels(*installation_id, owner, repo, number, names)
+                    .await
+            }
+        }
+    }
+
+    pub async fn create_issue(
+        &self,
+        owner: &str,
+        repo: &str,
+        title: &str,
+        body: &str,
+        assignees: &[String],
+    ) -> anyhow::Result<RemoteIssue> {
+        match self {
+            GitClient::Forgejo(f) => f.create_issue(owner, repo, title, body, assignees).await,
+            GitClient::GitHub {
+                app,
+                installation_id,
+            } => {
+                app.create_issue(*installation_id, owner, repo, title, body, assignees)
+                    .await
+            }
+        }
+    }
+
+    pub async fn create_comment(
+        &self,
+        owner: &str,
+        repo: &str,
+        number: i64,
+        body: &str,
+    ) -> anyhow::Result<RemoteComment> {
+        match self {
+            GitClient::Forgejo(f) => f.create_comment(owner, repo, number, body).await,
+            GitClient::GitHub {
+                app,
+                installation_id,
+            } => {
+                app.create_comment(*installation_id, owner, repo, number, body)
+                    .await
+            }
+        }
+    }
+}

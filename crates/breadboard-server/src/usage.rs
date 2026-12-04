@@ -34,7 +34,7 @@ use sqlx::FromRow;
 use crate::auth::AuthUser;
 use crate::config::{BillingMode, ProviderBillingConfig, TokenRates, UsageConfig};
 use crate::error::{AppError, AppResult};
-use crate::AppState;
+use crate::{access, AppState};
 
 // ---------------------------------------------------------------------------
 // API types
@@ -270,10 +270,11 @@ pub async fn get_agent_usage(
 
 pub async fn get_issue_usage(
     State(app): State<AppState>,
-    _user: AuthUser,
+    user: AuthUser,
     AxumPath(key): AxumPath<String>,
     Query(q): Query<UsageQuery>,
 ) -> AppResult<Json<UsageSummary>> {
+    access::require_issue_read(&app.db, user.0.id, &key).await?;
     let window = Window::parse(&q)?;
     let threshold = load_threshold(&app.db, app.config.usage.spend_warn_usd).await?;
     Ok(Json(

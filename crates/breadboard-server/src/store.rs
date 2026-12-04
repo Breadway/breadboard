@@ -8,8 +8,8 @@ use std::collections::{HashMap, HashSet};
 
 use anyhow::Context;
 use breadboard_core::{
-    Comment, Cycle, Epic, ForgejoRef, HandoffNote, Issue, IssueLink, IssueSession, IssueType,
-    LinkKind, Priority, Project, Status, SyncSource, User,
+    Comment, Cycle, Epic, ForgejoRef, GitProvider, HandoffNote, Issue, IssueLink, IssueSession,
+    IssueType, LinkKind, Priority, Project, Status, SyncSource, User,
 };
 use chrono::{DateTime, Utc};
 use sqlx::{FromRow, SqlitePool};
@@ -95,6 +95,189 @@ pub async fn get_user(db: &SqlitePool, id: i64) -> AppResult<User> {
     Ok(row.into())
 }
 
+/// Synthetic `forgejo_id` for a non-Forgejo account. The column is required by
+/// the original schema and still drives Forgejo assignee mapping; negative
+/// values keep the two id spaces apart.
+fn synthetic_forgejo_id(provider: GitProvider, external_id: &str) -> i64 {
+    let numeric = external_id.parse::<i64>().unwrap_or_else(|_| {
+        external_id.bytes().fold(0i64, |acc, b| {
+            acc.wrapping_mul(31).wrapping_add(i64::from(b))
+        })
+    });
+    match provider {
+        GitProvider::Github => -(1_000_000_000_000 + numeric.abs()),
+        GitProvider::Forgejo => numeric.abs(),
+    }
+}
+
+/// Resolve or create the user behind an external identity.
+///
+/// `link_user` attaches a new identity to an existing breadboard account
+/// (the "connect GitHub" path). Without it, a new user is created.
+pub async fn upsert_identity_user(
+    db: &SqlitePool,
+    provider: GitProvider,
+    external_id: &str,
+    login: &str,
+    display_name: &str,
+    avatar_url: Option<&str>,
+    link_user: Option<i64>,
+) -> AppResult<User> {
+    let mut tx = crate::db::begin_write(db).await?;
+    let existing: Option<(i64,)> =
+        sqlx::query_as("SELECT user_id FROM identities WHERE provider = ?1 AND external_id = ?2")
+            .bind(provider.as_str())
+            .bind(external_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+
+    let user_id = if let Some((user_id,)) = existing {
+        if let Some(link) = link_user {
+            if link != user_id {
+                return Err(AppError::Conflict(
+                    "that account is already linked to another breadboard user".into(),
+                ));
+            }
+        }
+        sqlx::query(
+            "UPDATE identities SET login = ?3, avatar_url = ?4, updated_at = ?5 \
+             WHERE provider = ?1 AND external_id = ?2",
+        )
+        .bind(provider.as_str())
+        .bind(external_id)
+        .bind(login)
+        .bind(avatar_url)
+        .bind(now_rfc3339())
+        .execute(&mut *tx)
+        .await?;
+        user_id
+    } else if let Some(link) = link_user {
+        sqlx::query(
+            "INSERT INTO identities (user_id, provider, external_id, login, avatar_url, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
+        )
+        .bind(link)
+        .bind(provider.as_str())
+        .bind(external_id)
+        .bind(login)
+        .bind(avatar_url)
+        .bind(now_rfc3339())
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| match e {
+            sqlx::Error::Database(d) if d.is_unique_violation() => {
+                AppError::Conflict("that account is already linked".into())
+            }
+            other => AppError::Db(other),
+        })?;
+        link
+    } else {
+        let forgejo_id = synthetic_forgejo_id(provider, external_id);
+        let created: (i64,) = sqlx::query_as(
+            "INSERT INTO users (forgejo_id, login, display_name, avatar_url) \
+             VALUES (?1, ?2, ?3, ?4) RETURNING id",
+        )
+        .bind(forgejo_id)
+        .bind(login)
+        .bind(display_name)
+        .bind(avatar_url)
+        .fetch_one(&mut *tx)
+        .await?;
+        sqlx::query(
+            "INSERT INTO identities (user_id, provider, external_id, login, avatar_url, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
+        )
+        .bind(created.0)
+        .bind(provider.as_str())
+        .bind(external_id)
+        .bind(login)
+        .bind(avatar_url)
+        .bind(now_rfc3339())
+        .execute(&mut *tx)
+        .await?;
+        created.0
+    };
+
+    // Keep the public profile current for the account that most recently
+    // signed in. A linked Forgejo login may differ from a GitHub login; the
+    // identity table is authoritative for per-provider mapping.
+    sqlx::query("UPDATE users SET login = ?2, display_name = ?3, avatar_url = ?4 WHERE id = ?1")
+        .bind(user_id)
+        .bind(login)
+        .bind(display_name)
+        .bind(avatar_url)
+        .execute(&mut *tx)
+        .await?;
+
+    tx.commit().await?;
+    get_user(db, user_id).await
+}
+
+/// Login a user presents on a given host. Falls back to the public login when
+/// no linked identity exists.
+pub async fn login_for_provider(
+    db: &SqlitePool,
+    user_id: i64,
+    provider: GitProvider,
+) -> AppResult<String> {
+    let login: Option<String> =
+        sqlx::query_scalar("SELECT login FROM identities WHERE user_id = ?1 AND provider = ?2")
+            .bind(user_id)
+            .bind(provider.as_str())
+            .fetch_optional(db)
+            .await?;
+    match login {
+        Some(login) => Ok(login),
+        None => Ok(get_user(db, user_id).await?.login),
+    }
+}
+
+/// Look up a user by a login on any provider. Used by the share dialog.
+pub async fn find_user_for_share(db: &SqlitePool, login: &str) -> AppResult<Option<User>> {
+    let row: Option<UserRow> = sqlx::query_as(
+        "SELECT u.id, u.forgejo_id, u.login, u.display_name, u.avatar_url \
+         FROM users u \
+         WHERE lower(u.login) = lower(?1) \
+            OR EXISTS (SELECT 1 FROM identities i WHERE i.user_id = u.id AND lower(i.login) = lower(?1)) \
+         ORDER BY u.id LIMIT 1",
+    )
+    .bind(login)
+    .fetch_optional(db)
+    .await?;
+    Ok(row.map(Into::into))
+}
+
+/// Remove one provider identity from a user. The account remains usable through
+/// any other linked provider.
+pub async fn delete_identity(
+    db: &SqlitePool,
+    user_id: i64,
+    provider: GitProvider,
+) -> AppResult<()> {
+    sqlx::query("DELETE FROM identities WHERE user_id = ?1 AND provider = ?2")
+        .bind(user_id)
+        .bind(provider.as_str())
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+pub async fn search_users(db: &SqlitePool, query: &str, limit: i64) -> AppResult<Vec<User>> {
+    let pattern = format!("%{}%", query.trim());
+    let rows: Vec<UserRow> = sqlx::query_as(
+        "SELECT u.id, u.forgejo_id, u.login, u.display_name, u.avatar_url \
+         FROM users u \
+         WHERE lower(u.login) LIKE lower(?1) OR lower(u.display_name) LIKE lower(?1) \
+            OR EXISTS (SELECT 1 FROM identities i WHERE i.user_id = u.id AND lower(i.login) LIKE lower(?1)) \
+         ORDER BY u.display_name, u.id LIMIT ?2",
+    )
+    .bind(pattern)
+    .bind(limit.clamp(1, 50))
+    .fetch_all(db)
+    .await?;
+    Ok(rows.into_iter().map(Into::into).collect())
+}
+
 // ---------------------------------------------------------------------------
 // projects
 // ---------------------------------------------------------------------------
@@ -105,6 +288,11 @@ struct ProjectRow {
     key: String,
     name: String,
     forgejo_repo: Option<String>,
+    provider: String,
+    owner_id: Option<i64>,
+    visibility: String,
+    #[sqlx(default)]
+    member_count: i64,
     next_number: i64,
     archived: i64,
 }
@@ -116,25 +304,66 @@ impl From<ProjectRow> for Project {
             key: r.key,
             name: r.name,
             forgejo_repo: r.forgejo_repo,
+            provider: GitProvider::parse(&r.provider).unwrap_or_default(),
+            owner_id: r.owner_id,
+            visibility: r.visibility,
+            member_count: r.member_count,
             next_number: r.next_number,
             archived: r.archived != 0,
         }
     }
 }
 
-const PROJECT_COLS: &str = "id, key, name, forgejo_repo, next_number, archived";
+const PROJECT_COLS: &str =
+    "id, key, name, forgejo_repo, provider, owner_id, visibility, next_number, archived";
+
+/// Project columns plus the share count used by the UI.
+const PROJECT_SELECT: &str = "p.id, p.key, p.name, p.forgejo_repo, p.provider, p.owner_id, \
+    p.visibility, p.next_number, p.archived, \
+    (SELECT COUNT(*) FROM project_shares s WHERE s.project_id = p.id) AS member_count";
 
 pub async fn list_projects(db: &SqlitePool) -> AppResult<Vec<Project>> {
-    let rows: Vec<ProjectRow> =
-        sqlx::query_as(&format!("SELECT {PROJECT_COLS} FROM projects ORDER BY key"))
-            .fetch_all(db)
-            .await?;
+    let rows: Vec<ProjectRow> = sqlx::query_as(&format!(
+        "SELECT {PROJECT_SELECT} FROM projects p ORDER BY p.key"
+    ))
+    .fetch_all(db)
+    .await?;
     Ok(rows.into_iter().map(Into::into).collect())
+}
+
+/// Projects the user can read: public ones plus private ones they own or are
+/// a member of.
+pub async fn list_projects_for(db: &SqlitePool, user_id: i64) -> AppResult<Vec<Project>> {
+    let rows: Vec<ProjectRow> = sqlx::query_as(&format!(
+        "SELECT {PROJECT_SELECT} FROM projects p \
+         WHERE p.visibility = 'public' OR p.owner_id = ?1 \
+            OR EXISTS (SELECT 1 FROM project_shares s WHERE s.project_id = p.id AND s.user_id = ?1) \
+         ORDER BY p.key"
+    ))
+    .bind(user_id)
+    .fetch_all(db)
+    .await?;
+    Ok(rows.into_iter().map(Into::into).collect())
+}
+
+/// True when the user owns or has been explicitly shared into at least one
+/// project. Used to decide whether a first GitHub sign-in should be pushed
+/// toward App installation: a viewer with a shared project should not be.
+pub async fn user_has_own_or_shared_project(db: &SqlitePool, user_id: i64) -> AppResult<bool> {
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM projects p \
+         WHERE p.owner_id = ?1 \
+            OR EXISTS (SELECT 1 FROM project_shares s WHERE s.project_id = p.id AND s.user_id = ?1)",
+    )
+    .bind(user_id)
+    .fetch_one(db)
+    .await?;
+    Ok(count > 0)
 }
 
 pub async fn get_project(db: &SqlitePool, id: i64) -> AppResult<Project> {
     let row: ProjectRow = sqlx::query_as(&format!(
-        "SELECT {PROJECT_COLS} FROM projects WHERE id = ?1"
+        "SELECT {PROJECT_SELECT} FROM projects p WHERE p.id = ?1"
     ))
     .bind(id)
     .fetch_optional(db)
@@ -145,7 +374,7 @@ pub async fn get_project(db: &SqlitePool, id: i64) -> AppResult<Project> {
 
 pub async fn get_project_by_key(db: &SqlitePool, key: &str) -> AppResult<Project> {
     let row: ProjectRow = sqlx::query_as(&format!(
-        "SELECT {PROJECT_COLS} FROM projects WHERE key = ?1"
+        "SELECT {PROJECT_SELECT} FROM projects p WHERE p.key = ?1"
     ))
     .bind(key)
     .fetch_optional(db)
@@ -165,30 +394,48 @@ pub async fn find_project(db: &SqlitePool, s: &str) -> AppResult<Project> {
     get_project_by_key(db, s).await
 }
 
-pub async fn get_project_by_repo(db: &SqlitePool, repo: &str) -> AppResult<Project> {
+pub async fn get_project_by_repo(
+    db: &SqlitePool,
+    provider: GitProvider,
+    repo: &str,
+) -> AppResult<Project> {
     let row: ProjectRow = sqlx::query_as(&format!(
-        "SELECT {PROJECT_COLS} FROM projects WHERE forgejo_repo = ?1"
+        "SELECT {PROJECT_SELECT} FROM projects p WHERE p.forgejo_repo = ?1 AND p.provider = ?2"
     ))
     .bind(repo)
+    .bind(provider.as_str())
     .fetch_optional(db)
     .await?
     .ok_or(AppError::NotFound)?;
     Ok(row.into())
 }
 
-/// Create the project if its key is free, or attach `forgejo_repo` to the
-/// existing one. Used by `POST /api/repos`.
+/// Create the project if its key is free, or attach the repo to the existing
+/// one. Used by `POST /api/repos`.
 pub async fn upsert_project_for_repo(
     db: &SqlitePool,
     key: &str,
     name: &str,
     repo: &str,
+    provider: GitProvider,
+    owner_id: Option<i64>,
 ) -> AppResult<Project> {
+    let (prefix, repo) = crate::git::parse_repo_ref(repo).map_err(|e| AppError::bad_request(e.to_string()))?;
+    let provider = prefix.unwrap_or(provider);
+    let repo = repo.as_str();
     if let Ok(p) = get_project_by_key(db, key).await {
-        if p.forgejo_repo.as_deref() != Some(repo) {
-            sqlx::query("UPDATE projects SET forgejo_repo = ?2 WHERE id = ?1")
+        if p.forgejo_repo.as_deref() != Some(repo) || p.provider != provider {
+            sqlx::query("UPDATE projects SET forgejo_repo = ?2, provider = ?3 WHERE id = ?1")
                 .bind(p.id)
                 .bind(repo)
+                .bind(provider.as_str())
+                .execute(db)
+                .await?;
+        }
+        if p.owner_id.is_none() {
+            sqlx::query("UPDATE projects SET owner_id = ?2 WHERE id = ?1")
+                .bind(p.id)
+                .bind(owner_id)
                 .execute(db)
                 .await?;
         }
@@ -200,19 +447,50 @@ pub async fn upsert_project_for_repo(
             key: key.to_string(),
             name: name.to_string(),
             forgejo_repo: Some(repo.to_string()),
+            provider,
+            visibility: None,
         },
+        owner_id,
     )
     .await
 }
 
-pub async fn create_project(db: &SqlitePool, new: &NewProject) -> AppResult<Project> {
+fn normalize_visibility(value: Option<&str>) -> AppResult<String> {
+    match value.map(str::trim).filter(|v| !v.is_empty()) {
+        None => Ok("private".to_string()),
+        Some("public" | "private") => Ok(value.unwrap().trim().to_string()),
+        Some(_) => Err(AppError::bad_request(
+            "visibility must be `public` or `private`",
+        )),
+    }
+}
+
+pub async fn create_project(
+    db: &SqlitePool,
+    new: &NewProject,
+    owner_id: Option<i64>,
+) -> AppResult<Project> {
     new.validate().map_err(AppError::BadRequest)?;
+    let visibility = normalize_visibility(new.visibility.as_deref())?;
+    let (prefix, repo) = match new.forgejo_repo.as_deref() {
+        Some(repo) => {
+            let (prefix, bare) =
+                crate::git::parse_repo_ref(repo).map_err(|e| AppError::bad_request(e.to_string()))?;
+            (prefix, Some(bare))
+        }
+        None => (None, None),
+    };
+    let provider = prefix.unwrap_or(new.provider);
     let row: ProjectRow = sqlx::query_as(&format!(
-        "INSERT INTO projects (key, name, forgejo_repo) VALUES (?1, ?2, ?3) RETURNING {PROJECT_COLS}"
+        "INSERT INTO projects (key, name, forgejo_repo, provider, owner_id, visibility) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6) RETURNING {PROJECT_COLS}"
     ))
     .bind(&new.key)
     .bind(&new.name)
-    .bind(&new.forgejo_repo)
+    .bind(&repo)
+    .bind(provider.as_str())
+    .bind(owner_id)
+    .bind(&visibility)
     .fetch_one(db)
     .await
     .map_err(|e| match e {
@@ -249,10 +527,30 @@ pub async fn update_project(
             .execute(db)
             .await?;
     }
+    if let Some(visibility) = &patch.visibility {
+        let visibility = normalize_visibility(Some(visibility))?;
+        sqlx::query("UPDATE projects SET visibility = ?2 WHERE id = ?1")
+            .bind(id)
+            .bind(visibility)
+            .execute(db)
+            .await?;
+    }
+    let mut resolved_provider = patch.provider;
     if let Some(repo) = &patch.forgejo_repo {
+        let (prefix, bare) = match repo {
+            Some(repo) => {
+                let (prefix, bare) =
+                    crate::git::parse_repo_ref(repo).map_err(|e| AppError::bad_request(e.to_string()))?;
+                (prefix, Some(bare))
+            }
+            None => (None, None),
+        };
+        if prefix.is_some() {
+            resolved_provider = prefix;
+        }
         sqlx::query("UPDATE projects SET forgejo_repo = ?2 WHERE id = ?1")
             .bind(id)
-            .bind(repo.as_deref())
+            .bind(bare.as_deref())
             .execute(db)
             .await
             .map_err(|e| match e {
@@ -262,7 +560,74 @@ pub async fn update_project(
                 other => AppError::Db(other),
             })?;
     }
+    if let Some(provider) = resolved_provider {
+        sqlx::query("UPDATE projects SET provider = ?2 WHERE id = ?1")
+            .bind(id)
+            .bind(provider.as_str())
+            .execute(db)
+            .await?;
+    }
     get_project(db, id).await
+}
+
+// ---------------------------------------------------------------------------
+// project shares
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, sqlx::FromRow, serde::Serialize)]
+pub struct ProjectShareView {
+    pub user_id: i64,
+    pub login: String,
+    pub display_name: String,
+    pub avatar_url: Option<String>,
+    pub role: String,
+}
+
+pub async fn list_project_shares(
+    db: &SqlitePool,
+    project_id: i64,
+) -> AppResult<Vec<ProjectShareView>> {
+    let rows = sqlx::query_as::<_, ProjectShareView>(
+        "SELECT s.user_id, u.login, u.display_name, u.avatar_url, s.role \
+         FROM project_shares s JOIN users u ON u.id = s.user_id \
+         WHERE s.project_id = ?1 ORDER BY s.role, u.display_name",
+    )
+    .bind(project_id)
+    .fetch_all(db)
+    .await?;
+    Ok(rows)
+}
+
+pub async fn upsert_project_share(
+    db: &SqlitePool,
+    project_id: i64,
+    user_id: i64,
+    role: &str,
+) -> AppResult<()> {
+    if !matches!(role, "editor" | "viewer") {
+        return Err(AppError::bad_request("role must be `editor` or `viewer`"));
+    }
+    sqlx::query(
+        "INSERT INTO project_shares (project_id, user_id, role, created_at) \
+         VALUES (?1, ?2, ?3, ?4) \
+         ON CONFLICT(project_id, user_id) DO UPDATE SET role = excluded.role",
+    )
+    .bind(project_id)
+    .bind(user_id)
+    .bind(role)
+    .bind(now_rfc3339())
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+pub async fn remove_project_share(db: &SqlitePool, project_id: i64, user_id: i64) -> AppResult<()> {
+    sqlx::query("DELETE FROM project_shares WHERE project_id = ?1 AND user_id = ?2")
+        .bind(project_id)
+        .bind(user_id)
+        .execute(db)
+        .await?;
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -609,13 +974,14 @@ struct IssueRow {
     cycle_id: Option<i64>,
     forgejo_repo: Option<String>,
     forgejo_number: Option<i64>,
+    provider: String,
     milestone: Option<String>,
     created_at: String,
     updated_at: String,
 }
 
 const ISSUE_COLS: &str = "id, key, project_id, title, body, status, priority, type, estimate, \
-    assignee_id, reporter_id, epic_id, cycle_id, forgejo_repo, forgejo_number, milestone, \
+    assignee_id, reporter_id, epic_id, cycle_id, forgejo_repo, forgejo_number, provider, milestone, \
     created_at, updated_at";
 
 /// Fields whose changes are recorded in `sync_log`. Of these, `title` / `body` /
@@ -754,9 +1120,14 @@ fn finish_issue(r: IssueRow, labels: Vec<String>, link_rows: Vec<(i64, String)>)
         cycle_id: r.cycle_id,
         labels,
         links,
+        provider: GitProvider::parse(&r.provider).unwrap_or_default(),
         last_handoff: None,
         forgejo_ref: match (r.forgejo_repo, r.forgejo_number) {
-            (Some(repo), Some(number)) => Some(breadboard_core::ForgejoRef { repo, number }),
+            (Some(repo), Some(number)) => Some(breadboard_core::ForgejoRef {
+                repo,
+                number,
+                provider: GitProvider::parse(&r.provider).unwrap_or_default(),
+            }),
             _ => None,
         },
         milestone: r.milestone,
@@ -990,6 +1361,20 @@ async fn list_issues_page(
     if let Some(assignee_id) = filter.assignee_id {
         qb.push(" AND assignee_id = ").push_bind(assignee_id);
     }
+    if let Some(user_id) = filter.visible_to_user {
+        qb.push(
+            " AND EXISTS (SELECT 1 FROM projects p WHERE p.id = issues.project_id AND ( \
+                p.visibility = 'public' OR p.owner_id = ",
+        )
+        .push_bind(user_id)
+        .push(
+            " OR EXISTS (SELECT 1 FROM project_shares s WHERE s.project_id = p.id AND s.user_id = ",
+        )
+        .push_bind(user_id)
+        .push(") OR EXISTS (SELECT 1 FROM review_requests r WHERE r.issue_id = issues.id AND r.reviewer_id = ")
+        .push_bind(user_id)
+        .push(")))");
+    }
     // `id` breaks updated_at ties so LIMIT/OFFSET pages cannot overlap or skip
     // a row when several issues share a timestamp.
     qb.push(" ORDER BY updated_at DESC, id DESC");
@@ -1102,8 +1487,8 @@ pub async fn create_issue(
     let row: IssueRow = sqlx::query_as(&format!(
         "INSERT INTO issues
             (key, project_id, title, body, status, priority, type, estimate,
-             assignee_id, reporter_id, epic_id, cycle_id, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'issue', ?7, ?8, ?9, ?10, ?11, ?12, ?12)
+             assignee_id, reporter_id, epic_id, cycle_id, provider, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'issue', ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13)
          RETURNING {ISSUE_COLS}"
     ))
     .bind(&key)
@@ -1117,6 +1502,7 @@ pub async fn create_issue(
     .bind(reporter_id)
     .bind(new.epic_id)
     .bind(cycle_id)
+    .bind(project.provider.as_str())
     .bind(&ts)
     .fetch_one(&mut *tx)
     .await?;
@@ -1380,12 +1766,13 @@ pub async fn move_issue_project(
 
     sqlx::query(
         "UPDATE issues SET project_id = ?2, key = ?3, forgejo_repo = NULL,
-            forgejo_number = NULL, milestone = NULL, updated_at = ?4 WHERE id = ?1",
+            forgejo_number = NULL, provider = ?5, milestone = NULL, updated_at = ?4 WHERE id = ?1",
     )
     .bind(before.id)
     .bind(new_project.id)
     .bind(&new_key)
     .bind(&ts)
+    .bind(new_project.provider.as_str())
     .execute(&mut *tx)
     .await?;
 
@@ -1537,12 +1924,14 @@ pub async fn sync_pr_close_target(
 
 pub async fn find_issue_by_forgejo(
     db: &SqlitePool,
+    provider: GitProvider,
     repo: &str,
     number: i64,
 ) -> AppResult<Option<Issue>> {
     let row: Option<IssueRow> = sqlx::query_as(&format!(
-        "SELECT {ISSUE_COLS} FROM issues WHERE forgejo_repo = ?1 AND forgejo_number = ?2"
+        "SELECT {ISSUE_COLS} FROM issues WHERE provider = ?1 AND forgejo_repo = ?2 AND forgejo_number = ?3"
     ))
+    .bind(provider.as_str())
     .bind(repo)
     .bind(number)
     .fetch_optional(db)
@@ -1553,12 +1942,13 @@ pub async fn find_issue_by_forgejo(
     }
 }
 
-/// Import a Forgejo issue/PR as a new breadboard issue: allocate a key from the
-/// mapped project, set the `forgejo_ref`, and log the creation to `sync_log`.
+/// Import a remote issue/PR as a new breadboard issue: allocate a key from the
+/// mapped project, set the remote ref, and log the creation to `sync_log`.
 #[allow(clippy::too_many_arguments)]
 pub async fn import_issue(
     db: &SqlitePool,
     project: &Project,
+    provider: GitProvider,
     repo: &str,
     number: i64,
     title: &str,
@@ -1602,8 +1992,8 @@ pub async fn import_issue(
     let row: IssueRow = sqlx::query_as(&format!(
         "INSERT INTO issues
             (key, project_id, title, body, status, priority, type, assignee_id, cycle_id,
-             forgejo_repo, forgejo_number, milestone, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, 'none', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+             forgejo_repo, forgejo_number, provider, milestone, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, 'none', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
          RETURNING {ISSUE_COLS}"
     ))
     .bind(&key)
@@ -1616,6 +2006,7 @@ pub async fn import_issue(
     .bind(cycle_id)
     .bind(repo)
     .bind(number)
+    .bind(provider.as_str())
     .bind(milestone)
     .bind(created_at)
     .bind(updated_at)
@@ -1738,19 +2129,20 @@ pub async fn create_comment(
 pub async fn link_issue(
     db: &SqlitePool,
     issue_id: i64,
+    provider: GitProvider,
     repo: &str,
     number: i64,
 ) -> AppResult<Issue> {
     let ts = now_rfc3339();
     let mut tx = crate::db::begin_write(db).await?;
     let result = sqlx::query(
-        "UPDATE issues SET forgejo_repo = ?2, forgejo_number = ?3, updated_at = ?4 WHERE id = ?1 AND forgejo_repo IS NULL",
-    ).bind(issue_id).bind(repo).bind(number).bind(&ts).execute(&mut *tx).await;
+        "UPDATE issues SET forgejo_repo = ?2, forgejo_number = ?3, provider = ?4, updated_at = ?5 WHERE id = ?1 AND forgejo_repo IS NULL",
+    ).bind(issue_id).bind(repo).bind(number).bind(provider.as_str()).bind(&ts).execute(&mut *tx).await;
     // A concurrent webhook may have linked the exact same remote issue. Only
     // interpret a uniqueness conflict as success when that link exists.
     if let Err(error) = result {
         tx.rollback().await?;
-        if let Some(already) = find_issue_by_forgejo(db, repo, number).await? {
+        if let Some(already) = find_issue_by_forgejo(db, provider, repo, number).await? {
             return Ok(already);
         }
         return Err(error.into());
@@ -1758,7 +2150,7 @@ pub async fn link_issue(
     let affected = result.unwrap().rows_affected();
     if affected == 0 {
         tx.rollback().await?;
-        if let Some(already) = find_issue_by_forgejo(db, repo, number).await? {
+        if let Some(already) = find_issue_by_forgejo(db, provider, repo, number).await? {
             return Ok(already);
         }
         return Err(AppError::Conflict("issue was linked concurrently".into()));
@@ -1782,6 +2174,7 @@ pub async fn claim_unlinked_issue(
     db: &SqlitePool,
     project_id: i64,
     title: &str,
+    provider: GitProvider,
     repo: &str,
     number: i64,
 ) -> AppResult<Option<Issue>> {
@@ -1798,9 +2191,9 @@ pub async fn claim_unlinked_issue(
         return Ok(None);
     }
     rows.truncate(1);
-    match link_issue(db, rows[0].id, repo, number).await {
+    match link_issue(db, rows[0].id, provider, repo, number).await {
         Ok(issue) => Ok(Some(issue)),
-        Err(_) => find_issue_by_forgejo(db, repo, number).await,
+        Err(_) => find_issue_by_forgejo(db, provider, repo, number).await,
     }
 }
 
@@ -1819,7 +2212,10 @@ pub async fn set_comment_external_id(
 
 // --- repo sync state ---------------------------------------------------
 
+type RepoRow = (String, String, i64, Option<String>, Option<String>);
+
 pub struct RepoSyncView {
+    pub provider: GitProvider,
     pub repo: String,
     pub project_key: Option<String>,
     pub enabled: bool,
@@ -1827,17 +2223,18 @@ pub struct RepoSyncView {
 }
 
 pub async fn list_repos(db: &SqlitePool) -> AppResult<Vec<RepoSyncView>> {
-    let rows: Vec<(String, i64, Option<String>, Option<String>)> = sqlx::query_as(
-        "SELECT r.forgejo_repo, r.enabled, r.last_synced_at, p.key
+    let rows: Vec<RepoRow> = sqlx::query_as(
+        "SELECT r.provider, r.forgejo_repo, r.enabled, r.last_synced_at, p.key
          FROM repo_sync_state r
-         LEFT JOIN projects p ON p.forgejo_repo = r.forgejo_repo
-         ORDER BY r.forgejo_repo",
+         LEFT JOIN projects p ON p.forgejo_repo = r.forgejo_repo AND p.provider = r.provider
+         ORDER BY r.provider, r.forgejo_repo",
     )
     .fetch_all(db)
     .await?;
     Ok(rows
         .into_iter()
-        .map(|(repo, enabled, last, key)| RepoSyncView {
+        .map(|(provider, repo, enabled, last, key)| RepoSyncView {
+            provider: GitProvider::parse(&provider).unwrap_or_default(),
             repo,
             project_key: key,
             enabled: enabled != 0,
@@ -1846,11 +2243,42 @@ pub async fn list_repos(db: &SqlitePool) -> AppResult<Vec<RepoSyncView>> {
         .collect())
 }
 
-pub async fn upsert_repo(db: &SqlitePool, repo: &str, enabled: bool) -> AppResult<()> {
-    sqlx::query(
-        "INSERT INTO repo_sync_state (forgejo_repo, enabled) VALUES (?1, ?2)
-         ON CONFLICT(forgejo_repo) DO UPDATE SET enabled = excluded.enabled",
+/// Repos mapped to projects the user can read.
+pub async fn list_repos_for(db: &SqlitePool, user_id: i64) -> AppResult<Vec<RepoSyncView>> {
+    let rows: Vec<RepoRow> = sqlx::query_as(
+        "SELECT r.provider, r.forgejo_repo, r.enabled, r.last_synced_at, p.key
+         FROM repo_sync_state r
+         JOIN projects p ON p.forgejo_repo = r.forgejo_repo AND p.provider = r.provider
+         WHERE p.visibility = 'public' OR p.owner_id = ?1
+            OR EXISTS (SELECT 1 FROM project_shares s WHERE s.project_id = p.id AND s.user_id = ?1)
+         ORDER BY r.provider, r.forgejo_repo",
     )
+    .bind(user_id)
+    .fetch_all(db)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(provider, repo, enabled, last, key)| RepoSyncView {
+            provider: GitProvider::parse(&provider).unwrap_or_default(),
+            repo,
+            project_key: key,
+            enabled: enabled != 0,
+            last_synced_at: last,
+        })
+        .collect())
+}
+
+pub async fn upsert_repo(
+    db: &SqlitePool,
+    provider: GitProvider,
+    repo: &str,
+    enabled: bool,
+) -> AppResult<()> {
+    sqlx::query(
+        "INSERT INTO repo_sync_state (provider, forgejo_repo, enabled) VALUES (?1, ?2, ?3)
+         ON CONFLICT(provider, forgejo_repo) DO UPDATE SET enabled = excluded.enabled",
+    )
+    .bind(provider.as_str())
     .bind(repo)
     .bind(enabled as i64)
     .execute(db)
@@ -1858,35 +2286,48 @@ pub async fn upsert_repo(db: &SqlitePool, repo: &str, enabled: bool) -> AppResul
     Ok(())
 }
 
-pub async fn enabled_repos(db: &SqlitePool) -> AppResult<Vec<(String, Option<String>)>> {
-    let rows: Vec<(String, Option<String>)> = sqlx::query_as(
-        "SELECT forgejo_repo, last_synced_at FROM repo_sync_state WHERE enabled = 1",
+pub async fn enabled_repos(
+    db: &SqlitePool,
+) -> AppResult<Vec<(GitProvider, String, Option<String>)>> {
+    let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
+        "SELECT provider, forgejo_repo, last_synced_at FROM repo_sync_state WHERE enabled = 1",
     )
     .fetch_all(db)
     .await?;
-    Ok(rows)
+    Ok(rows
+        .into_iter()
+        .map(|(provider, repo, last)| {
+            (
+                GitProvider::parse(&provider).unwrap_or_default(),
+                repo,
+                last,
+            )
+        })
+        .collect())
 }
 
-pub async fn repo_enabled(db: &SqlitePool, repo: &str) -> AppResult<bool> {
-    let v: Option<i64> =
-        sqlx::query_scalar("SELECT enabled FROM repo_sync_state WHERE forgejo_repo = ?1")
-            .bind(repo)
-            .fetch_optional(db)
-            .await?;
+pub async fn repo_enabled(db: &SqlitePool, provider: GitProvider, repo: &str) -> AppResult<bool> {
+    let v: Option<i64> = sqlx::query_scalar(
+        "SELECT enabled FROM repo_sync_state WHERE provider = ?1 AND forgejo_repo = ?2",
+    )
+    .bind(provider.as_str())
+    .bind(repo)
+    .fetch_optional(db)
+    .await?;
     Ok(v == Some(1))
 }
 
-/// Local issues in mapped, enabled repos that never got their Forgejo link.
+/// Local issues in mapped, enabled repos that never got their remote link.
 /// The reconcile loop retries these so a failed create writeback is durable
 /// without a separate queue table (BB-132).
 pub async fn list_unlinked_for_writeback(db: &SqlitePool, limit: i64) -> AppResult<Vec<Issue>> {
     let cols = "i.id, i.key, i.project_id, i.title, i.body, i.status, i.priority, i.type, \
         i.estimate, i.assignee_id, i.reporter_id, i.epic_id, i.cycle_id, i.forgejo_repo, \
-        i.forgejo_number, i.milestone, i.created_at, i.updated_at";
+        i.forgejo_number, i.provider, i.milestone, i.created_at, i.updated_at";
     let rows: Vec<IssueRow> = sqlx::query_as(&format!(
         "SELECT {cols} FROM issues i \
          JOIN projects p ON p.id = i.project_id \
-         JOIN repo_sync_state r ON r.forgejo_repo = p.forgejo_repo \
+         JOIN repo_sync_state r ON r.forgejo_repo = p.forgejo_repo AND r.provider = p.provider \
          WHERE i.forgejo_repo IS NULL AND p.forgejo_repo IS NOT NULL AND r.enabled = 1 \
          ORDER BY i.updated_at ASC LIMIT ?1"
     ))
@@ -1900,13 +2341,108 @@ pub async fn list_unlinked_for_writeback(db: &SqlitePool, limit: i64) -> AppResu
     Ok(out)
 }
 
-pub async fn set_repo_synced_at(db: &SqlitePool, repo: &str, ts: &str) -> AppResult<()> {
-    sqlx::query("UPDATE repo_sync_state SET last_synced_at = ?2 WHERE forgejo_repo = ?1")
-        .bind(repo)
-        .bind(ts)
+pub async fn set_repo_synced_at(
+    db: &SqlitePool,
+    provider: GitProvider,
+    repo: &str,
+    ts: &str,
+) -> AppResult<()> {
+    sqlx::query(
+        "UPDATE repo_sync_state SET last_synced_at = ?3 WHERE provider = ?1 AND forgejo_repo = ?2",
+    )
+    .bind(provider.as_str())
+    .bind(repo)
+    .bind(ts)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// GitHub App installations
+// ---------------------------------------------------------------------------
+
+pub async fn upsert_github_installation(
+    db: &SqlitePool,
+    installation_id: i64,
+    account_id: i64,
+    account_login: &str,
+    account_type: &str,
+    user_id: Option<i64>,
+) -> AppResult<()> {
+    sqlx::query(
+        "INSERT INTO github_installations
+            (installation_id, account_id, account_login, account_type, user_id, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)
+         ON CONFLICT(installation_id) DO UPDATE SET
+            account_id = excluded.account_id,
+            account_login = excluded.account_login,
+            account_type = excluded.account_type,
+            user_id = COALESCE(excluded.user_id, github_installations.user_id),
+            updated_at = excluded.updated_at",
+    )
+    .bind(installation_id)
+    .bind(account_id)
+    .bind(account_login)
+    .bind(account_type)
+    .bind(user_id)
+    .bind(now_rfc3339())
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+pub async fn assign_github_installation(
+    db: &SqlitePool,
+    installation_id: i64,
+    user_id: i64,
+) -> AppResult<()> {
+    sqlx::query(
+        "UPDATE github_installations SET user_id = ?2, updated_at = ?3 WHERE installation_id = ?1",
+    )
+    .bind(installation_id)
+    .bind(user_id)
+    .bind(now_rfc3339())
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+pub async fn delete_github_installation(db: &SqlitePool, installation_id: i64) -> AppResult<()> {
+    sqlx::query("DELETE FROM github_installations WHERE installation_id = ?1")
+        .bind(installation_id)
         .execute(db)
         .await?;
     Ok(())
+}
+
+pub async fn list_github_installations_for_user(
+    db: &SqlitePool,
+    user_id: i64,
+) -> AppResult<Vec<(i64, String, String)>> {
+    let rows: Vec<(i64, String, String)> = sqlx::query_as(
+        "SELECT installation_id, account_login, account_type
+         FROM github_installations WHERE user_id = ?1 ORDER BY account_login",
+    )
+    .bind(user_id)
+    .fetch_all(db)
+    .await?;
+    Ok(rows)
+}
+
+/// Installation that covers `owner/name`: the installation account is the
+/// repository owner (user or org). GitHub does not expose a reverse lookup
+/// without iterating installations, and the owner match is exact for the
+/// repos this app can see.
+pub async fn github_installation_for_repo(db: &SqlitePool, repo: &str) -> AppResult<Option<i64>> {
+    let owner = repo.split('/').next().unwrap_or(repo);
+    let id: Option<i64> = sqlx::query_scalar(
+        "SELECT installation_id FROM github_installations WHERE lower(account_login) = lower(?1) LIMIT 1",
+    )
+    .bind(owner)
+    .fetch_optional(db)
+    .await?;
+    Ok(id)
 }
 
 pub async fn delete_issue(db: &SqlitePool, key: &str) -> AppResult<()> {

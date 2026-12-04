@@ -21,6 +21,7 @@ use crate::{api, approvals, artifacts, auth, device, reviews, usage, webhook, Ap
 pub fn router(state: AppState) -> Router {
     let api_routes = Router::new()
         .route("/me", get(auth::me))
+        .route("/connections", get(auth::connections))
         .route(
             "/projects",
             get(api::list_projects).post(api::create_project),
@@ -29,6 +30,17 @@ pub fn router(state: AppState) -> Router {
             "/projects/{id}",
             get(api::get_project).patch(api::update_project),
         )
+        .route(
+            "/projects/{id}/shares",
+            get(api::list_shares).post(api::add_share),
+        )
+        .route(
+            "/projects/{id}/shares/{user_id}",
+            axum::routing::patch(api::update_share).delete(api::remove_share),
+        )
+        .route("/users", get(api::search_users))
+        .route("/github/repos", get(api::list_github_repos))
+        .route("/github/connect", post(api::connect_github))
         .route("/epics", get(api::list_epics).post(api::create_epic))
         .route(
             "/epics/{id}",
@@ -193,6 +205,14 @@ pub fn router(state: AppState) -> Router {
     let auth_routes = Router::new()
         .route("/login", get(auth::login))
         .route("/callback", get(auth::callback))
+        .route("/github/login", get(auth::github_login))
+        .route("/github/callback", get(auth::github_callback))
+        .route("/github/install", get(auth::github_install))
+        .route(
+            "/github/install/callback",
+            get(auth::github_install_callback),
+        )
+        .route("/github/disconnect", post(auth::github_disconnect))
         .route("/logout", post(auth::logout))
         .route("/dev-login", post(auth::dev_login))
         .route("/device", get(device::page).post(device::start))
@@ -202,7 +222,8 @@ pub fn router(state: AppState) -> Router {
     let mut router = Router::new()
         .route("/healthz", get(healthz))
         .route("/events", get(events))
-        .route("/webhooks/forgejo", post(webhook::handle))
+        .route("/webhooks/forgejo", post(webhook::handle_forgejo))
+        .route("/webhooks/github", post(webhook::handle_github))
         .nest("/api", api_routes)
         .nest("/auth", auth_routes);
 
@@ -244,6 +265,8 @@ async fn healthz(State(state): State<AppState>) -> impl IntoResponse {
             // Public so the SPA can decide whether to offer the dev-login
             // form (local demos); it 403s unless BREADBOARD_DEV_LOGIN=1.
             "dev_login": crate::auth::dev_login_enabled(),
+            "github_login": state.github.is_configured(),
+            "forgejo_login": !state.config.forgejo.oauth_client_id.is_empty(),
         })),
     )
 }

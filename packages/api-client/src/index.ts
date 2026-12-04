@@ -16,6 +16,44 @@ export interface Health {
   version: string;
   db: boolean;
   dev_login?: boolean;
+  github_login?: boolean;
+  forgejo_login?: boolean;
+}
+
+export type GitProvider = "forgejo" | "github";
+
+export interface ConnectionView {
+  connected: boolean;
+  login?: string;
+  avatar_url?: string;
+}
+
+export interface GitHubInstallation {
+  id: number;
+  account_login: string;
+  account_type: string;
+}
+
+export interface Connections {
+  forgejo_configured: boolean;
+  github_configured: boolean;
+  forgejo: ConnectionView;
+  github: ConnectionView;
+  github_installations: GitHubInstallation[];
+}
+
+export interface ProjectShare {
+  user_id: number;
+  login: string;
+  display_name: string;
+  avatar_url: string | null;
+  role: "owner" | "editor" | "viewer";
+}
+
+export interface GitHubRepo {
+  full_name: string;
+  private: boolean;
+  installation: string;
 }
 
 export interface User {
@@ -31,6 +69,10 @@ export interface Project {
   key: string;
   name: string;
   forgejo_repo: string | null;
+  provider: GitProvider;
+  owner_id: number | null;
+  visibility: "public" | "private";
+  member_count: number;
   next_number: number;
   archived: boolean;
 }
@@ -62,6 +104,7 @@ export interface NewCycle {
 export interface ForgejoRef {
   repo: string;
   number: number;
+  provider: GitProvider;
 }
 
 export interface IssueLink {
@@ -88,6 +131,7 @@ export interface Issue {
   /** Most recent release handoff note, when one exists. */
   last_handoff?: HandoffNote | null;
   forgejo_ref: ForgejoRef | null;
+  provider: GitProvider;
   milestone: string | null;
   created_at: string;
   updated_at: string;
@@ -473,10 +517,22 @@ export interface NotificationPrefs {
 }
 
 export interface RepoView {
+  provider: GitProvider;
   repo: string;
   project_key: string | null;
   enabled: boolean;
   last_synced_at: string | null;
+}
+
+export interface GitHubConnectChoice {
+  repo: string;
+  key?: string;
+  name?: string;
+}
+
+export interface GitHubConnectResult {
+  connected: RepoView[];
+  errors: string[];
 }
 
 export interface ImportRequest {
@@ -1166,19 +1222,47 @@ export class BreadboardClient {
   health = () => this.req<Health>("GET", "/healthz");
   me = () => this.req<User>("GET", "/api/me");
 
+  connections = () => this.req<Connections>("GET", "/api/connections");
+  githubDisconnect = () => this.req<void>("POST", "/auth/github/disconnect");
+  listGitHubRepos = () => this.req<GitHubRepo[]>("GET", "/api/github/repos");
+  connectGithub = (repos: GitHubConnectChoice[]) =>
+    this.req<GitHubConnectResult>("POST", "/api/github/connect", { repos });
+
   listProjects = () => this.req<Project[]>("GET", "/api/projects");
   getProject = (id: number) => this.req<Project>("GET", `/api/projects/${id}`);
-  createProject = (p: { key: string; name: string; forgejo_repo?: string }) =>
-    this.req<Project>("POST", "/api/projects", p);
+  createProject = (p: {
+    key: string;
+    name: string;
+    forgejo_repo?: string;
+    provider?: GitProvider;
+    visibility?: "public" | "private";
+  }) => this.req<Project>("POST", "/api/projects", p);
   updateProject = (
     id: number,
-    patch: { name?: string; archived?: boolean; forgejo_repo?: string | null },
+    patch: {
+      name?: string;
+      archived?: boolean;
+      visibility?: "public" | "private";
+      provider?: GitProvider;
+      forgejo_repo?: string | null;
+    },
   ) => this.req<Project>("PATCH", `/api/projects/${id}`, patch);
 
+  listShares = (id: number) => this.req<ProjectShare[]>("GET", `/api/projects/${id}/shares`);
+  addShare = (id: number, login: string, role: "editor" | "viewer") =>
+    this.req<ProjectShare>("POST", `/api/projects/${id}/shares`, { login, role });
+  updateShare = (id: number, userId: number, role: "editor" | "viewer") =>
+    this.req<void>("PATCH", `/api/projects/${id}/shares/${userId}`, { role });
+  removeShare = (id: number, userId: number) =>
+    this.req<void>("DELETE", `/api/projects/${id}/shares/${userId}`);
+  searchUsers = (q: string) =>
+    this.req<User[]>("GET", `/api/users?q=${encodeURIComponent(q)}`);
+
   listRepos = () => this.req<RepoView[]>("GET", "/api/repos");
-  addRepo = (repo: string, key: string, name?: string) =>
-    this.req<RepoView>("POST", "/api/repos", { repo, key, name });
-  removeRepo = (repo: string) => this.req<void>("DELETE", `/api/repos/${repo}`);
+  addRepo = (repo: string, key: string, name?: string, provider: GitProvider = "forgejo") =>
+    this.req<RepoView>("POST", "/api/repos", { repo, key, name, provider });
+  removeRepo = (repo: string, provider: GitProvider = "forgejo") =>
+    this.req<void>("DELETE", `/api/repos/${repo}?provider=${provider}`);
   reconcile = () => this.req<void>("POST", "/api/sync/reconcile");
   importMarkdown = (req: ImportRequest) => this.req<ImportResult>("POST", "/api/import", req);
 

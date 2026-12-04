@@ -9,14 +9,14 @@
 //! both values and the winning side: the live signal that a webhook was missed.
 
 use anyhow::Context;
-use breadboard_core::{BoardEvent, Issue, IssueType, Project, Status, SyncSource};
+use breadboard_core::{BoardEvent, GitProvider, Issue, IssueType, Project, Status, SyncSource};
 use chrono::{DateTime, Utc};
 use std::collections::HashSet;
 use std::sync::{Mutex, OnceLock};
 
 use crate::dto::IssuePatch;
 use crate::error::AppResult;
-use crate::forgejo::{split_repo, FgComment, FgIssue, FgIssuePatch, FgUser};
+use crate::forgejo::{split_repo, RemoteComment, RemoteIssue, RemoteIssuePatch, RemoteUser};
 use crate::{store, AppState};
 
 fn parse_ts(s: &str) -> Option<DateTime<Utc>> {
@@ -157,6 +157,7 @@ fn parse_closes_key_refs(text: &str, project_key: &str) -> Vec<i64> {
 #[allow(clippy::too_many_arguments)]
 async fn sync_pr_closes(
     state: &AppState,
+    provider: GitProvider,
     repo: &str,
     pr_issue_id: i64,
     pr_number: i64,
@@ -167,11 +168,11 @@ async fn sync_pr_closes(
 ) {
     let mut targets = Vec::new();
     for number in parse_closes_refs(body) {
-        if let Ok(Some(t)) = store::find_issue_by_forgejo(&state.db, repo, number).await {
+        if let Ok(Some(t)) = store::find_issue_by_forgejo(&state.db, provider, repo, number).await {
             targets.push(t);
         }
     }
-    if let Ok(project) = store::get_project_by_repo(&state.db, repo).await {
+    if let Ok(project) = store::get_project_by_repo(&state.db, provider, repo).await {
         for n in parse_closes_key_refs(body, &project.key) {
             if let Ok(t) = store::get_issue_by_key(&state.db, &format!("{}-{n}", project.key)).await
             {
@@ -231,7 +232,7 @@ async fn sync_pr_closes(
             Ok(Some(updated)) => updated,
             Ok(None) => {
                 if pr_merged && just_closed {
-                    emit_pr_merged(state, repo, pr_number, &target).await;
+                    emit_pr_merged(state, provider, repo, pr_number, &target).await;
                 }
                 continue;
             }
@@ -241,35 +242,35 @@ async fn sync_pr_closes(
             }
         };
         if pr_merged && just_closed {
-            emit_pr_merged(state, repo, pr_number, &target).await;
+            emit_pr_merged(state, provider, repo, pr_number, &target).await;
         }
         emit_change_events(state, &target, &updated);
         let Some(fref) = &updated.forgejo_ref else {
             continue;
         };
-        if !state.forgejo.is_configured() {
-            continue;
-        }
+        let client = match state.git_for(fref.provider, &fref.repo).await {
+            Ok(client) if client.is_configured() => client,
+            _ => continue,
+        };
         if let Ok((owner, r)) = split_repo(&fref.repo) {
             let want_state = if updated.status.is_closed() {
                 "closed"
             } else {
                 "open"
             };
-            if let Err(e) = state
-                .forgejo
+            if let Err(e) = client
                 .patch_issue(
                     owner,
                     r,
                     fref.number,
-                    FgIssuePatch {
+                    RemoteIssuePatch {
                         state: Some(want_state),
                         ..Default::default()
                     },
                 )
                 .await
             {
-                tracing::warn!(key = %updated.key, error = %e, "cascaded status writeback to forgejo failed");
+                tracing::warn!(key = %updated.key, error = %e, "cascaded status writeback failed");
             }
         }
     }
@@ -278,11 +279,23 @@ async fn sync_pr_closes(
 /// Record one `pr_merged` entry per agent claim on a PR target. The merge is
 /// already observed by the sync pass; this writes the timeline row at that
 /// point instead of inferring merges later.
-async fn emit_pr_merged(state: &AppState, repo: &str, pr_number: i64, target: &Issue) {
-    let url = format!(
-        "{}/{repo}/pulls/{pr_number}",
-        state.config.forgejo.base_url.trim_end_matches('/')
-    );
+async fn emit_pr_merged(
+    state: &AppState,
+    provider: GitProvider,
+    repo: &str,
+    pr_number: i64,
+    target: &Issue,
+) {
+    let url = match provider {
+        GitProvider::Forgejo => format!(
+            "{}/{repo}/pulls/{pr_number}",
+            state.config.forgejo.base_url.trim_end_matches('/')
+        ),
+        GitProvider::Github => format!(
+            "{}/{repo}/pull/{pr_number}",
+            state.config.github.web_url.trim_end_matches('/')
+        ),
+    };
     let claims = match store::list_issue_claims(&state.db, target.id).await {
         Ok(claims) => claims,
         Err(error) => {
@@ -305,28 +318,41 @@ async fn emit_pr_merged(state: &AppState, repo: &str, pr_number: i64, target: &I
     }
 }
 
-async fn resolve_user(state: &AppState, fg: Option<&FgUser>) -> anyhow::Result<Option<i64>> {
+async fn resolve_user(
+    state: &AppState,
+    provider: GitProvider,
+    fg: Option<&RemoteUser>,
+) -> anyhow::Result<Option<i64>> {
     let Some(u) = fg else { return Ok(None) };
     let display = if u.full_name.trim().is_empty() {
         u.login.clone()
     } else {
         u.full_name.clone()
     };
-    let user = store::upsert_user(&state.db, u.id, &u.login, &display, u.avatar_url.as_deref())
-        .await
-        .context("upserting synced user")?;
+    let user = store::upsert_identity_user(
+        &state.db,
+        provider,
+        &u.id.to_string(),
+        &u.login,
+        &display,
+        u.avatar_url.as_deref(),
+        None,
+    )
+    .await
+    .context("upserting synced user")?;
     Ok(Some(user.id))
 }
 
-/// Apply one Forgejo issue (from a webhook or the reconcile pass).
+/// Apply one remote issue (from a webhook or the reconcile pass).
 pub async fn apply_issue(
     state: &AppState,
+    provider: GitProvider,
     repo: &str,
-    fg: &FgIssue,
+    fg: &RemoteIssue,
     source: SyncSource,
 ) -> anyhow::Result<()> {
-    let existing = store::find_issue_by_forgejo(&state.db, repo, fg.number).await?;
-    let assignee_id = resolve_user(state, fg.first_assignee()).await?;
+    let existing = store::find_issue_by_forgejo(&state.db, provider, repo, fg.number).await?;
+    let assignee_id = resolve_user(state, provider, fg.first_assignee()).await?;
     let labels = fg.label_names();
 
     let Some(before) = existing else {
@@ -334,16 +360,22 @@ pub async fn apply_issue(
         // issue breadboard itself just created (writeback_new_issue's own
         // link_issue call can lose this race to the webhook). If so, claim
         // that pending local issue instead of importing a duplicate.
-        let project = match store::get_project_by_repo(&state.db, repo).await {
+        let project = match store::get_project_by_repo(&state.db, provider, repo).await {
             Ok(p) => p,
             Err(_) => {
                 tracing::warn!(%repo, "synced repo has no mapped project; skipping issue import");
                 return Ok(());
             }
         };
-        if let Some(claimed) =
-            store::claim_unlinked_issue(&state.db, project.id, fg.title.trim(), repo, fg.number)
-                .await?
+        if let Some(claimed) = store::claim_unlinked_issue(
+            &state.db,
+            project.id,
+            fg.title.trim(),
+            provider,
+            repo,
+            fg.number,
+        )
+        .await?
         {
             tracing::info!(key = %claimed.key, number = fg.number, %repo, "claimed pending local issue instead of duplicating");
             return Ok(());
@@ -352,6 +384,7 @@ pub async fn apply_issue(
         let issue = store::import_issue(
             &state.db,
             &project,
+            provider,
             repo,
             fg.number,
             fg.title.trim(),
@@ -369,6 +402,7 @@ pub async fn apply_issue(
         if fg.is_pr() {
             sync_pr_closes(
                 state,
+                provider,
                 repo,
                 issue.id,
                 fg.number,
@@ -507,6 +541,7 @@ pub async fn apply_issue(
         if is_reconcile && before.issue_type == IssueType::Pr {
             sync_pr_closes(
                 state,
+                provider,
                 repo,
                 before.id,
                 fg.number,
@@ -530,6 +565,7 @@ pub async fn apply_issue(
     if after.issue_type == IssueType::Pr {
         sync_pr_closes(
             state,
+            provider,
             repo,
             after.id,
             fg.number,
@@ -543,17 +579,19 @@ pub async fn apply_issue(
     Ok(())
 }
 
-/// Apply one Forgejo comment.
+/// Apply one remote comment.
 pub async fn apply_comment(
     state: &AppState,
+    provider: GitProvider,
     repo: &str,
     issue_number: i64,
-    fg: &FgComment,
+    fg: &RemoteComment,
 ) -> anyhow::Result<()> {
-    let Some(issue) = store::find_issue_by_forgejo(&state.db, repo, issue_number).await? else {
+    let Some(issue) = store::find_issue_by_forgejo(&state.db, provider, repo, issue_number).await?
+    else {
         return Ok(());
     };
-    let author_id = resolve_user(state, fg.user.as_ref()).await?;
+    let author_id = resolve_user(state, provider, fg.user.as_ref()).await?;
     store::upsert_synced_comment(
         &state.db,
         issue.id,
@@ -578,10 +616,12 @@ pub async fn writeback(state: &AppState, before: &Issue, after: &Issue) {
     let Some(fref) = &after.forgejo_ref else {
         return;
     };
-    if !state.forgejo.is_configured() {
-        return;
-    }
-    match store::repo_enabled(&state.db, &fref.repo).await {
+    let provider = fref.provider;
+    let client = match state.git_for(provider, &fref.repo).await {
+        Ok(client) if client.is_configured() => client,
+        _ => return,
+    };
+    match store::repo_enabled(&state.db, provider, &fref.repo).await {
         Ok(true) => {}
         _ => return,
     }
@@ -592,12 +632,11 @@ pub async fn writeback(state: &AppState, before: &Issue, after: &Issue) {
     // Labels round-trip for both issues and PRs; the rest is issues-only
     // (PRs are mirrored read-mostly).
     if !same_set(&after.labels, &before.labels) {
-        if let Err(e) = state
-            .forgejo
+        if let Err(e) = client
             .replace_labels(owner, repo, fref.number, &after.labels)
             .await
         {
-            tracing::warn!(key = %after.key, error = %e, "forgejo writeback (labels) failed");
+            tracing::warn!(key = %after.key, error = %e, "writeback (labels) failed");
         }
     }
     if after.issue_type == breadboard_core::IssueType::Pr {
@@ -618,8 +657,8 @@ pub async fn writeback(state: &AppState, before: &Issue, after: &Issue) {
         };
     let assignees: Option<Vec<String>> = if after.assignee_id != before.assignee_id {
         match after.assignee_id {
-            Some(id) => match store::get_user(&state.db, id).await {
-                Ok(u) => Some(vec![u.login]),
+            Some(id) => match store::login_for_provider(&state.db, id, provider).await {
+                Ok(login) => Some(vec![login]),
                 Err(_) => Some(vec![]),
             },
             None => Some(vec![]),
@@ -628,26 +667,22 @@ pub async fn writeback(state: &AppState, before: &Issue, after: &Issue) {
         None
     };
 
-    let fg_patch = FgIssuePatch {
+    let fg_patch = RemoteIssuePatch {
         title,
         body: body.as_deref(),
         state: state_change,
         assignees: assignees.as_deref(),
     };
     if !fg_patch.is_empty() {
-        if let Err(e) = state
-            .forgejo
-            .patch_issue(owner, repo, fref.number, fg_patch)
-            .await
-        {
-            tracing::warn!(key = %after.key, error = %e, "forgejo writeback (patch) failed");
+        if let Err(e) = client.patch_issue(owner, repo, fref.number, fg_patch).await {
+            tracing::warn!(key = %after.key, error = %e, "writeback (patch) failed");
         }
     }
 }
 
 /// If a newly-created breadboard issue belongs to a project mapped to an enabled
-/// repo, create it on Forgejo too and link it. Returns the linked issue (or the
-/// original if nothing was pushed). Best-effort: logs on failure.
+/// repo, create it on the remote host too and link it. Returns the linked issue
+/// (or the original if nothing was pushed). Best-effort: logs on failure.
 pub async fn writeback_new_issue(state: &AppState, issue: Issue) -> Issue {
     writeback_new_issue_result(state, issue).await.0
 }
@@ -664,47 +699,58 @@ pub async fn writeback_new_issue_result(state: &AppState, issue: Issue) -> (Issu
     let Some(repo) = project.forgejo_repo else {
         return (issue, None);
     };
-    if !matches!(store::repo_enabled(&state.db, &repo).await, Ok(true)) {
+    let provider = project.provider;
+    if !matches!(
+        store::repo_enabled(&state.db, provider, &repo).await,
+        Ok(true)
+    ) {
         return (issue, None);
     }
-    if !state.forgejo.is_configured() {
-        return (
-            issue,
-            Some(format!("Forgejo writeback is not configured for {repo}")),
-        );
-    }
+    let client = match state.git_for(provider, &repo).await {
+        Ok(client) if client.is_configured() => client,
+        _ => {
+            return (
+                issue,
+                Some(format!(
+                    "{} writeback is not configured for {repo}",
+                    provider.label()
+                )),
+            )
+        }
+    };
     let (owner, name) = match split_repo(&repo) {
         Ok(parts) => parts,
         Err(e) => return (issue, Some(e.to_string())),
     };
 
     // Embed a stable, private HTML comment so a timed-out POST can be
-    // discovered on retry rather than creating another Forgejo issue.
+    // discovered on retry rather than creating another remote issue.
     let marker = format!("<!-- breadboard-import:{} -->", issue.key);
-    if let Ok(Some(found)) = state.forgejo.find_import_issue(owner, name, &marker).await {
-        return match link_and_apply_done(state, &issue, owner, name, &repo, found.number).await {
+    if let Ok(Some(found)) = client.find_import_issue(owner, name, &marker).await {
+        return match link_and_apply_done(state, &issue, provider, owner, name, &repo, found.number)
+            .await
+        {
             Ok(linked) => (linked, None),
             Err(error) => (issue, Some(error.to_string())),
         };
     }
 
     let assignees: Vec<String> = match issue.assignee_id {
-        Some(id) => match store::get_user(&state.db, id).await {
-            Ok(u) => vec![u.login],
+        Some(id) => match store::login_for_provider(&state.db, id, provider).await {
+            Ok(login) => vec![login],
             Err(_) => vec![],
         },
         None => vec![],
     };
 
     let remote_body = format!("{}\n\n{}", issue.body, marker);
-    let fg = match state
-        .forgejo
+    let fg = match client
         .create_issue(owner, name, &issue.title, &remote_body, &assignees)
         .await
     {
         Ok(fg) => fg,
         Err(e) => {
-            tracing::warn!(key = %issue.key, error = %e, "forgejo issue creation failed");
+            tracing::warn!(key = %issue.key, error = %e, "remote issue creation failed");
             return (issue, Some(e.to_string()));
         }
     };
@@ -714,18 +760,17 @@ pub async fn writeback_new_issue_result(state: &AppState, issue: Issue) -> (Issu
     // the existing link instead of creating an orphaned duplicate.
 
     if !issue.labels.is_empty() {
-        if let Err(e) = state
-            .forgejo
+        if let Err(e) = client
             .replace_labels(owner, name, fg.number, &issue.labels)
             .await
         {
-            tracing::warn!(key = %issue.key, error = %e, "setting labels on new forgejo issue failed");
+            tracing::warn!(key = %issue.key, error = %e, "setting labels on new remote issue failed");
         }
     }
 
-    match link_and_apply_done(state, &issue, owner, name, &repo, fg.number).await {
+    match link_and_apply_done(state, &issue, provider, owner, name, &repo, fg.number).await {
         Ok(linked) => {
-            tracing::info!(key = %linked.key, number = fg.number, %repo, "created on forgejo");
+            tracing::info!(key = %linked.key, number = fg.number, %repo, "created on remote");
             (linked, None)
         }
         Err(e) => {
@@ -733,34 +778,39 @@ pub async fn writeback_new_issue_result(state: &AppState, issue: Issue) -> (Issu
             // Apply the Done close to that row too rather than leaving the
             // remote issue open.
             if let Ok(Some(linked)) =
-                store::find_issue_by_forgejo(&state.db, &repo, fg.number).await
+                store::find_issue_by_forgejo(&state.db, provider, &repo, fg.number).await
             {
-                close_remote_if_done(state, &linked, owner, name, fg.number).await;
+                close_remote_if_done(state, &linked, provider, owner, name, &repo, fg.number).await;
                 return (linked, None);
             }
-            tracing::warn!(key = %issue.key, error = %e, "linking new forgejo issue failed");
+            tracing::warn!(key = %issue.key, error = %e, "linking new remote issue failed");
             (issue, Some(e.to_string()))
         }
     }
 }
 
 /// Whether this issue has a remote to write to. Callers use it to tell the
-/// client that a background writeback is pending instead of waiting for Forgejo.
+/// client that a background writeback is pending instead of waiting on the
+/// remote host.
 pub async fn writeback_needed(state: &AppState, issue: &Issue) -> bool {
-    if !state.forgejo.is_configured() {
-        return false;
-    }
-    let repo = match &issue.forgejo_ref {
-        Some(fref) => fref.repo.clone(),
+    let (provider, repo) = match &issue.forgejo_ref {
+        Some(fref) => (fref.provider, fref.repo.clone()),
         None => match store::get_project(&state.db, issue.project_id).await {
             Ok(project) => match project.forgejo_repo {
-                Some(repo) => repo,
+                Some(repo) => (project.provider, repo),
                 None => return false,
             },
             Err(_) => return false,
         },
     };
-    matches!(store::repo_enabled(&state.db, &repo).await, Ok(true))
+    match state.git_for(provider, &repo).await {
+        Ok(client) if client.is_configured() => {}
+        _ => return false,
+    }
+    matches!(
+        store::repo_enabled(&state.db, provider, &repo).await,
+        Ok(true)
+    )
 }
 
 /// Guard so the request-path spawn and the reconcile retry cannot write back
@@ -819,9 +869,6 @@ pub fn spawn_writeback(state: &AppState, before: Issue, after: Issue) {
 /// reconcile loop so a remote failure is recovered without the caller holding
 /// a request open or retrying by hand.
 pub async fn retry_pending_writebacks(state: &AppState) {
-    if !state.forgejo.is_configured() {
-        return;
-    }
     let issues = match store::list_unlinked_for_writeback(&state.db, 50).await {
         Ok(issues) => issues,
         Err(error) => {
@@ -837,47 +884,58 @@ pub async fn retry_pending_writebacks(state: &AppState) {
 /// Link a local card to a remote issue that already exists and, when the card
 /// is `Done`, close that remote issue. Every retry path uses this so a retry
 /// that only restores the link cannot leave local and remote state divergent.
+#[allow(clippy::too_many_arguments)]
 async fn link_and_apply_done(
     state: &AppState,
     issue: &Issue,
+    provider: GitProvider,
     owner: &str,
     name: &str,
     repo: &str,
     number: i64,
 ) -> AppResult<Issue> {
-    let linked = store::link_issue(&state.db, issue.id, repo, number).await?;
-    close_remote_if_done(state, &linked, owner, name, number).await;
+    let linked = store::link_issue(&state.db, issue.id, provider, repo, number).await?;
+    close_remote_if_done(state, &linked, provider, owner, name, repo, number).await;
     Ok(linked)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn close_remote_if_done(
     state: &AppState,
     linked: &Issue,
+    provider: GitProvider,
     owner: &str,
     name: &str,
+    repo: &str,
     number: i64,
 ) {
     if linked.status != Status::Done {
         return;
     }
-    if let Err(error) = state
-        .forgejo
+    let client = match state.git_for(provider, repo).await {
+        Ok(client) => client,
+        Err(error) => {
+            tracing::warn!(key = %linked.key, error = %error, "closing done issue failed");
+            return;
+        }
+    };
+    if let Err(error) = client
         .patch_issue(
             owner,
             name,
             number,
-            FgIssuePatch {
+            RemoteIssuePatch {
                 state: Some("closed"),
                 ..Default::default()
             },
         )
         .await
     {
-        tracing::warn!(key = %linked.key, error = %error, "closing done imported issue on forgejo failed");
+        tracing::warn!(key = %linked.key, error = %error, "closing done imported issue failed");
     }
 }
 
-/// Move an issue to a different project. Best-effort closes the old Forgejo
+/// Move an issue to a different project. Best-effort closes the old remote
 /// issue (it belongs to the old project's repo, if any) with a note pointing
 /// at the new key, then re-creates it fresh on the new project's repo via
 /// `writeback_new_issue` if one is mapped.
@@ -885,31 +943,31 @@ pub async fn move_project(state: &AppState, key: &str, new_project: &Project) ->
     let (issue, old_ref) = store::move_issue_project(&state.db, key, new_project).await?;
 
     if let Some(old) = old_ref {
-        if state.forgejo.is_configured() {
-            if let Ok((owner, repo)) = split_repo(&old.repo) {
-                let _ = state
-                    .forgejo
-                    .create_comment(
-                        owner,
-                        repo,
-                        old.number,
-                        &format!("Moved to {}: closing here.", issue.key),
-                    )
-                    .await;
-                if let Err(e) = state
-                    .forgejo
-                    .patch_issue(
-                        owner,
-                        repo,
-                        old.number,
-                        FgIssuePatch {
-                            state: Some("closed"),
-                            ..Default::default()
-                        },
-                    )
-                    .await
-                {
-                    tracing::warn!(key = %issue.key, error = %e, "closing old forgejo issue after project move failed");
+        if let Ok(client) = state.git_for(old.provider, &old.repo).await {
+            if client.is_configured() {
+                if let Ok((owner, repo)) = split_repo(&old.repo) {
+                    let _ = client
+                        .create_comment(
+                            owner,
+                            repo,
+                            old.number,
+                            &format!("Moved to {}: closing here.", issue.key),
+                        )
+                        .await;
+                    if let Err(e) = client
+                        .patch_issue(
+                            owner,
+                            repo,
+                            old.number,
+                            RemoteIssuePatch {
+                                state: Some("closed"),
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                    {
+                        tracing::warn!(key = %issue.key, error = %e, "closing old remote issue after project move failed");
+                    }
                 }
             }
         }
@@ -918,32 +976,32 @@ pub async fn move_project(state: &AppState, key: &str, new_project: &Project) ->
     Ok(writeback_new_issue(state, issue).await)
 }
 
-/// Push a breadboard-authored comment to Forgejo, recording the returned id so
-/// the webhook echo is deduped. Best-effort: logs on failure.
+/// Push a breadboard-authored comment to the remote host, recording the
+/// returned id so the webhook echo is deduped. Best-effort: logs on failure.
 pub async fn writeback_comment(state: &AppState, issue: &Issue, comment_id: i64, body: &str) {
     let Some(fref) = &issue.forgejo_ref else {
         return;
     };
-    if !state.forgejo.is_configured() {
-        return;
-    }
-    if !matches!(store::repo_enabled(&state.db, &fref.repo).await, Ok(true)) {
+    let client = match state.git_for(fref.provider, &fref.repo).await {
+        Ok(client) if client.is_configured() => client,
+        _ => return,
+    };
+    if !matches!(
+        store::repo_enabled(&state.db, fref.provider, &fref.repo).await,
+        Ok(true)
+    ) {
         return;
     }
     let Ok((owner, repo)) = split_repo(&fref.repo) else {
         return;
     };
-    match state
-        .forgejo
-        .create_comment(owner, repo, fref.number, body)
-        .await
-    {
+    match client.create_comment(owner, repo, fref.number, body).await {
         Ok(created) => {
             store::set_comment_external_id(&state.db, comment_id, created.id)
                 .await
                 .ok();
         }
-        Err(e) => tracing::warn!(key = %issue.key, error = %e, "forgejo comment writeback failed"),
+        Err(e) => tracing::warn!(key = %issue.key, error = %e, "comment writeback failed"),
     }
 }
 
@@ -951,15 +1009,12 @@ pub async fn writeback_comment(state: &AppState, issue: &Issue, comment_id: i64,
 /// trigger that arrives while another pass runs is skipped instead of starting
 /// a second walk over the same repos.
 pub async fn reconcile_once(state: &AppState) -> anyhow::Result<()> {
-    if !state.forgejo.is_configured() {
-        return Ok(());
-    }
     let Ok(_pass) = state.reconcile.try_lock() else {
         tracing::info!("reconcile pass already running; skipping this trigger");
         return Ok(());
     };
     let repos = store::enabled_repos(&state.db).await?;
-    for (repo, last_synced) in repos {
+    for (provider, repo, last_synced) in repos {
         let started = Utc::now().to_rfc3339();
         let (owner, name) = match split_repo(&repo) {
             Ok(v) => v,
@@ -968,8 +1023,15 @@ pub async fn reconcile_once(state: &AppState) -> anyhow::Result<()> {
                 continue;
             }
         };
-        match state
-            .forgejo
+        let client = match state.git_for(provider, &repo).await {
+            Ok(client) if client.is_configured() => client,
+            Ok(_) => continue,
+            Err(e) => {
+                tracing::warn!(%repo, provider = provider.as_str(), error = %e, "sync client unavailable");
+                continue;
+            }
+        };
+        match client
             .issues_since(owner, name, last_synced.as_deref())
             .await
         {
@@ -977,15 +1039,15 @@ pub async fn reconcile_once(state: &AppState) -> anyhow::Result<()> {
                 let count = issues.len();
                 for fg in &issues {
                     if let Err(e) =
-                        apply_issue(state, &repo, fg, SyncSource::ForgejoReconcile).await
+                        apply_issue(state, provider, &repo, fg, SyncSource::ForgejoReconcile).await
                     {
                         tracing::warn!(%repo, number = fg.number, error = %e, "reconcile apply failed");
                     }
                 }
-                store::set_repo_synced_at(&state.db, &repo, &started)
+                store::set_repo_synced_at(&state.db, provider, &repo, &started)
                     .await
                     .ok();
-                tracing::info!(%repo, count, "reconcile pass complete");
+                tracing::info!(%repo, provider = provider.as_str(), count, "reconcile pass complete");
             }
             Err(e) => tracing::warn!(%repo, error = %e, "reconcile fetch failed"),
         }

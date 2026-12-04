@@ -84,12 +84,24 @@ async fn harness() -> (common::TestApp, FakeForgejo) {
     });
     let app =
         common::spawn_with_forgejo(Some((format!("http://{addr}"), "fake-token".into()))).await;
-    store::upsert_project_for_repo(&app.db, "TST", "test", "Breadway/test")
-        .await
-        .unwrap();
-    store::upsert_repo(&app.db, "Breadway/test", true)
-        .await
-        .unwrap();
+    store::upsert_project_for_repo(
+        &app.db,
+        "TST",
+        "test",
+        "Breadway/test",
+        breadboard_core::GitProvider::Forgejo,
+        Some(1),
+    )
+    .await
+    .unwrap();
+    store::upsert_repo(
+        &app.db,
+        breadboard_core::GitProvider::Forgejo,
+        "Breadway/test",
+        true,
+    )
+    .await
+    .unwrap();
     (app, fake)
 }
 
@@ -144,7 +156,10 @@ async fn create_answers_before_the_forgejo_writeback_runs() {
 
     // Let the blocked remote call through; the background task links the card.
     fake.gate.add_permits(1);
-    assert!(wait_linked(&app, &key).await, "background writeback links the card");
+    assert!(
+        wait_linked(&app, &key).await,
+        "background writeback links the card"
+    );
     assert_eq!(fake.creates.load(Ordering::SeqCst), 1);
 }
 

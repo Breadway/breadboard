@@ -22,6 +22,10 @@
   // A cold load of /chat?dm=<agent> opens that DM. The SPA fallback serves
   // index.html for the path, so this runs before the first paint of a view.
   function applyPathRoute() {
+    if (/(^|\/)settings\/?$/.test(location.pathname)) {
+      store.view = "settings";
+      return;
+    }
     if (!/(^|\/)chat\/?$/.test(location.pathname)) return;
     const dm = new URLSearchParams(location.search).get("dm")?.trim();
     store.view = "chat";
@@ -131,8 +135,21 @@
     <div class="glow" aria-hidden="true"></div>
     {@render logo(52)}
     <h1>breadboard</h1>
-    <p class="dim">Planning for the bread ecosystem, synced both ways with Forgejo.</p>
-    <a class="btn primary big" href="/auth/login">Sign in with git.breadway.dev</a>
+    <p class="dim">Plan together. Issues sync both ways with GitHub and git.breadway.dev.</p>
+    {#if store.githubLoginAllowed}
+      <a class="btn github big" href="/auth/github/login">
+        <svg viewBox="0 0 24 24" width="17" height="17" aria-hidden="true"><path fill="currentColor" d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.58.11.79-.25.79-.56 0-.28-.01-1.02-.02-2-3.2.7-3.88-1.54-3.88-1.54-.52-1.33-1.28-1.68-1.28-1.68-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.7 1.26 3.36.96.1-.75.4-1.26.73-1.55-2.55-.29-5.24-1.28-5.24-5.69 0-1.26.45-2.29 1.19-3.1-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.18 1.18a11.1 11.1 0 0 1 5.8 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.59.23 2.76.11 3.05.74.81 1.19 1.84 1.19 3.1 0 4.42-2.69 5.39-5.25 5.68.41.36.78 1.06.78 2.14 0 1.55-.01 2.8-.01 3.18 0 .31.21.68.8.56A11.5 11.5 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5z"/></svg>
+        Continue with GitHub
+      </a>
+    {/if}
+    {#if store.githubLoginAllowed && store.forgejoLoginAllowed}
+      <div class="or"><span>or</span></div>
+    {/if}
+    {#if store.forgejoLoginAllowed}
+      <a class="btn big" class:primary={!store.githubLoginAllowed} href="/auth/login">
+        Sign in with git.breadway.dev
+      </a>
+    {/if}
     {#if store.isDev || store.devLoginAllowed}
       <div class="dev">
         <span class="dim">Dev login</span>
@@ -260,6 +277,32 @@
     font-size: 14px;
     margin-top: 10px;
     text-decoration: none;
+    justify-content: center;
+    min-width: 300px;
+  }
+  .signin .github {
+    background: #f2f2f0;
+    border-color: #f2f2f0;
+    color: #16130f;
+    font-weight: 600;
+  }
+  .signin .or {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    width: 300px;
+    color: var(--ink-3);
+    font-size: 10px;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    margin-top: 2px;
+  }
+  .signin .or::before,
+  .signin .or::after {
+    content: "";
+    height: 1px;
+    flex: 1;
+    background: var(--line);
   }
   .dev {
     margin-top: 24px;
