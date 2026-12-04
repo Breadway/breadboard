@@ -405,6 +405,9 @@ pub async fn upsert_project_for_repo(
     provider: GitProvider,
     owner_id: Option<i64>,
 ) -> AppResult<Project> {
+    let (prefix, repo) = crate::git::parse_repo_ref(repo).map_err(|e| AppError::bad_request(e.to_string()))?;
+    let provider = prefix.unwrap_or(provider);
+    let repo = repo.as_str();
     if let Ok(p) = get_project_by_key(db, key).await {
         if p.forgejo_repo.as_deref() != Some(repo) || p.provider != provider {
             sqlx::query("UPDATE projects SET forgejo_repo = ?2, provider = ?3 WHERE id = ?1")
@@ -454,14 +457,23 @@ pub async fn create_project(
 ) -> AppResult<Project> {
     new.validate().map_err(AppError::BadRequest)?;
     let visibility = normalize_visibility(new.visibility.as_deref())?;
+    let (prefix, repo) = match new.forgejo_repo.as_deref() {
+        Some(repo) => {
+            let (prefix, bare) =
+                crate::git::parse_repo_ref(repo).map_err(|e| AppError::bad_request(e.to_string()))?;
+            (prefix, Some(bare))
+        }
+        None => (None, None),
+    };
+    let provider = prefix.unwrap_or(new.provider);
     let row: ProjectRow = sqlx::query_as(&format!(
         "INSERT INTO projects (key, name, forgejo_repo, provider, owner_id, visibility) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6) RETURNING {PROJECT_COLS}"
     ))
     .bind(&new.key)
     .bind(&new.name)
-    .bind(&new.forgejo_repo)
-    .bind(new.provider.as_str())
+    .bind(&repo)
+    .bind(provider.as_str())
     .bind(owner_id)
     .bind(&visibility)
     .fetch_one(db)
@@ -508,10 +520,22 @@ pub async fn update_project(
             .execute(db)
             .await?;
     }
+    let mut resolved_provider = patch.provider;
     if let Some(repo) = &patch.forgejo_repo {
+        let (prefix, bare) = match repo {
+            Some(repo) => {
+                let (prefix, bare) =
+                    crate::git::parse_repo_ref(repo).map_err(|e| AppError::bad_request(e.to_string()))?;
+                (prefix, Some(bare))
+            }
+            None => (None, None),
+        };
+        if prefix.is_some() {
+            resolved_provider = prefix;
+        }
         sqlx::query("UPDATE projects SET forgejo_repo = ?2 WHERE id = ?1")
             .bind(id)
-            .bind(repo.as_deref())
+            .bind(bare.as_deref())
             .execute(db)
             .await
             .map_err(|e| match e {
@@ -521,7 +545,7 @@ pub async fn update_project(
                 other => AppError::Db(other),
             })?;
     }
-    if let Some(provider) = patch.provider {
+    if let Some(provider) = resolved_provider {
         sqlx::query("UPDATE projects SET provider = ?2 WHERE id = ?1")
             .bind(id)
             .bind(provider.as_str())

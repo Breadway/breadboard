@@ -450,7 +450,7 @@
         <div class="add-row">
           <input placeholder="KEY" bind:value={npKey} maxlength="8" style="width:80px" />
           <input placeholder="Name" bind:value={npName} />
-          <input placeholder="owner/name (optional)" bind:value={npRepo} style="width:180px" />
+          <input placeholder="owner/name (optional)" bind:value={npRepo} style="width:200px" />
           <select bind:value={npProvider} aria-label="Repo host">
             <option value="forgejo">Forgejo</option>
             <option value="github">GitHub</option>
@@ -465,6 +465,7 @@
         </div>
         <p class="hint">
           New projects are private by default. Repo-less projects are for planning / roadmap items.
+          Write <code>github:owner/name</code> or <code>forgejo:owner/name</code> to set the host in the field.
           Use "Add &amp; sync a repo" below to import issues and keep them in sync.
         </p>
       </div>
@@ -513,7 +514,7 @@
             <option value="github">GitHub</option>
           </select>
           <input
-            placeholder="owner/name"
+            placeholder="owner/name or github:owner/name"
             bind:value={arRepo}
             list={arProvider === "github" ? "github-repos" : undefined}
             style="width:200px"
@@ -528,6 +529,7 @@
           </button>
         </div>
         <p class="hint">
+          Write <code>github:owner/name</code> or <code>forgejo:owner/name</code> to override the host.
           GitHub private repos are read with the App installation token, never your personal token.
           {#if arProvider === "github" && !connections?.github.connected}
             Connect GitHub above first.

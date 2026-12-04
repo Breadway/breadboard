@@ -42,8 +42,16 @@ pub async fn get_project(
 pub async fn create_project(
     State(app): State<AppState>,
     user: AuthUser,
-    Json(body): Json<NewProject>,
+    Json(mut body): Json<NewProject>,
 ) -> AppResult<(StatusCode, Json<Project>)> {
+    if let Some(repo) = body.forgejo_repo.take() {
+        let (prefix, bare) =
+            crate::git::parse_repo_ref(&repo).map_err(|e| AppError::bad_request(e.to_string()))?;
+        if let Some(provider) = prefix {
+            body.provider = provider;
+        }
+        body.forgejo_repo = Some(bare);
+    }
     let project = store::create_project(&app.db, &body, Some(user.0.id)).await?;
     Ok((StatusCode::CREATED, Json(project)))
 }
@@ -52,8 +60,19 @@ pub async fn update_project(
     State(app): State<AppState>,
     user: AuthUser,
     Path(id): Path<i64>,
-    Json(patch): Json<ProjectPatch>,
+    Json(mut patch): Json<ProjectPatch>,
 ) -> AppResult<Json<Project>> {
+    match patch.forgejo_repo.take() {
+        Some(Some(repo)) => {
+            let (prefix, bare) =
+                crate::git::parse_repo_ref(&repo).map_err(|e| AppError::bad_request(e.to_string()))?;
+            if let Some(provider) = prefix {
+                patch.provider = Some(provider);
+            }
+            patch.forgejo_repo = Some(Some(bare));
+        }
+        other => patch.forgejo_repo = other,
+    }
     access::require_owner_project(&app.db, user.0.id, id).await?;
     Ok(Json(store::update_project(&app.db, id, &patch).await?))
 }
@@ -555,19 +574,18 @@ pub async fn add_repo(
     user: AuthUser,
     Json(body): Json<AddRepo>,
 ) -> AppResult<(StatusCode, Json<RepoView>)> {
-    if crate::forgejo::split_repo(&body.repo).is_err() {
-        return Err(AppError::bad_request("repo must be `owner/name`"));
-    }
-    if body.provider == breadboard_core::GitProvider::Github {
-        app.git_for(body.provider, &body.repo)
+    let (prefix, repo) =
+        crate::git::parse_repo_ref(&body.repo).map_err(|e| AppError::bad_request(e.to_string()))?;
+    let provider = prefix.unwrap_or(body.provider);
+    if provider == breadboard_core::GitProvider::Github {
+        app.git_for(provider, &repo)
             .await
             .map_err(|e| AppError::bad_request(e.to_string()))?;
     }
     let name = body.name.clone().unwrap_or_else(|| {
-        body.repo
-            .split('/')
+        repo.split('/')
             .next_back()
-            .unwrap_or(&body.repo)
+            .unwrap_or(&repo)
             .to_string()
     });
     // Check access before touching the existing mapping: upsert would otherwise
@@ -579,28 +597,28 @@ pub async fn add_repo(
         &app.db,
         &body.key,
         &name,
-        &body.repo,
-        body.provider,
+        &repo,
+        provider,
         Some(user.0.id),
     )
     .await?;
     access::require_edit_project(&app.db, user.0.id, project.id).await?;
-    store::upsert_repo(&app.db, body.provider, &body.repo, true).await?;
+    store::upsert_repo(&app.db, provider, &repo, true).await?;
 
     // Kick an initial import in the background.
     let state = app.clone();
-    let repo = body.repo.clone();
+    let repo_for_log = repo.clone();
     tokio::spawn(async move {
         if let Err(e) = sync::reconcile_once(&state).await {
-            tracing::warn!(%repo, error = %e, "initial repo import failed");
+            tracing::warn!(repo = %repo_for_log, error = %e, "initial repo import failed");
         }
     });
 
     Ok((
         StatusCode::CREATED,
         Json(RepoView {
-            provider: body.provider,
-            repo: body.repo,
+            provider,
+            repo,
             project_key: Some(project.key),
             enabled: true,
             last_synced_at: None,

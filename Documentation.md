@@ -337,9 +337,9 @@ neither is valid.
 | `GET` | `/api/connections` | `{ forgejo_configured, github_configured, forgejo: { connected, login?, avatar_url? }, github: { … }, github_installations: [{ id, account_login, account_type }] }` |
 | `GET` | `/api/users?q=` | search users by login or display name (minimum 2 characters, max 20) for the share dialog |
 | `GET` | `/api/projects` | projects the user can read: `{ id, key, name, forgejo_repo, provider, owner_id, visibility, member_count, next_number, archived }` |
-| `POST` | `/api/projects` | `{ key, name, forgejo_repo?, provider?, visibility? }`; `key` = uppercase letters/digits; `visibility` defaults to `private`; creator becomes owner; `201` |
+| `POST` | `/api/projects` | `{ key, name, forgejo_repo?, provider?, visibility? }`; `key` = uppercase letters/digits; `visibility` defaults to `private`; creator becomes owner; `forgejo_repo` accepts `owner/name`, `github:owner/name` or `forgejo:owner/name`; `201` |
 | `GET` | `/api/projects/{id}` | one project (owner or member, or public) |
-| `PATCH` | `/api/projects/{id}` | `{ name?, archived?, visibility?, provider?, forgejo_repo? }` (`forgejo_repo: null` detaches). Owner or editor |
+| `PATCH` | `/api/projects/{id}` | `{ name?, archived?, visibility?, provider?, forgejo_repo? }` (`forgejo_repo: null` detaches; a `github:`/`forgejo:` prefix sets the provider). Owner only |
 | `GET` | `/api/projects/{id}/shares` | owner plus explicit members: `[{ user_id, login, display_name, avatar_url, role }]`; owner role is `owner`, members are `editor` or `viewer` |
 | `POST` | `/api/projects/{id}/shares` | owner only: `{ login, role: "editor"\|"viewer" }`. The login may be on any linked provider; `201` |
 | `PATCH` | `/api/projects/{id}/shares/{user_id}` | owner only: `{ role }`; `204` |
@@ -421,7 +421,7 @@ issues. Markdown imports use the same issue-creation rule.
 | `POST` | `/api/usage/import` | import now. Body `{ path? }`; defaults to `usage.opencode_db`. Returns `{ path, sessions, rows, skipped_sessions }`. Importing the same session again replaces its rows, so totals never double count. A missing database file is a `500`; no configured path is a `400` |
 | `GET` | `/api/agents/{name}/events` | per-agent activity timeline, newest first: `{ events[], has_more, next_before }`; each event is `{ id, agent_name, kind, issue_id?, issue_key?, pr_url?, pr_number?, room_id?, message_id?, summary, detail?, actor?, at }`. `kind` is `registered`, `claimed`, `released`, `state_change`, `paused`, `removed`, `pr_opened`, `pr_merged`, `ci_result`, `chat_sent` or `handoff`. Filter with a comma-separated `kind`, bound with RFC 3339 `since` / `until`, and page with `limit` (1-200, default 50) plus `before` from the previous page's `next_before`. Rows are written where the action happens and retained for 90 days; a kind whose action does not exist yet simply has no rows |
 | `GET` | `/api/repos` | synced repos visible to the user: `{ provider, repo, project_key, enabled, last_synced_at }` |
-| `POST` | `/api/repos` | `{ repo: "owner/name", key, name?, provider? }`: maps the repo to a project (created if absent), enables sync, kicks an initial import. `provider` is `forgejo` (default) or `github`; a GitHub repo must be covered by an App installation. `201` |
+| `POST` | `/api/repos` | `{ repo, key, name?, provider? }`: maps the repo to a project (created if absent), enables sync, kicks an initial import. `repo` accepts `owner/name`, `github:owner/name` or `forgejo:owner/name`; the prefix wins over `provider`. `provider` is `forgejo` (default) or `github`; a GitHub repo must be covered by an App installation. `201` |
 | `DELETE` | `/api/repos/{owner}/{name}?provider=` | disables sync for the repo (keeps imported data). `204` |
 | `GET` | `/api/github/repos` | repositories visible to the signed-in user through linked GitHub App installations: `[{ full_name, private, installation }]` |
 | `POST` | `/api/sync/reconcile` | run a reconcile pass now (background). `202 { "ok": true }` |
