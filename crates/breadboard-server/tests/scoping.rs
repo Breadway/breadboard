@@ -77,6 +77,21 @@ async fn chat_agents_and_roadmap_are_scoped_to_the_caller() {
         .unwrap();
     let other_dm_id = other_dm["id"].as_i64().unwrap();
 
+    // A DM between the friend and an agent the friend does not own stays hidden.
+    c.post(format!("{base}/api/agents/register"))
+        .header("authorization", &owner)
+        .json(&json!({ "agent_name": "owner-bot" }))
+        .send()
+        .await
+        .unwrap();
+    let hidden_dm = breadboard_server::store::find_or_create_dm(
+        &app.db,
+        "agent:owner-bot",
+        "human:friend",
+    )
+    .await
+    .unwrap();
+
     // The friend sees the DM but not the owner's shared room or other DMs.
     let rooms: Vec<Value> = c
         .get(format!("{base}/api/chat/rooms"))
@@ -90,6 +105,7 @@ async fn chat_agents_and_roadmap_are_scoped_to_the_caller() {
     assert!(rooms.iter().any(|r| r["id"] == dm_id));
     assert!(!rooms.iter().any(|r| r["id"] == room_id));
     assert!(!rooms.iter().any(|r| r["id"] == other_dm_id));
+    assert!(!rooms.iter().any(|r| r["id"] == hidden_dm.id));
 
     // The friend can post in the DM and is refused in the shared room.
     assert_eq!(

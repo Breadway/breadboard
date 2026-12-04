@@ -1250,6 +1250,10 @@ async fn chat_peer(app: &AppState, user: &AuthUser, with: &str) -> AppResult<Str
     Ok(store::agent_member(with))
 }
 
+fn agent_key(name: &str) -> String {
+    name.trim().replace('-', " ").to_lowercase()
+}
+
 async fn require_chat_room_access(
     app: &AppState,
     user: &AuthUser,
@@ -1263,6 +1267,18 @@ async fn require_chat_room_access(
     }
     if !store::chat_is_member(&app.db, room.id, &store::human_member(&user.0.login)).await? {
         return Err(crate::error::AppError::forbidden());
+    }
+    let owned: std::collections::HashSet<String> = store::owned_agent_names(&app.db, user.0.id)
+        .await?
+        .into_iter()
+        .map(|name| agent_key(&name))
+        .collect();
+    for member in &room.members {
+        if let Some(name) = member.strip_prefix("agent:") {
+            if !owned.contains(&agent_key(name)) {
+                return Err(crate::error::AppError::forbidden());
+            }
+        }
     }
     Ok(())
 }
@@ -1387,7 +1403,19 @@ pub async fn list_chat_rooms(
     };
     let mut rooms = store::chat_rooms(&app.db, viewer.as_deref(), reader.as_deref()).await?;
     if !owner {
-        rooms.retain(|room| room.kind == breadboard_core::ChatRoomKind::Dm);
+        let owned: std::collections::HashSet<String> = store::owned_agent_names(&app.db, user.0.id)
+            .await?
+            .into_iter()
+            .map(|name| agent_key(&name))
+            .collect();
+        rooms.retain(|room| {
+            room.kind == breadboard_core::ChatRoomKind::Dm
+                && room.members.iter().all(|member| {
+                    member
+                        .strip_prefix("agent:")
+                        .is_none_or(|name| owned.contains(&agent_key(name)))
+                })
+        });
     }
     Ok(Json(rooms))
 }
