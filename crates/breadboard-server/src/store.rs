@@ -670,6 +670,28 @@ pub async fn list_epics(db: &SqlitePool) -> AppResult<Vec<Epic>> {
     Ok(rows.into_iter().map(Into::into).collect())
 }
 
+pub async fn list_epics_for(
+    db: &SqlitePool,
+    user_id: i64,
+    is_owner: bool,
+) -> AppResult<Vec<Epic>> {
+    if is_owner {
+        return list_epics(db).await;
+    }
+    let rows: Vec<EpicRow> = sqlx::query_as(&format!(
+        "SELECT {EPIC_COLS} FROM epics e \
+         WHERE e.project_id IS NOT NULL AND EXISTS ( \
+            SELECT 1 FROM projects p WHERE p.id = e.project_id AND ( \
+                p.visibility = 'public' OR p.owner_id = ?1 \
+                OR EXISTS (SELECT 1 FROM project_shares s WHERE s.project_id = p.id AND s.user_id = ?1))) \
+         ORDER BY e.key"
+    ))
+    .bind(user_id)
+    .fetch_all(db)
+    .await?;
+    Ok(rows.into_iter().map(Into::into).collect())
+}
+
 pub async fn get_epic(db: &SqlitePool, id: i64) -> AppResult<Epic> {
     let row: EpicRow = sqlx::query_as(&format!("SELECT {EPIC_COLS} FROM epics WHERE id = ?1"))
         .bind(id)
@@ -827,6 +849,33 @@ pub async fn list_cycles(db: &SqlitePool) -> AppResult<Vec<Cycle>> {
     let rows: Vec<CycleRow> = sqlx::query_as(&format!(
         "SELECT {CYCLE_COLS} FROM cycles ORDER BY starts_on DESC"
     ))
+    .fetch_all(db)
+    .await?;
+    let mut cycles = Vec::with_capacity(rows.len());
+    for row in rows {
+        cycles.push(hydrate_cycle(db, row).await?);
+    }
+    Ok(cycles)
+}
+
+pub async fn list_cycles_for(
+    db: &SqlitePool,
+    user_id: i64,
+    is_owner: bool,
+) -> AppResult<Vec<Cycle>> {
+    if is_owner {
+        return list_cycles(db).await;
+    }
+    let rows: Vec<CycleRow> = sqlx::query_as(&format!(
+        "SELECT {CYCLE_COLS} FROM cycles c \
+         WHERE EXISTS ( \
+            SELECT 1 FROM cycle_projects cp JOIN projects p ON p.id = cp.project_id \
+             WHERE cp.cycle_id = c.id AND ( \
+                p.visibility = 'public' OR p.owner_id = ?1 \
+                OR EXISTS (SELECT 1 FROM project_shares s WHERE s.project_id = p.id AND s.user_id = ?1))) \
+         ORDER BY c.starts_on DESC"
+    ))
+    .bind(user_id)
     .fetch_all(db)
     .await?;
     let mut cycles = Vec::with_capacity(rows.len());
@@ -1515,6 +1564,17 @@ pub async fn create_issue(
             .await?;
     }
 
+    sqlx::query(
+        "INSERT INTO sync_log (issue_id, field, old_value, new_value, source, actor_id, at)
+         VALUES (?1, 'created', NULL, ?2, 'breadboard', ?3, ?4)",
+    )
+    .bind(row.id)
+    .bind(&row.key)
+    .bind(reporter_id)
+    .bind(&ts)
+    .execute(&mut *tx)
+    .await?;
+
     tx.commit().await?;
     hydrate(db, row).await
 }
@@ -2117,6 +2177,8 @@ pub async fn create_comment(
         id,
         issue_id,
         author_id,
+        author_login: None,
+        author_display_name: None,
         body: body.to_string(),
         external_id: None,
         created_at: parse_ts(&ts),
@@ -2155,8 +2217,16 @@ pub async fn link_issue(
         }
         return Err(AppError::Conflict("issue was linked concurrently".into()));
     }
-    sqlx::query("INSERT INTO sync_log (issue_id, field, old_value, new_value, source, actor_id, at) VALUES (?1, 'created', NULL, ?2, 'breadboard', NULL, ?3)")
-        .bind(issue_id).bind(format!("{repo}#{number}")).bind(&ts).execute(&mut *tx).await?;
+    sqlx::query(
+        "INSERT INTO sync_log (issue_id, field, old_value, new_value, source, actor_id, at)
+         SELECT ?1, 'created', NULL, ?2, 'breadboard', NULL, ?3
+         WHERE NOT EXISTS (SELECT 1 FROM sync_log WHERE issue_id = ?1 AND field = 'created')",
+    )
+    .bind(issue_id)
+    .bind(format!("{repo}#{number}"))
+    .bind(&ts)
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
     let row: IssueRow = sqlx::query_as(&format!("SELECT {ISSUE_COLS} FROM issues WHERE id = ?1"))
         .bind(issue_id)
@@ -2463,14 +2533,19 @@ pub async fn list_comments(db: &SqlitePool, issue_id: i64) -> AppResult<Vec<Comm
         id: i64,
         issue_id: i64,
         author_id: Option<i64>,
+        author_login: Option<String>,
+        author_display_name: Option<String>,
         body: String,
         external_id: Option<i64>,
         created_at: String,
         updated_at: String,
     }
     let rows: Vec<Row> = sqlx::query_as(
-        "SELECT id, issue_id, author_id, body, external_id, created_at, updated_at
-         FROM comments WHERE issue_id = ?1 ORDER BY created_at",
+        "SELECT c.id, c.issue_id, c.author_id, u.login AS author_login,
+                u.display_name AS author_display_name, c.body, c.external_id,
+                c.created_at, c.updated_at
+         FROM comments c LEFT JOIN users u ON u.id = c.author_id
+         WHERE c.issue_id = ?1 ORDER BY c.created_at",
     )
     .bind(issue_id)
     .fetch_all(db)
@@ -2481,6 +2556,8 @@ pub async fn list_comments(db: &SqlitePool, issue_id: i64) -> AppResult<Vec<Comm
             id: r.id,
             issue_id: r.issue_id,
             author_id: r.author_id,
+            author_login: r.author_login,
+            author_display_name: r.author_display_name,
             body: r.body,
             external_id: r.external_id,
             created_at: parse_ts(&r.created_at),
@@ -2511,8 +2588,13 @@ pub async fn issue_activity(db: &SqlitePool, issue_id: i64) -> AppResult<Vec<Act
         at: String,
     }
     let rows: Vec<Row> = sqlx::query_as(
-        "SELECT s.field, s.old_value, s.new_value, s.source, u.login AS actor, s.at
-         FROM sync_log s LEFT JOIN users u ON u.id = s.actor_id
+        "SELECT s.field, s.old_value, s.new_value, s.source,
+                COALESCE(u.login, CASE WHEN s.field = 'created' THEN r.login END) AS actor,
+                s.at
+         FROM sync_log s
+         LEFT JOIN users u ON u.id = s.actor_id
+         LEFT JOIN issues i ON i.id = s.issue_id
+         LEFT JOIN users r ON r.id = i.reporter_id
          WHERE s.issue_id = ?1 ORDER BY s.at, s.id",
     )
     .bind(issue_id)
@@ -6461,6 +6543,27 @@ pub async fn get_chat_upload(db: &SqlitePool, id: i64) -> AppResult<StoredUpload
 }
 
 /// True when this user has ever claimed or named that agent.
+/// Agent names owned by a user across profiles, claims and sessions. The
+/// values are lowercased, matching the roster and event timelines.
+pub async fn owned_agent_names(
+    db: &SqlitePool,
+    user_id: i64,
+) -> AppResult<std::collections::HashSet<String>> {
+    let rows: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT lower(agent_name) FROM (
+            SELECT agent_name FROM agent_profiles WHERE user_id = ?1
+            UNION
+            SELECT agent_name FROM agent_claims WHERE claimed_by = ?1
+            UNION
+            SELECT agent_name FROM agent_sessions WHERE user_id = ?1
+         )",
+    )
+    .bind(user_id)
+    .fetch_all(db)
+    .await?;
+    Ok(rows.into_iter().collect())
+}
+
 pub async fn user_has_agent(db: &SqlitePool, user_id: i64, name: &str) -> AppResult<bool> {
     let name = name.trim().to_lowercase();
     let n: i64 = sqlx::query_scalar(

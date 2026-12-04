@@ -114,14 +114,16 @@
 
   <nav>
     {#each views as { v, label } (v)}
-      <button class="nav" class:on={store.view === v} aria-current={store.view === v ? "page" : undefined} onclick={() => go(v)}>
-        {@render icon(v)}{label}
-        {#if v === "backlog"}<span class="n">{totalOpen}</span>{/if}
-        {#if v === "agents" && store.activeAgents > 0}<span class="agent-count">{store.activeAgents}</span>{/if}
-        {#if v === "chat" && store.chatUnread > 0}<span class="badge">{store.chatUnread > 99 ? "99+" : store.chatUnread}</span>{/if}
-        {#if v === "approvals" && store.approvalUnread > 0}<span class="badge">{store.approvalUnread > 99 ? "99+" : store.approvalUnread}</span>{/if}
-        {#if v === "inbox" && store.unread > 0}<span class="badge">{store.unread > 99 ? "99+" : store.unread}</span>{/if}
-      </button>
+      {#if store.isOwner || v !== "approvals"}
+        <button class="nav" class:on={store.view === v} aria-current={store.view === v ? "page" : undefined} onclick={() => go(v)}>
+          {@render icon(v)}{label}
+          {#if v === "backlog"}<span class="n">{totalOpen}</span>{/if}
+          {#if v === "agents" && store.activeAgents > 0}<span class="agent-count">{store.activeAgents}</span>{/if}
+          {#if v === "chat" && store.chatUnread > 0}<span class="badge">{store.chatUnread > 99 ? "99+" : store.chatUnread}</span>{/if}
+          {#if v === "approvals" && store.approvalUnread > 0}<span class="badge">{store.approvalUnread > 99 ? "99+" : store.approvalUnread}</span>{/if}
+          {#if v === "inbox" && store.unread > 0}<span class="badge">{store.unread > 99 ? "99+" : store.unread}</span>{/if}
+        </button>
+      {/if}
     {/each}
   </nav>
 

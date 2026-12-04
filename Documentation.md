@@ -991,8 +991,22 @@ Members are added by login across linked identities (`POST
 /api/projects/{id}/shares`), so a GitHub user can be added by their GitHub
 handle even though the row is a breadboard user. Issue lists are filtered by
 the projects the caller can read; direct issue, artifact, review, usage and
-claim routes check the same access. Epics and cycles remain global planning
-views.
+claim routes check the same access.
+
+Roadmap data follows the same boundary: an epic is visible when its project is
+accessible, and a cycle is visible when at least one of its projects is. Epics
+and cycles with no project are owner-only.
+
+Agents, chat and usage are scoped per caller. The instance owner sees every
+agent, room and usage row. Another user sees only agents they registered or
+claimed, only DMs they belong to, and only usage for their own agents or
+accessible issues. Shared chat rooms, operator approvals, maintenance windows
+and the live `/events` stream remain owner-only.
+
+A legacy project migrated as `public` is readable by every signed-in user until
+its owner changes visibility. New projects default to private. On an instance
+that gains a second user, review the project list before assuming the legacy
+projects are private.
 
 ---
 

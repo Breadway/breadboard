@@ -150,25 +150,14 @@ pub async fn is_instance_owner(app: &AppState, user_id: i64) -> AppResult<bool> 
 /// project the caller may have been shared into.
 fn owner_only_surface(path: &str) -> bool {
     path == "/events"
-        || path == "/agents"
-        || path.starts_with("/agents/")
-        || path == "/chat"
-        || path.starts_with("/chat/")
-        || path == "/usage"
-        || path.starts_with("/usage/")
         || path == "/approvals"
         || path.starts_with("/approvals/")
         || path == "/maintenance"
         || path.starts_with("/maintenance/")
         || path == "/freezes"
         || path.starts_with("/freezes/")
-        || path == "/claims"
-        || path.starts_with("/claims/")
         || path == "/sessions"
         || path.starts_with("/sessions/")
-        || path.ends_with("/claim")
-        || (path.starts_with("/issues/")
-            && (path.ends_with("/sessions") || path.ends_with("/handoffs")))
 }
 
 /// Reject every non-owner request to an agent, chat, usage or operator surface.
@@ -442,8 +431,18 @@ pub async fn dev_login(
     Ok((jar.add(cookie), Json(user)).into_response())
 }
 
-pub async fn me(user: AuthUser) -> Json<User> {
-    Json(user.0)
+#[derive(Serialize)]
+pub struct Me {
+    #[serde(flatten)]
+    user: User,
+    is_owner: bool,
+}
+
+pub async fn me(State(app): State<AppState>, user: AuthUser) -> AppResult<Json<Me>> {
+    Ok(Json(Me {
+        is_owner: is_instance_owner(&app, user.0.id).await?,
+        user: user.0,
+    }))
 }
 
 // ---------------------------------------------------------------------------

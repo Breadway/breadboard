@@ -62,6 +62,8 @@ export interface User {
   login: string;
   display_name: string;
   avatar_url: string | null;
+  /** True for the instance owner (the oldest account). */
+  is_owner?: boolean;
 }
 
 export interface Project {
@@ -167,6 +169,8 @@ export interface Comment {
   id: number;
   issue_id: number;
   author_id: number | null;
+  author_login?: string;
+  author_display_name?: string;
   body: string;
   external_id: number | null;
   created_at: string;

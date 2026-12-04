@@ -34,7 +34,7 @@ use sqlx::FromRow;
 use crate::auth::AuthUser;
 use crate::config::{BillingMode, ProviderBillingConfig, TokenRates, UsageConfig};
 use crate::error::{AppError, AppResult};
-use crate::{access, AppState};
+use crate::{access, auth, store, AppState};
 
 // ---------------------------------------------------------------------------
 // API types
@@ -229,7 +229,7 @@ pub struct ImportRequest {
 
 pub async fn list_agent_usage(
     State(app): State<AppState>,
-    _user: AuthUser,
+    user: AuthUser,
     Query(q): Query<UsageQuery>,
 ) -> AppResult<Json<Vec<UsageSummary>>> {
     let window = Window::parse(&q)?;
@@ -239,13 +239,17 @@ pub async fn list_agent_usage(
     // name. Sessions with no current owner fall back to their stored name only
     // while that name is still on the roster; otherwise their history shows
     // under the `unattributed` bucket rather than disappearing.
-    let names: Vec<String> = sqlx::query_scalar(&format!(
+    let mut names: Vec<String> = sqlx::query_scalar(&format!(
         "SELECT DISTINCT {RESOLVED_AGENT_SQL} AS resolved
            FROM usage_sessions u
           ORDER BY 1"
     ))
     .fetch_all(&app.db)
     .await?;
+    if !auth::is_instance_owner(&app, user.0.id).await? {
+        let owned = store::owned_agent_names(&app.db, user.0.id).await?;
+        names.retain(|name| owned.contains(&name.to_lowercase()));
+    }
     let mut out = Vec::with_capacity(names.len());
     for name in names {
         out.push(
@@ -257,10 +261,15 @@ pub async fn list_agent_usage(
 
 pub async fn get_agent_usage(
     State(app): State<AppState>,
-    _user: AuthUser,
+    user: AuthUser,
     AxumPath(name): AxumPath<String>,
     Query(q): Query<UsageQuery>,
 ) -> AppResult<Json<UsageSummary>> {
+    if !auth::is_instance_owner(&app, user.0.id).await?
+        && !store::user_has_agent(&app.db, user.0.id, &name).await?
+    {
+        return Err(AppError::Forbidden);
+    }
     let window = Window::parse(&q)?;
     let threshold = load_threshold(&app.db, app.config.usage.spend_warn_usd).await?;
     Ok(Json(
@@ -294,9 +303,12 @@ pub async fn get_settings(
 
 pub async fn put_settings(
     State(app): State<AppState>,
-    _user: AuthUser,
+    user: AuthUser,
     Json(body): Json<UsageSettings>,
 ) -> AppResult<Json<UsageSettings>> {
+    if !auth::is_instance_owner(&app, user.0.id).await? {
+        return Err(AppError::Forbidden);
+    }
     if !body.spend_warn_usd.is_finite() || body.spend_warn_usd < 0.0 {
         return Err(AppError::bad_request(
             "spend_warn_usd must be a non-negative number",
@@ -316,9 +328,12 @@ pub async fn put_settings(
 
 pub async fn import_now(
     State(app): State<AppState>,
-    _user: AuthUser,
+    user: AuthUser,
     body: Option<Json<ImportRequest>>,
 ) -> AppResult<Json<ImportReport>> {
+    if !auth::is_instance_owner(&app, user.0.id).await? {
+        return Err(AppError::Forbidden);
+    }
     let requested = body.and_then(|Json(b)| b.path);
     let path = requested
         .map(PathBuf::from)

@@ -184,15 +184,17 @@
       </div>
       <nav class="tabbar" aria-label="Views">
         {#each tabs as t (t.v)}
-          <button
-            class:on={store.view === t.v}
-            onclick={() => {
-              store.view = t.v;
-              if (t.v !== "chat") store.updateChatUrl(null);
-            }}
-          >
-            {t.label}{#if t.v === "approvals" && store.approvalUnread}<span class="pill">{store.approvalUnread}</span>{/if}{#if t.v === "inbox" && store.unread}<span class="dot"></span>{/if}{#if t.v === "agents" && store.activeAgents}<span class="pill">{store.activeAgents}</span>{/if}
-          </button>
+          {#if store.isOwner || t.v !== "approvals"}
+            <button
+              class:on={store.view === t.v}
+              onclick={() => {
+                store.view = t.v;
+                if (t.v !== "chat") store.updateChatUrl(null);
+              }}
+            >
+              {t.label}{#if t.v === "approvals" && store.approvalUnread}<span class="pill">{store.approvalUnread}</span>{/if}{#if t.v === "inbox" && store.unread}<span class="dot"></span>{/if}{#if t.v === "agents" && store.activeAgents}<span class="pill">{store.activeAgents}</span>{/if}
+            </button>
+          {/if}
         {/each}
       </nav>
     </main>

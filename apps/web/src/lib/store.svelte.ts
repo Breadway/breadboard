@@ -147,6 +147,8 @@ const NO_ISSUES: Issue[] = [];
 
 class Store {
   me = $state<User | null>(null);
+  /** True for the instance owner; hides operator-only navigation. */
+  isOwner = $state(false);
   auth = $state<AuthState>("loading");
   authError = $state<string | null>(null);
   /** True when the server allows POST /auth/dev-login (local demos). */
@@ -452,6 +454,7 @@ class Store {
     }
     try {
       this.me = await api.me();
+      this.isOwner = this.me.is_owner ?? false;
     } catch (e) {
       if (e instanceof ApiError && e.status === 401) {
         this.auth = "out";
