@@ -57,6 +57,13 @@
       .sort((a, b) => (b.last_message?.created_at ?? "").localeCompare(a.last_message?.created_at ?? "")),
   );
   const knownAgents = $derived([...new Set(store.agents.map((a) => a.agent_name))].sort());
+  const dmTargets = $derived.by(() => {
+    const humans = mentions
+      .filter((m) => m.kind === "human" && m.name !== store.me?.login)
+      .map((m) => ({ value: m.name, label: m.name, kind: "human" }));
+    const agents = knownAgents.map((name) => ({ value: name, label: name, kind: "agent" }));
+    return [...humans, ...agents];
+  });
   const mentionItems = $derived.by(() => {
     const current = mentionState;
     if (!current || !selected) return [];
@@ -560,14 +567,24 @@
          room still renders, just ordered by reachability. -->
     <header class="sect">
       <span class="sh">DMs</span>
-      <button class="mini" title="New DM" aria-label="New DM" onclick={() => (dmPicker = !dmPicker)}>+</button>
+      <button
+        class="mini"
+        title="New DM"
+        aria-label="New DM"
+        onclick={() => {
+          dmPicker = !dmPicker;
+          if (dmPicker) void loadMentions();
+        }}
+      >+</button>
     </header>
 
     {#if dmPicker}
       <form class="newroom" onsubmit={(e) => { e.preventDefault(); void openDm(); }}>
-        <select class="field" bind:value={dmTarget} aria-label="Agent to DM">
-          <option value="">pick an agent…</option>
-          {#each knownAgents as a (a)}<option value={a}>{a}</option>{/each}
+        <select class="field" bind:value={dmTarget} aria-label="Person or agent to DM">
+          <option value="">pick a person or agent…</option>
+          {#each dmTargets as t (t.kind + ":" + t.value)}
+            <option value={t.value}>{t.kind === "human" ? `@${t.label}` : t.label}</option>
+          {/each}
         </select>
         <button class="btn sm primary" type="submit" disabled={!dmTarget}>Open</button>
       </form>
@@ -583,10 +600,12 @@
     {/each}
     {#if !dms.length}<p class="none">No DMs yet</p>{/if}
 
-    <header class="sect roomhead">
-      <span class="sh">Rooms</span>
-      <button class="mini" title="New room" aria-label="New room" onclick={() => (newRoom = !newRoom)}>+</button>
-    </header>
+    {#if store.isOwner}
+      <header class="sect roomhead">
+        <span class="sh">Rooms</span>
+        <button class="mini" title="New room" aria-label="New room" onclick={() => (newRoom = !newRoom)}>+</button>
+      </header>
+    {/if}
 
     {#if newRoom}
       <form class="newroom" onsubmit={(e) => { e.preventDefault(); void createRoom(); }}>

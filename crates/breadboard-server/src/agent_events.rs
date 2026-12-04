@@ -333,10 +333,15 @@ async fn prune_once(state: &AppState, reason: &str) {
 /// `GET /api/agents/{name}/events`.
 pub async fn agent_events(
     State(app): State<AppState>,
-    _user: AuthUser,
+    user: AuthUser,
     Path(name): Path<String>,
     Query(query): Query<AgentEventQuery>,
 ) -> AppResult<Json<AgentEventPage>> {
+    if !crate::auth::is_instance_owner(&app, user.0.id).await?
+        && !crate::store::user_has_agent(&app.db, user.0.id, &name).await?
+    {
+        return Err(crate::error::AppError::Forbidden);
+    }
     Ok(Json(list_agent_events(&app.db, &name, &query).await?))
 }
 

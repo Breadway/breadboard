@@ -359,8 +359,14 @@ pub struct Comment {
     pub id: i64,
     pub issue_id: i64,
     pub author_id: Option<i64>,
+    /// Login of the mapped author, when one exists. Synced comments from users
+    /// who never signed in still have a users row created by the sync engine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_login: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_display_name: Option<String>,
     pub body: String,
-    /// Forgejo comment id, when this comment is synced.
+    /// Remote comment id, when this comment is synced.
     pub external_id: Option<i64>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,

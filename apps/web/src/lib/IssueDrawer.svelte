@@ -354,8 +354,14 @@
     if (field === "epic_id") return store.epics.find((e) => e.id === n)?.key ?? `epic #${v}`;
     return v;
   }
+  function providerName(provider?: string) {
+    return provider === "github" ? "GitHub" : "Forgejo";
+  }
   function who(a: ActivityEntry) {
-    return a.actor ?? (a.source === "breadboard" ? "Someone" : "Forgejo");
+    if (a.actor) return a.actor;
+    if (a.field === "created" && issue?.reporter_id === store.me?.id) return store.me.login;
+    if (a.source === "breadboard") return "Unknown user";
+    return `${providerName(issue?.provider)} sync`;
   }
   // BB-248: the timeline is a summary, not a dump. Long field values keep the
   // full text in a tooltip and show a bounded prefix inline.
@@ -366,8 +372,10 @@
     return full.slice(0, VALUE_LIMIT).trimEnd() + "…";
   }
   function author(c: Comment) {
+    if (c.author_display_name?.trim()) return c.author_display_name;
+    if (c.author_login) return c.author_login;
     if (c.author_id != null && c.author_id === store.me?.id) return store.me.login;
-    return c.external_id ? "Forgejo" : "Someone";
+    return c.external_id ? "Unknown user" : "Someone";
   }
   function when(ts: string) {
     const d = new Date(ts);
@@ -384,12 +392,12 @@
       {#if issue}<StatusGlyph status={issue.status} />{/if}
       <span class="key">{store.selectedKey}</span>
       {#if issue?.forgejo_ref}
-        <span class="sync" title="Synced with Forgejo">
+        <span class="sync" title={`Synced with ${providerName(issue?.provider)}`}>
           <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 6.5A5 5 0 0 1 12.2 4.5M13 9.5A5 5 0 0 1 3.8 11.5M12.5 2v2.8H9.7M3.5 14v-2.8h2.8" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" /></svg>
           {issue.forgejo_ref.repo}#{issue.forgejo_ref.number}
         </span>
       {/if}
-      {#if issue?.milestone}<span class="sync" title="Forgejo milestone">◆ {issue.milestone}</span>{/if}
+      {#if issue?.milestone}<span class="sync" title={`${providerName(issue?.provider)} milestone`}>◆ {issue.milestone}</span>{/if}
       <span class="grow"></span>
       {#if issue}
         <Menu items={moreItems} triggerClass="ib" title="More actions" align="right">
@@ -679,7 +687,7 @@
             {#each timeline as e, i (i)}
               {#if e.c}
                 <div class="cm">
-                  <div class="cm-h"><b>{author(e.c)}</b>{#if e.c.external_id}<span class="via">via Forgejo</span>{/if}<time title={new Date(e.at).toLocaleString()}>{when(e.at)}</time></div>
+                  <div class="cm-h"><b>{author(e.c)}</b>{#if e.c.external_id}<span class="via">via {providerName(issue?.provider)}</span>{/if}<time title={new Date(e.at).toLocaleString()}>{when(e.at)}</time></div>
                   <div class="md">{@html renderMarkdown(e.c.body)}</div>
                 </div>
               {:else if e.a}

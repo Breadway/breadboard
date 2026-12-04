@@ -41,6 +41,7 @@ async fn non_owner_cannot_reach_agent_chat_usage_or_operator_surfaces() {
     let owner = app.token.clone();
     let other = add_user(&app, 2, "friend").await;
 
+    // Agent, chat and usage pages are scoped to the caller, not blocked.
     for path in [
         "/api/agents",
         "/api/agents/roster",
@@ -48,9 +49,21 @@ async fn non_owner_cannot_reach_agent_chat_usage_or_operator_surfaces() {
         "/api/chat/rooms",
         "/api/chat/pushes",
         "/api/usage/agents",
-        "/api/approvals",
-        "/api/maintenance/windows",
     ] {
+        assert_ne!(
+            status(&c, &base, reqwest::Method::GET, path, &other).await,
+            reqwest::StatusCode::FORBIDDEN,
+            "{path} must be available to a scoped user"
+        );
+        assert_ne!(
+            status(&c, &base, reqwest::Method::GET, path, &owner).await,
+            reqwest::StatusCode::FORBIDDEN,
+            "{path} must remain available to the owner"
+        );
+    }
+
+    // Operator surfaces remain owner-only.
+    for path in ["/api/approvals", "/api/maintenance/windows"] {
         assert_eq!(
             status(&c, &base, reqwest::Method::GET, path, &other).await,
             reqwest::StatusCode::FORBIDDEN,
@@ -63,19 +76,8 @@ async fn non_owner_cannot_reach_agent_chat_usage_or_operator_surfaces() {
         );
     }
 
-    // Claim paths are gated before the handler can inspect the issue key.
-    assert_eq!(
-        status(
-            &c,
-            &base,
-            reqwest::Method::POST,
-            "/api/issues/FAKE-1/claim",
-            &other
-        )
-        .await,
-        reqwest::StatusCode::FORBIDDEN
-    );
-    assert_eq!(
+    // Registration is open to a scoped user; it creates an agent they own.
+    assert_ne!(
         status(
             &c,
             &base,

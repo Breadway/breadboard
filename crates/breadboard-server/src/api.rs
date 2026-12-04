@@ -13,7 +13,7 @@ use axum::Json;
 use breadboard_core::{BoardEvent, Comment, Cycle, Epic, Issue, Project, SyncSource};
 use serde::{Deserialize, Serialize};
 
-use crate::auth::AuthUser;
+use crate::auth::{self, AuthUser};
 use crate::dto::{
     CyclePatch, EpicPatch, IssueFilter, IssuePatch, MoveProject, NewCycle, NewEpic, NewIssue,
     NewProject, ProjectPatch,
@@ -98,12 +98,32 @@ async fn epic_view(app: &AppState, epic: Epic) -> AppResult<EpicView> {
     })
 }
 
+async fn require_epic_access(
+    app: &AppState,
+    user: &AuthUser,
+    epic: &Epic,
+    edit: bool,
+) -> AppResult<()> {
+    if auth::is_instance_owner(app, user.0.id).await? {
+        return Ok(());
+    }
+    let Some(project_id) = epic.project_id else {
+        return Err(AppError::Forbidden);
+    };
+    if edit {
+        access::require_edit_project(&app.db, user.0.id, project_id).await
+    } else {
+        access::require_read_project(&app.db, user.0.id, project_id).await
+    }
+}
+
 pub async fn list_epics(
     State(app): State<AppState>,
-    _user: AuthUser,
+    user: AuthUser,
 ) -> AppResult<Json<Vec<EpicView>>> {
+    let owner = auth::is_instance_owner(&app, user.0.id).await?;
     let mut out = Vec::new();
-    for e in store::list_epics(&app.db).await? {
+    for e in store::list_epics_for(&app.db, user.0.id, owner).await? {
         out.push(epic_view(&app, e).await?);
     }
     Ok(Json(out))
@@ -111,77 +131,127 @@ pub async fn list_epics(
 
 pub async fn get_epic(
     State(app): State<AppState>,
-    _user: AuthUser,
+    user: AuthUser,
     Path(id): Path<i64>,
 ) -> AppResult<Json<EpicView>> {
-    Ok(Json(
-        epic_view(&app, store::get_epic(&app.db, id).await?).await?,
-    ))
+    let epic = store::get_epic(&app.db, id).await?;
+    require_epic_access(&app, &user, &epic, false).await?;
+    Ok(Json(epic_view(&app, epic).await?))
 }
 
 pub async fn create_epic(
     State(app): State<AppState>,
-    _user: AuthUser,
+    user: AuthUser,
     Json(body): Json<NewEpic>,
 ) -> AppResult<(StatusCode, Json<Epic>)> {
+    match body.project_id {
+        Some(project_id) => access::require_edit_project(&app.db, user.0.id, project_id).await?,
+        None if !auth::is_instance_owner(&app, user.0.id).await? => {
+            return Err(AppError::Forbidden)
+        }
+        None => {}
+    }
     let epic = store::create_epic(&app.db, &body).await?;
     Ok((StatusCode::CREATED, Json(epic)))
 }
 
 pub async fn update_epic(
     State(app): State<AppState>,
-    _user: AuthUser,
+    user: AuthUser,
     Path(id): Path<i64>,
     Json(patch): Json<EpicPatch>,
 ) -> AppResult<Json<Epic>> {
+    let epic = store::get_epic(&app.db, id).await?;
+    require_epic_access(&app, &user, &epic, true).await?;
     Ok(Json(store::update_epic(&app.db, id, &patch).await?))
 }
 
 pub async fn delete_epic(
     State(app): State<AppState>,
-    _user: AuthUser,
+    user: AuthUser,
     Path(id): Path<i64>,
 ) -> AppResult<StatusCode> {
+    let epic = store::get_epic(&app.db, id).await?;
+    require_epic_access(&app, &user, &epic, true).await?;
     store::delete_epic(&app.db, id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 // --- cycles -------------------------------------------------------------
 
+async fn require_cycle_edit(
+    app: &AppState,
+    user: &AuthUser,
+    cycle: &Cycle,
+) -> AppResult<()> {
+    if auth::is_instance_owner(app, user.0.id).await? {
+        return Ok(());
+    }
+    if cycle.project_ids.is_empty() {
+        return Err(AppError::Forbidden);
+    }
+    for project_id in &cycle.project_ids {
+        access::require_edit_project(&app.db, user.0.id, *project_id).await?;
+    }
+    Ok(())
+}
+
 pub async fn list_cycles(
     State(app): State<AppState>,
-    _user: AuthUser,
+    user: AuthUser,
 ) -> AppResult<Json<Vec<Cycle>>> {
-    Ok(Json(store::list_cycles(&app.db).await?))
+    let owner = auth::is_instance_owner(&app, user.0.id).await?;
+    Ok(Json(
+        store::list_cycles_for(&app.db, user.0.id, owner).await?,
+    ))
 }
 
 pub async fn create_cycle(
     State(app): State<AppState>,
-    _user: AuthUser,
+    user: AuthUser,
     Json(body): Json<NewCycle>,
 ) -> AppResult<(StatusCode, Json<Cycle>)> {
+    if !auth::is_instance_owner(&app, user.0.id).await? {
+        if body.project_ids.is_empty() {
+            return Err(AppError::Forbidden);
+        }
+        for project_id in &body.project_ids {
+            access::require_edit_project(&app.db, user.0.id, *project_id).await?;
+        }
+    }
     let cycle = store::create_cycle(&app.db, &body).await?;
     Ok((StatusCode::CREATED, Json(cycle)))
 }
 
 pub async fn update_cycle(
     State(app): State<AppState>,
-    _user: AuthUser,
+    user: AuthUser,
     Path(id): Path<i64>,
     Json(body): Json<CyclePatch>,
 ) -> AppResult<Json<Cycle>> {
+    let before = store::get_cycle(&app.db, id).await?;
+    require_cycle_edit(&app, &user, &before).await?;
     let cycle = match body.project_ids {
-        Some(ids) => store::update_cycle_projects(&app.db, id, &ids).await?,
-        None => store::get_cycle(&app.db, id).await?,
+        Some(ids) => {
+            if !auth::is_instance_owner(&app, user.0.id).await? {
+                for project_id in &ids {
+                    access::require_edit_project(&app.db, user.0.id, *project_id).await?;
+                }
+            }
+            store::update_cycle_projects(&app.db, id, &ids).await?
+        }
+        None => before,
     };
     Ok(Json(cycle))
 }
 
 pub async fn start_cycle(
     State(app): State<AppState>,
-    _user: AuthUser,
+    user: AuthUser,
     Path(id): Path<i64>,
 ) -> AppResult<Json<Cycle>> {
+    let before = store::get_cycle(&app.db, id).await?;
+    require_cycle_edit(&app, &user, &before).await?;
     let cycle = store::set_cycle_closed(&app.db, id, false).await?;
     let issues = store::count_cycle_issues(&app.db, id).await?;
     app.bus.publish(BoardEvent::CycleStarted {
@@ -203,9 +273,11 @@ pub async fn start_cycle(
 
 pub async fn end_cycle(
     State(app): State<AppState>,
-    _user: AuthUser,
+    user: AuthUser,
     Path(id): Path<i64>,
 ) -> AppResult<Json<Cycle>> {
+    let before = store::get_cycle(&app.db, id).await?;
+    require_cycle_edit(&app, &user, &before).await?;
     let cycle = store::set_cycle_closed(&app.db, id, true).await?;
     app.bus.publish(BoardEvent::CycleEnded {
         id: cycle.id,
@@ -335,9 +407,20 @@ pub async fn get_issue(
     user: AuthUser,
     Path(key): Path<String>,
 ) -> AppResult<Json<IssueDetail>> {
-    let issue = access::require_issue_read(&app.db, user.0.id, &key).await?;
+    let mut issue = access::require_issue_read(&app.db, user.0.id, &key).await?;
     let comments = store::list_comments(&app.db, issue.id).await?;
-    let sessions = store::list_issue_sessions(&app.db, issue.id).await?;
+    let mut sessions = store::list_issue_sessions(&app.db, issue.id).await?;
+    if !auth::is_instance_owner(&app, user.0.id).await? {
+        let owned = store::owned_agent_names(&app.db, user.0.id).await?;
+        sessions.retain(|session| owned.contains(&session.agent_name.to_lowercase()));
+        if issue
+            .last_handoff
+            .as_ref()
+            .is_some_and(|handoff| !owned.contains(&handoff.agent_name.to_lowercase()))
+        {
+            issue.last_handoff = None;
+        }
+    }
     Ok(Json(IssueDetail {
         issue,
         comments,
@@ -352,7 +435,12 @@ pub async fn get_issue_sessions(
     Path(key): Path<String>,
 ) -> AppResult<Json<Vec<breadboard_core::IssueSession>>> {
     let issue = access::require_issue_read(&app.db, user.0.id, &key).await?;
-    Ok(Json(store::list_issue_sessions(&app.db, issue.id).await?))
+    let mut sessions = store::list_issue_sessions(&app.db, issue.id).await?;
+    if !auth::is_instance_owner(&app, user.0.id).await? {
+        let owned = store::owned_agent_names(&app.db, user.0.id).await?;
+        sessions.retain(|session| owned.contains(&session.agent_name.to_lowercase()));
+    }
+    Ok(Json(sessions))
 }
 
 /// Handoff-note history for one issue, newest first.
@@ -362,9 +450,12 @@ pub async fn get_issue_handoffs(
     Path(key): Path<String>,
 ) -> AppResult<Json<Vec<breadboard_core::HandoffNote>>> {
     let issue = access::require_issue_read(&app.db, user.0.id, &key).await?;
-    Ok(Json(
-        store::list_issue_handoffs(&app.db, issue.id, 50).await?,
-    ))
+    let mut handoffs = store::list_issue_handoffs(&app.db, issue.id, 50).await?;
+    if !auth::is_instance_owner(&app, user.0.id).await? {
+        let owned = store::owned_agent_names(&app.db, user.0.id).await?;
+        handoffs.retain(|handoff| owned.contains(&handoff.agent_name.to_lowercase()));
+    }
+    Ok(Json(handoffs))
 }
 
 /// Back-link: the issues one session touched.
@@ -1137,6 +1228,45 @@ async fn chat_author(
     }
 }
 
+async fn chat_peer(app: &AppState, user: &AuthUser, with: &str) -> AppResult<String> {
+    let with = with.trim();
+    if with.is_empty() {
+        return Err(crate::error::AppError::bad_request("recipient is required"));
+    }
+    if let Some(peer_id) = store::find_user_by_login(&app.db, with).await? {
+        if peer_id == user.0.id {
+            return Err(crate::error::AppError::bad_request(
+                "cannot open a DM with yourself",
+            ));
+        }
+        let peer = store::get_user(&app.db, peer_id).await?;
+        return Ok(store::human_member(&peer.login));
+    }
+    if !auth::is_instance_owner(app, user.0.id).await?
+        && !store::user_has_agent(&app.db, user.0.id, with).await?
+    {
+        return Err(crate::error::AppError::forbidden());
+    }
+    Ok(store::agent_member(with))
+}
+
+async fn require_chat_room_access(
+    app: &AppState,
+    user: &AuthUser,
+    room: &breadboard_core::ChatRoom,
+) -> AppResult<()> {
+    if auth::is_instance_owner(app, user.0.id).await? {
+        return Ok(());
+    }
+    if room.kind != breadboard_core::ChatRoomKind::Dm {
+        return Err(crate::error::AppError::forbidden());
+    }
+    if !store::chat_is_member(&app.db, room.id, &store::human_member(&user.0.login)).await? {
+        return Err(crate::error::AppError::forbidden());
+    }
+    Ok(())
+}
+
 async fn resolve_chat_room(
     app: &AppState,
     room: Option<&str>,
@@ -1225,6 +1355,7 @@ pub async fn set_chat_push_sub(
 ) -> AppResult<StatusCode> {
     let (member, _) = chat_member_for(&app, &user, body.agent_name.as_deref()).await?;
     let room = resolve_chat_room(&app, Some(&body.room)).await?;
+    require_chat_room_access(&app, &user, &room).await?;
     if room.kind == breadboard_core::ChatRoomKind::Dm {
         return Err(crate::error::AppError::bad_request(
             "DMs always push; subscriptions are for shared rooms",
@@ -1248,16 +1379,21 @@ pub async fn list_chat_rooms(
         }
         None => (None, Some(store::human_member(&user.0.login))),
     };
-    Ok(Json(
-        store::chat_rooms(&app.db, viewer.as_deref(), reader.as_deref()).await?,
-    ))
+    let mut rooms = store::chat_rooms(&app.db, viewer.as_deref(), reader.as_deref()).await?;
+    if !auth::is_instance_owner(&app, user.0.id).await? {
+        rooms.retain(|room| room.kind == breadboard_core::ChatRoomKind::Dm);
+    }
+    Ok(Json(rooms))
 }
 
 pub async fn create_chat_room(
     State(app): State<AppState>,
-    _user: AuthUser,
+    user: AuthUser,
     Json(body): Json<breadboard_core::dto::NewChatRoom>,
 ) -> AppResult<(StatusCode, Json<breadboard_core::ChatRoom>)> {
+    if !auth::is_instance_owner(&app, user.0.id).await? {
+        return Err(AppError::Forbidden);
+    }
     let name = breadboard_core::dto::normalize_room_name(&body.name)
         .map_err(crate::error::AppError::BadRequest)?;
     let description = body
@@ -1285,9 +1421,9 @@ pub struct ChatMention {
 
 pub async fn list_chat_mentions(
     State(app): State<AppState>,
-    _user: AuthUser,
+    user: AuthUser,
 ) -> AppResult<Json<Vec<ChatMention>>> {
-    let agents: Vec<String> = sqlx::query_scalar(
+    let mut agents: Vec<String> = sqlx::query_scalar(
         "SELECT DISTINCT lower(agent_name) FROM (
             SELECT agent_name FROM agent_profiles
             UNION
@@ -1298,6 +1434,10 @@ pub async fn list_chat_mentions(
     )
     .fetch_all(&app.db)
     .await?;
+    if !auth::is_instance_owner(&app, user.0.id).await? {
+        let owned = store::owned_agent_names(&app.db, user.0.id).await?;
+        agents.retain(|name| owned.contains(name));
+    }
     let humans: Vec<String> = sqlx::query_scalar("SELECT login FROM users ORDER BY login")
         .fetch_all(&app.db)
         .await?;
@@ -1321,9 +1461,13 @@ pub async fn list_chat_mentions(
 
 pub async fn delete_chat_room(
     State(app): State<AppState>,
-    _user: AuthUser,
+    user: AuthUser,
     Path(id): Path<i64>,
 ) -> AppResult<StatusCode> {
+    if !auth::is_instance_owner(&app, user.0.id).await? {
+        return Err(AppError::Forbidden);
+    }
+
     let room = store::get_chat_room(&app.db, id).await?;
     if room.kind == breadboard_core::ChatRoomKind::Room && room.name.as_deref() == Some("lobby") {
         return Err(crate::error::AppError::bad_request(
@@ -1344,6 +1488,7 @@ pub async fn chat_messages(
     Query(q): Query<ChatQuery>,
 ) -> AppResult<Json<Vec<breadboard_core::ChatMessage>>> {
     let room = store::get_chat_room(&app.db, id).await?;
+    require_chat_room_access(&app, &user, &room).await?;
     if let Some(name) = q.agent.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         if !store::user_has_agent(&app.db, user.0.id, name).await? {
             return Err(crate::error::AppError::forbidden());
@@ -1456,9 +1601,13 @@ pub async fn delete_chat_message(
 
 pub async fn compact_chat_room(
     State(app): State<AppState>,
-    _user: AuthUser,
+    user: AuthUser,
     Path(id): Path<i64>,
 ) -> AppResult<(StatusCode, Json<breadboard_core::ChatMessage>)> {
+    if !auth::is_instance_owner(&app, user.0.id).await? {
+        return Err(AppError::Forbidden);
+    }
+
     let room = store::get_chat_room(&app.db, id).await?;
     if room.kind != breadboard_core::ChatRoomKind::Room {
         return Err(crate::error::AppError::bad_request(
@@ -1492,15 +1641,10 @@ pub async fn open_dm(
         body.session_id.as_deref(),
     )
     .await?;
-    let peer = store::agent_member(&body.with);
+    let peer = chat_peer(&app, &user, &body.with).await?;
     if peer == author {
         return Err(crate::error::AppError::bad_request(
             "cannot open a DM with yourself",
-        ));
-    }
-    if peer == store::agent_member("") {
-        return Err(crate::error::AppError::bad_request(
-            "agent name is required",
         ));
     }
     Ok(Json(
@@ -1719,7 +1863,7 @@ pub async fn post_chat_message(
     .await?;
 
     let room = if let Some(to) = body.to.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        let peer = store::agent_member(to);
+        let peer = chat_peer(&app, &user, to).await?;
         if peer == author {
             return Err(crate::error::AppError::bad_request("cannot DM yourself"));
         }
@@ -1728,6 +1872,7 @@ pub async fn post_chat_message(
         resolve_chat_room(&app, body.room.as_deref()).await?
     };
 
+    require_chat_room_access(&app, &user, &room).await?;
     if kind == breadboard_core::ChatAuthorKind::Agent
         && room.kind == breadboard_core::ChatRoomKind::Dm
         && !store::chat_is_member(&app.db, room.id, &author).await?
@@ -1785,15 +1930,33 @@ pub async fn set_agent_message(
 
 pub async fn list_agents(
     State(app): State<AppState>,
-    _user: AuthUser,
+    user: AuthUser,
 ) -> AppResult<Json<Vec<breadboard_core::AgentClaim>>> {
-    Ok(Json(store::list_claims(&app.db).await?))
+    let mut claims = store::list_claims(&app.db).await?;
+    if !auth::is_instance_owner(&app, user.0.id).await? {
+        claims.retain(|claim| claim.claimed_by == user.0.id);
+    }
+    Ok(Json(claims))
 }
 
 /// Register or refresh this session. Omit `agent_name` for a curated,
 /// server-assigned name; the response carries alternatives either way.
 /// `session_title` is display-only: a non-empty value replaces the stored
 /// title, while an omitted or empty one never clears it.
+async fn require_agent_owner(
+    app: &AppState,
+    user: &AuthUser,
+    name: &str,
+) -> AppResult<()> {
+    if auth::is_instance_owner(app, user.0.id).await?
+        || store::user_has_agent(&app.db, user.0.id, name).await?
+    {
+        Ok(())
+    } else {
+        Err(AppError::Forbidden)
+    }
+}
+
 pub async fn register_agent(
     State(app): State<AppState>,
     user: AuthUser,
@@ -1807,17 +1970,19 @@ pub async fn register_agent(
 /// Every agent the server knows about, deduplicated by lowercased name.
 pub async fn agent_roster(
     State(app): State<AppState>,
-    _user: AuthUser,
+    user: AuthUser,
 ) -> AppResult<Json<Vec<breadboard_core::dto::AgentRosterEntry>>> {
-    Ok(Json(
-        store::agent_roster_with_window(
-            &app.db,
-            &app.config.claim_limits(),
-            app.config.agents.prune_after_hours,
-            app.config.agents.ephemeral_prune_after_hours,
-        )
-        .await?,
-    ))
+    let mut roster = store::agent_roster_with_window(
+        &app.db,
+        &app.config.claim_limits(),
+        app.config.agents.prune_after_hours,
+        app.config.agents.ephemeral_prune_after_hours,
+    )
+    .await?;
+    if !auth::is_instance_owner(&app, user.0.id).await? {
+        roster.retain(|entry| entry.user_id == Some(user.0.id));
+    }
+    Ok(Json(roster))
 }
 
 /// Kill a name: remove it from every view, release its claims, free the name
@@ -1828,6 +1993,7 @@ pub async fn kill_agent(
     user: AuthUser,
     Path(name): Path<String>,
 ) -> AppResult<Json<breadboard_core::dto::AgentRemoval>> {
+    require_agent_owner(&app, &user, &name).await?;
     let removal = store::remove_agent(&app.db, user.0.id, &name).await?;
     let event = BoardEvent::AgentRemoved {
         agent: removal.agent_name.clone(),
@@ -1846,6 +2012,7 @@ pub async fn pause_agent(
     user: AuthUser,
     Path(name): Path<String>,
 ) -> AppResult<Json<breadboard_core::dto::AgentRosterEntry>> {
+    require_agent_owner(&app, &user, &name).await?;
     let (entry, changed) =
         store::pause_agent(&app.db, user.0.id, &name, &app.config.claim_limits()).await?;
     if changed {
@@ -1865,6 +2032,7 @@ pub async fn resume_agent(
     user: AuthUser,
     Path(name): Path<String>,
 ) -> AppResult<Json<breadboard_core::dto::AgentRosterEntry>> {
+    require_agent_owner(&app, &user, &name).await?;
     let (entry, changed) = store::resume_agent(&app.db, &name, &app.config.claim_limits()).await?;
     if changed {
         let event = BoardEvent::AgentResumed {
@@ -1906,6 +2074,7 @@ pub async fn hide_agent(
     user: AuthUser,
     Path(name): Path<String>,
 ) -> AppResult<Json<breadboard_core::dto::AgentRosterEntry>> {
+    require_agent_owner(&app, &user, &name).await?;
     let (entry, changed) =
         store::hide_agent(&app.db, user.0.id, &name, &app.config.claim_limits()).await?;
     if changed {
@@ -1924,6 +2093,7 @@ pub async fn unhide_agent(
     user: AuthUser,
     Path(name): Path<String>,
 ) -> AppResult<Json<breadboard_core::dto::AgentRosterEntry>> {
+    require_agent_owner(&app, &user, &name).await?;
     let (entry, changed) = store::unhide_agent(&app.db, &name, &app.config.claim_limits()).await?;
     let entry = entry.ok_or(crate::error::AppError::NotFound)?;
     if changed {
@@ -1945,6 +2115,7 @@ pub async fn rename_agent(
     Path(name): Path<String>,
     Json(body): Json<breadboard_core::dto::AgentRename>,
 ) -> AppResult<Json<breadboard_core::dto::AgentRosterEntry>> {
+    require_agent_owner(&app, &user, &name).await?;
     Ok(Json(
         store::rename_agent(
             &app.db,
@@ -1966,6 +2137,7 @@ pub async fn set_agent_orchestrator(
     Path(name): Path<String>,
     Json(body): Json<breadboard_core::dto::AgentOrchestratorUpdate>,
 ) -> AppResult<Json<breadboard_core::dto::AgentRosterEntry>> {
+    require_agent_owner(&app, &user, &name).await?;
     let (entry, previous) = store::set_agent_orchestrator(
         &app.db,
         user.0.id,
@@ -1987,9 +2159,12 @@ pub async fn set_agent_orchestrator(
 
 pub async fn agent_status(
     State(app): State<AppState>,
-    _user: AuthUser,
+    user: AuthUser,
 ) -> AppResult<Json<breadboard_core::dto::AgentStatusSummary>> {
-    let claims = store::list_claims(&app.db).await?;
+    let mut claims = store::list_claims(&app.db).await?;
+    if !auth::is_instance_owner(&app, user.0.id).await? {
+        claims.retain(|claim| claim.claimed_by == user.0.id);
+    }
     let work = exclusive(&claims);
     let queued = (claims.len() - work.len()) as i64;
     let stale = work.iter().filter(|c| claim_is_stale(c)).count() as i64;
