@@ -31,6 +31,13 @@ struct CachedToken {
 #[derive(Debug, Deserialize)]
 struct TokenResponse {
     access_token: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct InstallationTokenResponse {
+    token: String,
+    #[serde(default)]
+    expires_at: Option<String>,
     #[serde(default)]
     expires_in: Option<i64>,
 }
@@ -238,11 +245,30 @@ impl GitHubApp {
         serde_json::from_str(&body).with_context(|| format!("decoding github response: {body}"))
     }
 
+    /// Decode a token response without ever putting the body in an error. Token
+    /// endpoints return live credentials; a decoding failure must not leak them
+    /// into the logs.
+    async fn json_secret<T: serde::de::DeserializeOwned>(
+        &self,
+        rb: reqwest::RequestBuilder,
+    ) -> anyhow::Result<T> {
+        let resp = tokio::time::timeout(std::time::Duration::from_secs(20), rb.send())
+            .await
+            .context("github token request timed out")?
+            .context("github token request failed")?;
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(anyhow!("github token endpoint returned {status}"));
+        }
+        serde_json::from_str(&body).context("decoding github token response")
+    }
+
     /// Exchange an OAuth authorization code for a user access token. The token
     /// is used only to read the profile; it is not stored.
     pub async fn exchange_code(&self, code: &str, redirect_uri: &str) -> anyhow::Result<String> {
         let resp: TokenResponse = self
-            .json(
+            .json_secret(
                 self.req(
                     reqwest::Method::POST,
                     format!("{}/login/oauth/access_token", self.web()),
@@ -288,8 +314,8 @@ impl GitHubApp {
             }
         }
         let jwt = self.app_jwt()?;
-        let resp: TokenResponse = self
-            .json(
+        let resp: InstallationTokenResponse = self
+            .json_secret(
                 self.req(
                     reqwest::Method::POST,
                     format!(
@@ -300,17 +326,23 @@ impl GitHubApp {
                 .bearer_auth(jwt),
             )
             .await?;
-        let expires_at = now + resp.expires_in.unwrap_or(3600);
+        let expires_at = resp
+            .expires_at
+            .as_deref()
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .map(|d| d.timestamp())
+            .or_else(|| resp.expires_in.map(|seconds| now + seconds))
+            .unwrap_or(now + 3600);
         if let Ok(mut tokens) = self.tokens.lock() {
             tokens.insert(
                 installation_id,
                 CachedToken {
-                    token: resp.access_token.clone(),
+                    token: resp.token.clone(),
                     expires_at,
                 },
             );
         }
-        Ok(resp.access_token)
+        Ok(resp.token)
     }
 
     pub async fn installation_repos(&self, installation_id: i64) -> anyhow::Result<Vec<GhRepo>> {
@@ -677,5 +709,28 @@ fn map_user(u: GhAssignee) -> RemoteUser {
         login: u.login,
         full_name: String::new(),
         avatar_url: u.avatar_url,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::InstallationTokenResponse;
+
+    #[test]
+    fn installation_token_uses_the_installation_response_field() {
+        let response: InstallationTokenResponse = serde_json::from_str(
+            r#"{
+                "token": "ghs_example",
+                "expires_at": "2026-12-04T10:48:44Z",
+                "permissions": {"issues": "write"},
+                "repository_selection": "all"
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(response.token, "ghs_example");
+        assert_eq!(
+            response.expires_at.as_deref(),
+            Some("2026-12-04T10:48:44Z")
+        );
     }
 }
