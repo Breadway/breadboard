@@ -5,7 +5,7 @@ mod common;
 
 use breadboard_core::{AgentEventKind, SyncSource};
 use breadboard_server::agent_events::{self, AgentEventInsert};
-use breadboard_server::forgejo::{FgIssue, FgPullRequestStub};
+use breadboard_server::forgejo::{RemoteIssue, RemotePullRequestStub};
 use breadboard_server::{store, sync};
 use chrono::{Duration, Utc};
 use serde_json::{json, Value};
@@ -153,12 +153,11 @@ async fn claim_state_pr_release_timeline_with_filters_and_paging() {
 
     // Time range: a window that contains everything, and one that contains
     // nothing on either side.
-    let since = (Utc::now() - Duration::hours(1))
-        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-    let future = (Utc::now() + Duration::hours(1))
-        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-    let past = (Utc::now() - Duration::hours(1))
-        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let since =
+        (Utc::now() - Duration::hours(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let future =
+        (Utc::now() + Duration::hours(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let past = (Utc::now() - Duration::hours(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let all = get_events(
         &c,
         &base,
@@ -267,8 +266,8 @@ async fn agent_chat_records_a_linked_message_event() {
     assert_eq!(event["summary"], "reporting in from the timeline");
 }
 
-fn fg_issue(number: i64, title: &str, body: &str, state: &str, merged: bool) -> FgIssue {
-    FgIssue {
+fn fg_issue(number: i64, title: &str, body: &str, state: &str, merged: bool) -> RemoteIssue {
+    RemoteIssue {
         number,
         title: title.into(),
         body: body.into(),
@@ -277,7 +276,7 @@ fn fg_issue(number: i64, title: &str, body: &str, state: &str, merged: bool) -> 
         assignees: None,
         milestone: None,
         user: None,
-        pull_request: merged.then_some(FgPullRequestStub { merged: true }),
+        pull_request: merged.then_some(RemotePullRequestStub { merged: true }),
         created_at: "2026-09-01T00:00:00Z".into(),
         updated_at: Utc::now().to_rfc3339(),
     }
@@ -291,14 +290,24 @@ async fn observed_merge_writes_pr_merged_for_each_claimant() {
     let auth = format!("Bearer {}", app.token);
     let repo = "Breadway/timeline";
 
-    store::upsert_project_for_repo(&app.db, "TST", "timeline", repo)
+    store::upsert_project_for_repo(
+        &app.db,
+        "TST",
+        "timeline",
+        repo,
+        breadboard_core::GitProvider::Forgejo,
+        Some(1),
+    )
+    .await
+    .unwrap();
+    store::upsert_repo(&app.db, breadboard_core::GitProvider::Forgejo, repo, true)
         .await
         .unwrap();
-    store::upsert_repo(&app.db, repo, true).await.unwrap();
 
     // Two targets: one closed by a merged PR, one by a closed-unmerged PR.
     sync::apply_issue(
         &app.state,
+        breadboard_core::GitProvider::Forgejo,
         repo,
         &fg_issue(100, "merged target", "", "open", false),
         SyncSource::ForgejoWebhook,
@@ -307,6 +316,7 @@ async fn observed_merge_writes_pr_merged_for_each_claimant() {
     .unwrap();
     sync::apply_issue(
         &app.state,
+        breadboard_core::GitProvider::Forgejo,
         repo,
         &fg_issue(101, "abandoned target", "", "open", false),
         SyncSource::ForgejoWebhook,
@@ -326,13 +336,25 @@ async fn observed_merge_writes_pr_merged_for_each_claimant() {
     }
 
     let merged = fg_issue(11, "land it", "Closes TST-1", "closed", true);
-    sync::apply_issue(&app.state, repo, &merged, SyncSource::ForgejoWebhook)
-        .await
-        .unwrap();
+    sync::apply_issue(
+        &app.state,
+        breadboard_core::GitProvider::Forgejo,
+        repo,
+        &merged,
+        SyncSource::ForgejoWebhook,
+    )
+    .await
+    .unwrap();
     let abandoned = fg_issue(12, "drop it", "Closes TST-2", "closed", false);
-    sync::apply_issue(&app.state, repo, &abandoned, SyncSource::ForgejoWebhook)
-        .await
-        .unwrap();
+    sync::apply_issue(
+        &app.state,
+        breadboard_core::GitProvider::Forgejo,
+        repo,
+        &abandoned,
+        SyncSource::ForgejoWebhook,
+    )
+    .await
+    .unwrap();
 
     let merged_page = get_events(&c, &base, &auth, "merge-watcher", "kind=pr_merged").await;
     assert_eq!(kinds(&merged_page), vec!["pr_merged"]);
@@ -402,10 +424,12 @@ async fn pause_resume_and_remove_write_one_lifecycle_event_each() {
         .await
         .unwrap();
     assert!(resumed.status().is_success());
-    let resume_events =
-        get_events(&c, &base, &auth, "lifecycle-agent", "kind=state_change").await;
+    let resume_events = get_events(&c, &base, &auth, "lifecycle-agent", "kind=state_change").await;
     assert_eq!(kinds(&resume_events), vec!["state_change"]);
-    assert_eq!(resume_events["events"][0]["summary"], "Resumed after a pause");
+    assert_eq!(
+        resume_events["events"][0]["summary"],
+        "Resumed after a pause"
+    );
 
     let removed = c
         .post(format!("{base}/api/agents/lifecycle-agent/kill"))

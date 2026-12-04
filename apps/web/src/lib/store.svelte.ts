@@ -151,6 +151,9 @@ class Store {
   authError = $state<string | null>(null);
   /** True when the server allows POST /auth/dev-login (local demos). */
   devLoginAllowed = $state(false);
+  /** Sign-in providers the server has credentials for. */
+  githubLoginAllowed = $state(false);
+  forgejoLoginAllowed = $state(false);
   issues = $state<Issue[]>([]);
   projects = $state<Project[]>([]);
   cycles = $state<Cycle[]>([]);
@@ -433,6 +436,8 @@ class Store {
     try {
       const h = await api.health();
       this.devLoginAllowed = h.dev_login ?? false;
+      this.githubLoginAllowed = h.github_login ?? false;
+      this.forgejoLoginAllowed = h.forgejo_login ?? false;
     } catch {
       /* backend unreachable: init below reports it */
     }

@@ -23,7 +23,7 @@ pub struct TestApp {
 }
 
 pub async fn spawn() -> TestApp {
-    spawn_full(None, None, |_| {}).await
+    spawn_configured(|_| {}).await
 }
 
 pub async fn spawn_with_forgejo(fake: Option<(String, String)>) -> TestApp {
@@ -40,10 +40,24 @@ pub async fn spawn_with_usage(mutate: impl FnOnce(&mut UsageConfig)) -> TestApp 
     spawn_full(None, None, mutate).await
 }
 
+/// Spawn with a config mutator, for tests that need provider credentials.
+pub async fn spawn_configured(configure: impl FnOnce(&mut Config)) -> TestApp {
+    spawn_full_configured(None, None, |_| {}, configure).await
+}
+
 async fn spawn_full(
     fake: Option<(String, String)>,
     claim_limits: Option<(i64, i64)>,
     usage: impl FnOnce(&mut UsageConfig),
+) -> TestApp {
+    spawn_full_configured(fake, claim_limits, usage, |_| {}).await
+}
+
+async fn spawn_full_configured(
+    fake: Option<(String, String)>,
+    claim_limits: Option<(i64, i64)>,
+    usage: impl FnOnce(&mut UsageConfig),
+    configure: impl FnOnce(&mut Config),
 ) -> TestApp {
     let tmp = tempfile::tempdir().unwrap();
     let mut config = Config {
@@ -66,6 +80,7 @@ async fn spawn_full(
         config.claims.max_exclusive_per_orchestrator = per_orchestrator;
     }
     usage(&mut config.usage);
+    configure(&mut config);
 
     let db = db::connect(&config.database_url()).await.unwrap();
     store::ensure_seed(&db).await.unwrap();
@@ -121,8 +136,12 @@ async fn spawn_full(
 
 /// Hex HMAC-SHA256 of `body` with the test webhook secret.
 pub fn sign(body: &[u8]) -> String {
+    sign_with(WEBHOOK_SECRET, body)
+}
+
+pub fn sign_with(secret: &str, body: &[u8]) -> String {
     use hmac::{Hmac, Mac};
-    let mut mac = Hmac::<sha2::Sha256>::new_from_slice(WEBHOOK_SECRET.as_bytes()).unwrap();
+    let mut mac = Hmac::<sha2::Sha256>::new_from_slice(secret.as_bytes()).unwrap();
     mac.update(body);
     hex::encode(mac.finalize().into_bytes())
 }

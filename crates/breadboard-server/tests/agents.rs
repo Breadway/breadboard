@@ -466,6 +466,19 @@ async fn claim_security_and_resolution() {
     let other_auth = format!("Bearer {other_token}");
 
     ensure_project(&c, &base, &auth).await;
+    // Claim security is about two users who can both reach the project.
+    let project_id: i64 = sqlx::query_scalar("SELECT id FROM projects WHERE key = 'AGENT'")
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO project_shares (project_id, user_id, role, created_at) VALUES (?1, ?2, 'editor', '2026-01-01T00:00:00Z')",
+    )
+    .bind(project_id)
+    .bind(other_id)
+    .execute(&app.db)
+    .await
+    .unwrap();
     let created = create_issue(&c, &base, &auth, "guarded work").await;
     let key = created["key"].as_str().unwrap().to_string();
 

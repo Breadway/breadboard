@@ -15,7 +15,7 @@ pub struct Forgejo {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-pub struct FgUser {
+pub struct RemoteUser {
     pub id: i64,
     pub login: String,
     #[serde(default)]
@@ -25,24 +25,24 @@ pub struct FgUser {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-pub struct FgLabel {
+pub struct RemoteLabel {
     pub id: i64,
     pub name: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
-pub struct FgMilestone {
+pub struct RemoteMilestone {
     pub title: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
-pub struct FgPullRequestStub {
+pub struct RemotePullRequestStub {
     #[serde(default)]
     pub merged: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
-pub struct FgIssue {
+pub struct RemoteIssue {
     pub number: i64,
     pub title: String,
     #[serde(default)]
@@ -50,21 +50,21 @@ pub struct FgIssue {
     /// "open" | "closed"
     pub state: String,
     #[serde(default)]
-    pub labels: Vec<FgLabel>,
+    pub labels: Vec<RemoteLabel>,
     #[serde(default)]
-    pub assignees: Option<Vec<FgUser>>,
+    pub assignees: Option<Vec<RemoteUser>>,
     #[serde(default)]
-    pub milestone: Option<FgMilestone>,
+    pub milestone: Option<RemoteMilestone>,
     #[serde(default)]
-    pub user: Option<FgUser>,
+    pub user: Option<RemoteUser>,
     /// Present (non-null) when this "issue" is actually a pull request.
     #[serde(default)]
-    pub pull_request: Option<FgPullRequestStub>,
+    pub pull_request: Option<RemotePullRequestStub>,
     pub created_at: String,
     pub updated_at: String,
 }
 
-impl FgIssue {
+impl RemoteIssue {
     pub fn is_pr(&self) -> bool {
         self.pull_request.is_some()
     }
@@ -77,14 +77,14 @@ impl FgIssue {
     pub fn label_names(&self) -> Vec<String> {
         self.labels.iter().map(|l| l.name.clone()).collect()
     }
-    pub fn first_assignee(&self) -> Option<&FgUser> {
+    pub fn first_assignee(&self) -> Option<&RemoteUser> {
         self.assignees.as_ref().and_then(|a| a.first())
     }
 }
 
 /// Fields to PATCH onto a Forgejo issue; `None` = leave untouched.
 #[derive(Debug, Default, Clone)]
-pub struct FgIssuePatch<'a> {
+pub struct RemoteIssuePatch<'a> {
     pub title: Option<&'a str>,
     pub body: Option<&'a str>,
     /// "open" | "closed"
@@ -93,7 +93,7 @@ pub struct FgIssuePatch<'a> {
     pub assignees: Option<&'a [String]>,
 }
 
-impl FgIssuePatch<'_> {
+impl RemoteIssuePatch<'_> {
     pub fn is_empty(&self) -> bool {
         self.title.is_none()
             && self.body.is_none()
@@ -103,12 +103,12 @@ impl FgIssuePatch<'_> {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-pub struct FgComment {
+pub struct RemoteComment {
     pub id: i64,
     #[serde(default)]
     pub body: String,
     #[serde(default)]
-    pub user: Option<FgUser>,
+    pub user: Option<RemoteUser>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -152,20 +152,20 @@ impl Forgejo {
     }
 
     /// Issues **and PRs** updated since `since` (RFC3339), all states, paginated.
-    /// Callers branch on [`FgIssue::is_pr`].
+    /// Callers branch on [`RemoteIssue::is_pr`].
     pub async fn issues_since(
         &self,
         owner: &str,
         repo: &str,
         since: Option<&str>,
-    ) -> anyhow::Result<Vec<FgIssue>> {
+    ) -> anyhow::Result<Vec<RemoteIssue>> {
         let mut out = Vec::new();
         for page in 1..=50u32 {
             let mut url = format!("/repos/{owner}/{repo}/issues?state=all&limit=50&page={page}");
             if let Some(s) = since {
                 url.push_str(&format!("&since={}", urlencoding::encode(s)));
             }
-            let batch: Vec<FgIssue> = self.json(self.req(reqwest::Method::GET, &url)).await?;
+            let batch: Vec<RemoteIssue> = self.json(self.req(reqwest::Method::GET, &url)).await?;
             let n = batch.len();
             out.extend(batch);
             if n < 50 {
@@ -175,7 +175,12 @@ impl Forgejo {
         Ok(out)
     }
 
-    pub async fn get_issue(&self, owner: &str, repo: &str, number: i64) -> anyhow::Result<FgIssue> {
+    pub async fn get_issue(
+        &self,
+        owner: &str,
+        repo: &str,
+        number: i64,
+    ) -> anyhow::Result<RemoteIssue> {
         self.json(self.req(
             reqwest::Method::GET,
             &format!("/repos/{owner}/{repo}/issues/{number}"),
@@ -188,8 +193,8 @@ impl Forgejo {
         owner: &str,
         repo: &str,
         marker: &str,
-    ) -> anyhow::Result<Option<FgIssue>> {
-        let issues: Vec<FgIssue> = self
+    ) -> anyhow::Result<Option<RemoteIssue>> {
+        let issues: Vec<RemoteIssue> = self
             .json(self.req(
                 reqwest::Method::GET,
                 &format!("/repos/{owner}/{repo}/issues?state=all&limit=50&page=1"),
@@ -203,7 +208,7 @@ impl Forgejo {
         owner: &str,
         repo: &str,
         number: i64,
-    ) -> anyhow::Result<Vec<FgComment>> {
+    ) -> anyhow::Result<Vec<RemoteComment>> {
         self.json(self.req(
             reqwest::Method::GET,
             &format!("/repos/{owner}/{repo}/issues/{number}/comments"),
@@ -217,7 +222,7 @@ impl Forgejo {
         owner: &str,
         repo: &str,
         number: i64,
-        patch: FgIssuePatch<'_>,
+        patch: RemoteIssuePatch<'_>,
     ) -> anyhow::Result<()> {
         let mut payload = serde_json::Map::new();
         if let Some(t) = patch.title {
@@ -255,7 +260,7 @@ impl Forgejo {
         number: i64,
         names: &[String],
     ) -> anyhow::Result<()> {
-        let existing: Vec<FgLabel> = self
+        let existing: Vec<RemoteLabel> = self
             .json(self.req(
                 reqwest::Method::GET,
                 &format!("/repos/{owner}/{repo}/labels?limit=100"),
@@ -266,7 +271,7 @@ impl Forgejo {
             if let Some(l) = existing.iter().find(|l| l.name.eq_ignore_ascii_case(name)) {
                 ids.push(l.id);
             } else {
-                let created: FgLabel = self
+                let created: RemoteLabel = self
                     .json(
                         self.req(
                             reqwest::Method::POST,
@@ -299,7 +304,7 @@ impl Forgejo {
         title: &str,
         body: &str,
         assignees: &[String],
-    ) -> anyhow::Result<FgIssue> {
+    ) -> anyhow::Result<RemoteIssue> {
         let mut payload = serde_json::json!({ "title": title, "body": body });
         if !assignees.is_empty() {
             payload["assignees"] = serde_json::json!(assignees);
@@ -320,7 +325,7 @@ impl Forgejo {
         repo: &str,
         number: i64,
         body: &str,
-    ) -> anyhow::Result<FgComment> {
+    ) -> anyhow::Result<RemoteComment> {
         self.json(
             self.req(
                 reqwest::Method::POST,
@@ -351,21 +356,21 @@ pub struct FgPrObject {
     #[serde(default)]
     pub merged: bool,
     #[serde(default)]
-    pub labels: Vec<FgLabel>,
+    pub labels: Vec<RemoteLabel>,
     #[serde(default)]
-    pub assignees: Option<Vec<FgUser>>,
+    pub assignees: Option<Vec<RemoteUser>>,
     #[serde(default)]
-    pub milestone: Option<FgMilestone>,
+    pub milestone: Option<RemoteMilestone>,
     #[serde(default)]
-    pub user: Option<FgUser>,
+    pub user: Option<RemoteUser>,
     pub created_at: String,
     pub updated_at: String,
 }
 
 impl FgPrObject {
-    /// Present a PR as an [`FgIssue`] so the same apply path handles it.
-    pub fn into_fg_issue(self) -> FgIssue {
-        FgIssue {
+    /// Present a PR as an [`RemoteIssue`] so the same apply path handles it.
+    pub fn into_fg_issue(self) -> RemoteIssue {
+        RemoteIssue {
             number: self.number,
             title: self.title,
             body: self.body,
@@ -378,7 +383,7 @@ impl FgPrObject {
             assignees: self.assignees,
             milestone: self.milestone,
             user: self.user,
-            pull_request: Some(FgPullRequestStub {
+            pull_request: Some(RemotePullRequestStub {
                 merged: self.merged,
             }),
             created_at: self.created_at,

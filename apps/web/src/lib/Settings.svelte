@@ -1,13 +1,31 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import type { ImportResult, NotificationPrefs } from "@breadboard/api-client";
+  import type {
+    Connections,
+    GitHubRepo,
+    GitProvider,
+    ImportResult,
+    NotificationPrefs,
+    Project,
+    ProjectShare,
+  } from "@breadboard/api-client";
   import { api, store } from "./store.svelte";
 
   let loading = $state(true);
   let busy = $state(false);
   let prefs = $state<NotificationPrefs | null>(null);
+  let connections = $state<Connections | null>(null);
+  let ghRepos = $state<GitHubRepo[]>([]);
   let projectFilter = $state("");
   let repoFilter = $state("");
+
+  // share dialog
+  let shareProject = $state<Project | null>(null);
+  let shares = $state<ProjectShare[]>([]);
+  let shareLogin = $state("");
+  let shareRole = $state<"editor" | "viewer">("editor");
+  let shareBusy = $state(false);
+  let shareError = $state<string | null>(null);
 
   const filteredProjects = $derived.by(() => {
     const q = projectFilter.trim().toLowerCase();
@@ -32,11 +50,14 @@
   let npKey = $state("");
   let npName = $state("");
   let npRepo = $state("");
+  let npProvider = $state<GitProvider>("forgejo");
+  let npVisibility = $state<"private" | "public">("private");
 
   // add repo form
   let arRepo = $state("");
   let arKey = $state("");
   let arName = $state("");
+  let arProvider = $state<GitProvider>("forgejo");
 
   // new cycle form
   let ncName = $state("");
@@ -57,10 +78,22 @@
     return { total: all.length, done: all.filter((i) => i.status === "done").length };
   }
 
+  async function refreshConnections() {
+    try {
+      connections = await api.connections();
+      ghRepos = connections.github.connected
+        ? await api.listGitHubRepos().catch(() => [])
+        : [];
+    } catch (e) {
+      store.flash(e instanceof Error ? e.message : String(e));
+    }
+  }
+
   onMount(() => {
     Promise.all([
       store.loadSettings(),
       api.getNotificationPrefs().then((p) => (prefs = p)),
+      refreshConnections(),
     ]).finally(() => (loading = false));
   });
 
@@ -91,10 +124,13 @@
         key: npKey.trim().toUpperCase(),
         name: npName.trim(),
         forgejo_repo: npRepo.trim() || undefined,
+        provider: npProvider,
+        visibility: npVisibility,
       });
       npKey = "";
       npName = "";
       npRepo = "";
+      npVisibility = "private";
     });
 
   const rename = (id: number, name: string) =>
@@ -103,19 +139,112 @@
   const toggleArchive = (id: number, archived: boolean) =>
     run(() => api.updateProject(id, { archived }));
 
-  const setProjectRepo = (id: number, forgejo_repo: string) =>
-    run(() => api.updateProject(id, { forgejo_repo: forgejo_repo.trim() || null }));
+  const setProjectRepo = (id: number, forgejo_repo: string, provider: GitProvider) =>
+    run(() => api.updateProject(id, { forgejo_repo: forgejo_repo.trim() || null, provider }));
+
+  const setVisibility = (id: number, visibility: "public" | "private") =>
+    run(() => api.updateProject(id, { visibility }));
 
   const addRepo = () =>
     run(async () => {
-      await api.addRepo(arRepo.trim(), arKey.trim().toUpperCase(), arName.trim() || undefined);
+      await api.addRepo(
+        arRepo.trim(),
+        arKey.trim().toUpperCase(),
+        arName.trim() || undefined,
+        arProvider,
+      );
       arRepo = "";
       arKey = "";
       arName = "";
+      await refreshConnections();
     });
 
-  const removeRepo = (repo: string) =>
-    run(() => api.removeRepo(repo));
+  const removeRepo = (repo: string, provider: GitProvider) =>
+    run(() => api.removeRepo(repo, provider));
+
+  async function openShare(p: Project) {
+    shareProject = p;
+    shareError = null;
+    shareLogin = "";
+    try {
+      shares = await api.listShares(p.id);
+    } catch (e) {
+      shares = [];
+      shareError = e instanceof Error ? e.message : String(e);
+    }
+  }
+
+  function closeShare() {
+    shareProject = null;
+    shares = [];
+    shareLogin = "";
+    shareError = null;
+  }
+
+  async function addShare() {
+    if (!shareProject || !shareLogin.trim()) return;
+    shareBusy = true;
+    shareError = null;
+    try {
+      await api.addShare(shareProject.id, shareLogin.trim(), shareRole);
+      shares = await api.listShares(shareProject.id);
+      shareLogin = "";
+      await store.loadSettings();
+    } catch (e) {
+      shareError = e instanceof Error ? e.message : String(e);
+    } finally {
+      shareBusy = false;
+    }
+  }
+
+  async function changeShareRole(member: ProjectShare, role: "editor" | "viewer") {
+    if (!shareProject) return;
+    shareBusy = true;
+    shareError = null;
+    try {
+      await api.updateShare(shareProject.id, member.user_id, role);
+      shares = await api.listShares(shareProject.id);
+    } catch (e) {
+      shareError = e instanceof Error ? e.message : String(e);
+    } finally {
+      shareBusy = false;
+    }
+  }
+
+  async function removeShare(member: ProjectShare) {
+    if (!shareProject) return;
+    shareBusy = true;
+    shareError = null;
+    try {
+      await api.removeShare(shareProject.id, member.user_id);
+      shares = await api.listShares(shareProject.id);
+      await store.loadSettings();
+    } catch (e) {
+      shareError = e instanceof Error ? e.message : String(e);
+    } finally {
+      shareBusy = false;
+    }
+  }
+
+  async function disconnectGitHub() {
+    if (!confirm("Disconnect GitHub sign-in? Your synced repos stay enabled until the app is uninstalled on GitHub.")) return;
+    await run(async () => {
+      await api.githubDisconnect();
+      await refreshConnections();
+    });
+  }
+
+  function providerLabel(provider: GitProvider) {
+    return provider === "github" ? "GitHub" : "Forgejo";
+  }
+
+  function initials(name: string) {
+    return name.trim().slice(0, 2).toUpperCase() || "?";
+  }
+
+  const githubRepos = $derived(
+    arProvider === "github" ? ghRepos.map((r) => r.full_name) : [],
+  );
 
   const syncNow = () =>
     run(async () => {
@@ -177,6 +306,71 @@
     <p class="dim">loading…</p>
   {:else}
     <section class="card">
+      <h2>Connections</h2>
+      <div class="conn-row">
+        <div class="conn-name">
+          <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path fill="currentColor" d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.58.11.79-.25.79-.56 0-.28-.01-1.02-.02-2-3.2.7-3.88-1.54-3.88-1.54-.52-1.33-1.28-1.68-1.28-1.68-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.7 1.26 3.36.96.1-.75.4-1.26.73-1.55-2.55-.29-5.24-1.28-5.24-5.69 0-1.26.45-2.29 1.19-3.1-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.18 1.18a11.1 11.1 0 0 1 5.8 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.59.23 2.76.11 3.05.74.81 1.19 1.84 1.19 3.1 0 4.42-2.69 5.39-5.25 5.68.41.36.78 1.06.78 2.14 0 1.55-.01 2.8-.01 3.18 0 .31.21.68.8.56A11.5 11.5 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5z"/></svg>
+          <b>GitHub</b>
+          {#if connections?.github.connected}
+            <span class="badge on">connected</span>
+          {:else if connections?.github_configured}
+            <span class="badge">not connected</span>
+          {:else}
+            <span class="badge">not configured</span>
+          {/if}
+        </div>
+        <span class="dim conn-who">
+          {#if connections?.github.connected}
+            @{connections.github.login}
+          {:else}
+            Sign in with GitHub to sync your own repos.
+          {/if}
+        </span>
+        <div class="conn-actions">
+          {#if connections?.github.connected}
+            <a class="btn" href="/auth/github/install?next=/settings">
+              {connections.github_installations.length ? "Add installation" : "Install app"}
+            </a>
+            <button disabled={busy} onclick={disconnectGitHub}>Disconnect</button>
+          {:else if connections?.github_configured}
+            <a class="btn primary" href="/auth/github/login?next=/settings">Connect GitHub</a>
+          {/if}
+        </div>
+      </div>
+      {#if connections?.github.connected}
+        <p class="hint">
+          {#if connections.github_installations.length}
+            App installed for {connections.github_installations.map((i) => i.account_login).join(", ")}.
+            {ghRepos.length} repositories available.
+          {:else}
+            The app is not installed yet. Install it to choose which repositories breadboard can read.
+          {/if}
+          <a href="https://github.com/settings/installations" target="_blank" rel="noreferrer">Manage on GitHub</a>
+        </p>
+      {/if}
+
+      <div class="conn-row">
+        <div class="conn-name">
+          <svg viewBox="0 0 16 16" width="18" height="18" aria-hidden="true"><path d="M5 3.5a1.8 1.8 0 1 0 0 3.6 1.8 1.8 0 0 0 0-3.6zm6 0a1.8 1.8 0 1 0 0 3.6 1.8 1.8 0 0 0 0-3.6zM5 9a1.8 1.8 0 1 0 0 3.6A1.8 1.8 0 0 0 5 9zm0 0v-.4c0-1 .8-1.8 1.8-1.8h2.4c1 0 1.8.8 1.8 1.8v.4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+          <b>git.breadway.dev</b>
+          {#if connections?.forgejo.connected}
+            <span class="badge on">connected</span>
+          {:else}
+            <span class="badge">not connected</span>
+          {/if}
+        </div>
+        <span class="dim conn-who">
+          {#if connections?.forgejo.connected}@{connections.forgejo.login}{:else}Forgejo issues still sync through the service token.{/if}
+        </span>
+        <div class="conn-actions">
+          {#if connections?.forgejo_configured}
+            <a class="btn" href="/auth/login?next=/settings">Reconnect</a>
+          {/if}
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
       <h2>
         Projects
         <span class="count">{filteredProjects.length}/{store.projects.length}</span>
@@ -189,7 +383,7 @@
       </h2>
       <table>
         <thead>
-          <tr><th>Key</th><th>Name</th><th>Repo</th><th></th></tr>
+          <tr><th>Key</th><th>Name</th><th>Repo</th><th>Visibility</th><th>People</th><th></th></tr>
         </thead>
         <tbody>
           {#each filteredProjects as p (p.id)}
@@ -201,25 +395,53 @@
                   onblur={(e) => e.currentTarget.value.trim() && e.currentTarget.value !== p.name && rename(p.id, e.currentTarget.value.trim())}
                 />
               </td>
-              <td class="mono">
-                <input
-                  class="repo-input"
-                  value={p.forgejo_repo ?? ""}
-                  placeholder="owner/name"
-                  onblur={(e) => e.currentTarget.value.trim() !== (p.forgejo_repo ?? "") && setProjectRepo(p.id, e.currentTarget.value)}
-                />
+              <td>
+                <div class="repo-cell">
+                  <input
+                    class="repo-input"
+                    value={p.forgejo_repo ?? ""}
+                    placeholder="owner/name"
+                    onblur={(e) => e.currentTarget.value.trim() !== (p.forgejo_repo ?? "") && setProjectRepo(p.id, e.currentTarget.value, p.provider)}
+                  />
+                  <select
+                    class="mini"
+                    value={p.provider}
+                    aria-label="Repo host"
+                    onchange={(e) => setProjectRepo(p.id, p.forgejo_repo ?? "", e.currentTarget.value as GitProvider)}
+                  >
+                    <option value="forgejo">Forgejo</option>
+                    <option value="github">GitHub</option>
+                  </select>
+                </div>
+              </td>
+              <td>
+                <select
+                  class="mini"
+                  value={p.visibility}
+                  aria-label="Project visibility"
+                  onchange={(e) => setVisibility(p.id, e.currentTarget.value as "public" | "private")}
+                >
+                  <option value="private">Private</option>
+                  <option value="public">Public</option>
+                </select>
+              </td>
+              <td class="dim">
+                {#if p.owner_id === store.me?.id}
+                  <span class="badge">you</span>
+                {/if}
+                {#if p.member_count > 0}
+                  <span class="badge private">{p.member_count} shared</span>
+                {/if}
               </td>
               <td class="right">
-                <span class="badge" class:on={!p.archived} class:off={p.archived}>
-                  {p.archived ? "archived" : "active"}
-                </span>
+                <button disabled={busy} onclick={() => openShare(p)}>Share</button>
                 <button disabled={busy} onclick={() => toggleArchive(p.id, !p.archived)}>
                   {p.archived ? "Unarchive" : "Archive"}
                 </button>
               </td>
             </tr>
           {:else}
-            <tr><td colspan="4" class="dim">No projects match "{projectFilter}".</td></tr>
+            <tr><td colspan="6" class="dim">No projects match "{projectFilter}".</td></tr>
           {/each}
         </tbody>
       </table>
@@ -229,13 +451,21 @@
           <input placeholder="KEY" bind:value={npKey} maxlength="8" style="width:80px" />
           <input placeholder="Name" bind:value={npName} />
           <input placeholder="owner/name (optional)" bind:value={npRepo} style="width:180px" />
+          <select bind:value={npProvider} aria-label="Repo host">
+            <option value="forgejo">Forgejo</option>
+            <option value="github">GitHub</option>
+          </select>
+          <select bind:value={npVisibility} aria-label="Project visibility">
+            <option value="private">Private</option>
+            <option value="public">Public</option>
+          </select>
           <button class="primary" disabled={busy || !npKey.trim() || !npName.trim()} onclick={createProject}>
             Add project
           </button>
         </div>
         <p class="hint">
-          Repo-less projects are for planning / roadmap items. Setting a repo here just attaches the
-          mapping; use "Add &amp; sync a repo" below to also enable sync and import its issues.
+          New projects are private by default. Repo-less projects are for planning / roadmap items.
+          Use "Add &amp; sync a repo" below to import issues and keep them in sync.
         </p>
       </div>
     </section>
@@ -254,30 +484,43 @@
       </h2>
       <table>
         <thead>
-          <tr><th>Repo</th><th>Project</th><th>Status</th><th>Last synced</th><th></th></tr>
+          <tr><th>Repo</th><th>Provider</th><th>Project</th><th>Status</th><th>Last synced</th><th></th></tr>
         </thead>
         <tbody>
-          {#each filteredRepos as r (r.repo)}
+          {#each filteredRepos as r (r.provider + ":" + r.repo)}
             <tr>
               <td class="mono">{r.repo}</td>
-              <td class="mono">{r.project_key ?? "—"}</td>
+              <td><span class="badge">{providerLabel(r.provider)}</span></td>
+              <td class="mono">{r.project_key ?? "-"}</td>
               <td><span class="badge" class:on={r.enabled} class:off={!r.enabled}>{r.enabled ? "enabled" : "disabled"}</span></td>
               <td class="dim">{r.last_synced_at ? new Date(r.last_synced_at).toLocaleString() : "never"}</td>
               <td class="right">
                 {#if r.enabled}
-                  <button disabled={busy} onclick={() => removeRepo(r.repo)}>Disable</button>
+                  <button disabled={busy} onclick={() => removeRepo(r.repo, r.provider)}>Disable</button>
                 {/if}
               </td>
             </tr>
           {:else}
-            <tr><td colspan="5" class="dim">{store.repos.length ? `No repos match "${repoFilter}".` : "No repos synced yet."}</td></tr>
+            <tr><td colspan="6" class="dim">{store.repos.length ? `No repos match "${repoFilter}".` : "No repos synced yet."}</td></tr>
           {/each}
         </tbody>
       </table>
       <div class="add-form">
         <span class="add-label">Add &amp; sync a repo</span>
         <div class="add-row">
-          <input placeholder="owner/name" bind:value={arRepo} style="width:180px" />
+          <select bind:value={arProvider} aria-label="Repo host">
+            <option value="forgejo">Forgejo</option>
+            <option value="github">GitHub</option>
+          </select>
+          <input
+            placeholder="owner/name"
+            bind:value={arRepo}
+            list={arProvider === "github" ? "github-repos" : undefined}
+            style="width:200px"
+          />
+          <datalist id="github-repos">
+            {#each githubRepos as repo (repo)}<option value={repo}></option>{/each}
+          </datalist>
           <input placeholder="KEY" bind:value={arKey} maxlength="8" style="width:80px" />
           <input placeholder="display name (optional)" bind:value={arName} />
           <button class="primary" disabled={busy || !arRepo.includes('/') || !arKey.trim()} onclick={addRepo}>
@@ -285,9 +528,12 @@
           </button>
         </div>
         <p class="hint">
-          Creates the project if the key is free, enables sync, and imports the repo's issues.
-          Register a webhook at <code>{store.serverBase}/webhooks/forgejo</code> for real-time updates
-          (the reconcile pass is the fallback).
+          GitHub private repos are read with the App installation token, never your personal token.
+          {#if arProvider === "github" && !connections?.github.connected}
+            Connect GitHub above first.
+          {/if}
+          Forgejo real-time updates use a webhook at <code>{store.serverBase}/webhooks/forgejo</code>;
+          GitHub uses the App webhook at <code>{store.serverBase}/webhooks/github</code>.
         </p>
       </div>
     </section>
@@ -415,6 +661,67 @@
           desktop, run <code>modules/breadboard.lua</code> in breadd.
         </p>
       </section>
+    {/if}
+
+    {#if shareProject}
+      <div class="share-scrim" onclick={closeShare} role="presentation"></div>
+      <div class="share-modal" role="dialog" aria-modal="true" aria-labelledby="share-title">
+        <div class="share-head">
+          <h3 id="share-title">Share {shareProject.key}</h3>
+          <span class="badge private">{shareProject.visibility}</span>
+          <button class="close" aria-label="Close" onclick={closeShare}>x</button>
+        </div>
+        <p class="hint share-sub">{shareProject.name} {shareProject.forgejo_repo ? `- ${shareProject.forgejo_repo}` : ""}</p>
+
+        <div class="share-list">
+          {#each shares as member (member.user_id)}
+            <div class="share-row">
+              {#if member.avatar_url}
+                <img class="share-avatar" src={member.avatar_url} alt="" width="26" height="26" />
+              {:else}
+                <span class="share-avatar initial">{initials(member.display_name)}</span>
+              {/if}
+              <div class="share-who">
+                <b>{member.display_name}</b>
+                <span>@{member.login}</span>
+              </div>
+              {#if member.role === "owner"}
+                <span class="badge">Owner</span>
+              {:else}
+                <select
+                  class="mini"
+                  value={member.role}
+                  disabled={shareBusy}
+                  aria-label={`Role for ${member.login}`}
+                  onchange={(e) => changeShareRole(member, e.currentTarget.value as "editor" | "viewer")}
+                >
+                  <option value="editor">Editor</option>
+                  <option value="viewer">Viewer</option>
+                </select>
+                <button class="remove" disabled={shareBusy} aria-label={`Remove ${member.login}`} onclick={() => removeShare(member)}>x</button>
+              {/if}
+            </div>
+          {:else}
+            <p class="hint">Only the owner has access right now.</p>
+          {/each}
+        </div>
+
+        <div class="share-add">
+          <div class="add-row">
+            <input placeholder="@login or display name" bind:value={shareLogin} />
+            <select bind:value={shareRole} aria-label="Role for new person">
+              <option value="editor">Editor</option>
+              <option value="viewer">Viewer</option>
+            </select>
+            <button disabled={shareBusy || !shareLogin.trim()} onclick={addShare}>Add</button>
+          </div>
+          <p class="hint">
+            They need a breadboard account first. GitHub users can sign in from the login screen.
+            Viewers can read and comment; editors can create, edit and move issues.
+          </p>
+          {#if shareError}<p class="err">{shareError}</p>{/if}
+        </div>
+      </div>
     {/if}
   {/if}
 </div>
@@ -613,6 +920,148 @@
     font-size: 12px;
     resize: vertical;
     margin-top: 10px;
+  }
+  .conn-row {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 10px 0;
+    border-top: 1px solid var(--line);
+  }
+  .conn-row:first-of-type {
+    border-top: 0;
+    padding-top: 0;
+  }
+  .conn-name {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 210px;
+  }
+  .conn-who {
+    flex: 1;
+    min-width: 0;
+    font-size: 12px;
+  }
+  .conn-actions {
+    display: flex;
+    gap: 6px;
+  }
+  .conn-actions .btn {
+    text-decoration: none;
+  }
+  .repo-cell {
+    display: flex;
+    gap: 5px;
+    align-items: center;
+  }
+  .mini {
+    padding: 4px 6px;
+    font-size: 11px;
+    border-radius: 6px;
+  }
+  .share-scrim {
+    position: fixed;
+    inset: 0;
+    background: rgba(8, 7, 6, 0.66);
+    z-index: 40;
+  }
+  .share-modal {
+    position: fixed;
+    z-index: 41;
+    top: 50%;
+    left: 50%;
+    transform: translate(-50%, -50%);
+    width: 520px;
+    max-width: calc(100% - 40px);
+    background: var(--surface);
+    border: 1px solid var(--line-2);
+    border-radius: 14px;
+    box-shadow: var(--shadow-pop);
+    padding: 18px 20px;
+  }
+  .share-head {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .share-head h3 {
+    margin: 0;
+    font: 700 17px/1.2 var(--font-display);
+  }
+  .share-head .close {
+    margin-left: auto;
+    background: transparent;
+    border: 0;
+    color: var(--ink-dim);
+    font-size: 14px;
+  }
+  .share-sub {
+    margin-top: 4px;
+  }
+  .share-list {
+    border: 1px solid var(--line);
+    border-radius: 9px;
+    margin-top: 14px;
+    overflow: hidden;
+  }
+  .share-list .hint {
+    margin: 0;
+    padding: 12px;
+  }
+  .share-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 9px 12px;
+    border-top: 1px solid var(--line);
+  }
+  .share-row:first-child {
+    border-top: 0;
+  }
+  .share-avatar {
+    width: 26px;
+    height: 26px;
+    border-radius: 50%;
+    object-fit: cover;
+    flex-shrink: 0;
+  }
+  .share-avatar.initial {
+    display: grid;
+    place-items: center;
+    background: var(--accent);
+    color: var(--on-accent);
+    font: 700 10px/1 var(--font-ui);
+  }
+  .share-who {
+    min-width: 0;
+    flex: 1;
+  }
+  .share-who b {
+    display: block;
+    font-size: 12.5px;
+  }
+  .share-who span {
+    display: block;
+    font-size: 11px;
+    color: var(--ink-3);
+  }
+  .share-row .remove {
+    background: transparent;
+    border: 0;
+    color: var(--ink-3);
+    padding: 4px 6px;
+    font-size: 13px;
+  }
+  .share-row .remove:hover {
+    color: var(--danger);
+  }
+  .share-add {
+    margin-top: 14px;
+    padding: 12px;
+    border: 1px dashed var(--line-2);
+    border-radius: 9px;
+    background: var(--bg);
   }
   code {
     background: var(--surface);

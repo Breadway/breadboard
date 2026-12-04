@@ -19,40 +19,42 @@ use crate::dto::{
     NewProject, ProjectPatch,
 };
 use crate::error::{AppError, AppResult};
-use crate::{notify, store, sync, AppState};
+use crate::{access, notify, store, sync, AppState};
 
 // --- projects --------------------------------------------------------------
 
 pub async fn list_projects(
     State(app): State<AppState>,
-    _user: AuthUser,
+    user: AuthUser,
 ) -> AppResult<Json<Vec<Project>>> {
-    Ok(Json(store::list_projects(&app.db).await?))
+    Ok(Json(store::list_projects_for(&app.db, user.0.id).await?))
 }
 
 pub async fn get_project(
     State(app): State<AppState>,
-    _user: AuthUser,
+    user: AuthUser,
     Path(id): Path<i64>,
 ) -> AppResult<Json<Project>> {
+    access::require_read_project(&app.db, user.0.id, id).await?;
     Ok(Json(store::get_project(&app.db, id).await?))
 }
 
 pub async fn create_project(
     State(app): State<AppState>,
-    _user: AuthUser,
+    user: AuthUser,
     Json(body): Json<NewProject>,
 ) -> AppResult<(StatusCode, Json<Project>)> {
-    let project = store::create_project(&app.db, &body).await?;
+    let project = store::create_project(&app.db, &body, Some(user.0.id)).await?;
     Ok((StatusCode::CREATED, Json(project)))
 }
 
 pub async fn update_project(
     State(app): State<AppState>,
-    _user: AuthUser,
+    user: AuthUser,
     Path(id): Path<i64>,
     Json(patch): Json<ProjectPatch>,
 ) -> AppResult<Json<Project>> {
+    access::require_owner_project(&app.db, user.0.id, id).await?;
     Ok(Json(store::update_project(&app.db, id, &patch).await?))
 }
 
@@ -222,14 +224,48 @@ pub async fn list_issues(
     if filter.mine {
         filter.assignee_id = Some(user.0.id);
     }
+    filter.visible_to_user = Some(user.0.id);
     Ok(Json(store::list_issues(&app.db, &filter).await?))
 }
 
 pub async fn create_issue(
     State(app): State<AppState>,
     user: AuthUser,
-    Json(body): Json<NewIssue>,
+    Json(mut body): Json<NewIssue>,
 ) -> AppResult<(StatusCode, HeaderMap, Json<Issue>)> {
+    if let Some(project_ref) = &body.project {
+        let project = store::find_project(&app.db, project_ref).await?;
+        access::require_edit_project(&app.db, user.0.id, project.id).await?;
+    } else {
+        // Resolve the "only one project" default against projects this user
+        // can actually edit, so a shared board does not file into someone
+        // else's tracker.
+        let projects = store::list_projects_for(&app.db, user.0.id).await?;
+        let mut editable = Vec::new();
+        for project in projects.into_iter().filter(|p| !p.archived) {
+            if access::require_edit_project(&app.db, user.0.id, project.id)
+                .await
+                .is_ok()
+            {
+                editable.push(project);
+            }
+        }
+        match editable.as_slice() {
+            [one] => body.project = Some(one.key.clone()),
+            [] => {
+                return Err(AppError::bad_request(
+                    "no project exists yet: create one first (POST /api/projects)",
+                ))
+            }
+            _ => {
+                let keys: Vec<&str> = editable.iter().map(|p| p.key.as_str()).collect();
+                return Err(AppError::bad_request(format!(
+                    "project is required; choose one of {}",
+                    keys.join(", ")
+                )));
+            }
+        }
+    }
     let issue = store::create_issue(&app.db, &body, Some(user.0.id)).await?;
     // The local row is committed. Push to Forgejo in the background: a slow or
     // failing remote must not turn a created card into a client-visible error
@@ -277,10 +313,10 @@ pub async fn create_issue(
 
 pub async fn get_issue(
     State(app): State<AppState>,
-    _user: AuthUser,
+    user: AuthUser,
     Path(key): Path<String>,
 ) -> AppResult<Json<IssueDetail>> {
-    let issue = store::get_issue_by_key(&app.db, &key).await?;
+    let issue = access::require_issue_read(&app.db, user.0.id, &key).await?;
     let comments = store::list_comments(&app.db, issue.id).await?;
     let sessions = store::list_issue_sessions(&app.db, issue.id).await?;
     Ok(Json(IssueDetail {
@@ -293,20 +329,20 @@ pub async fn get_issue(
 /// Sessions that touched one issue.
 pub async fn get_issue_sessions(
     State(app): State<AppState>,
-    _user: AuthUser,
+    user: AuthUser,
     Path(key): Path<String>,
 ) -> AppResult<Json<Vec<breadboard_core::IssueSession>>> {
-    let issue = store::get_issue_by_key(&app.db, &key).await?;
+    let issue = access::require_issue_read(&app.db, user.0.id, &key).await?;
     Ok(Json(store::list_issue_sessions(&app.db, issue.id).await?))
 }
 
 /// Handoff-note history for one issue, newest first.
 pub async fn get_issue_handoffs(
     State(app): State<AppState>,
-    _user: AuthUser,
+    user: AuthUser,
     Path(key): Path<String>,
 ) -> AppResult<Json<Vec<breadboard_core::HandoffNote>>> {
-    let issue = store::get_issue_by_key(&app.db, &key).await?;
+    let issue = access::require_issue_read(&app.db, user.0.id, &key).await?;
     Ok(Json(
         store::list_issue_handoffs(&app.db, issue.id, 50).await?,
     ))
@@ -315,12 +351,13 @@ pub async fn get_issue_handoffs(
 /// Back-link: the issues one session touched.
 pub async fn get_session_issues(
     State(app): State<AppState>,
-    _user: AuthUser,
+    user: AuthUser,
     Path(session_id): Path<String>,
 ) -> AppResult<Json<Vec<breadboard_core::IssueSession>>> {
-    Ok(Json(
-        store::list_session_issues(&app.db, &session_id).await?,
-    ))
+    let accessible = access::accessible_issue_ids(&app.db, user.0.id).await?;
+    let mut rows = store::list_session_issues(&app.db, &session_id).await?;
+    rows.retain(|row| accessible.contains(&row.issue_id));
+    Ok(Json(rows))
 }
 
 #[derive(Deserialize)]
@@ -337,6 +374,7 @@ pub async fn add_comment(
     if body.body.trim().is_empty() {
         return Err(crate::error::AppError::bad_request("comment body is empty"));
     }
+    access::require_issue_read(&app.db, user.0.id, &key).await?;
     let issue = store::get_issue_by_key(&app.db, &key).await?;
     let comment =
         store::create_comment(&app.db, issue.id, Some(user.0.id), body.body.trim()).await?;
@@ -357,10 +395,10 @@ pub async fn add_comment(
 
 pub async fn issue_activity(
     State(app): State<AppState>,
-    _user: AuthUser,
+    user: AuthUser,
     Path(key): Path<String>,
 ) -> AppResult<Json<Vec<store::ActivityEntry>>> {
-    let issue = store::get_issue_by_key(&app.db, &key).await?;
+    let issue = access::require_issue_read(&app.db, user.0.id, &key).await?;
     Ok(Json(store::issue_activity(&app.db, issue.id).await?))
 }
 
@@ -370,6 +408,7 @@ pub async fn patch_issue(
     Path(key): Path<String>,
     Json(patch): Json<IssuePatch>,
 ) -> AppResult<(HeaderMap, Json<Issue>)> {
+    access::require_issue_edit(&app.db, user.0.id, &key).await?;
     let before = store::get_issue_by_key(&app.db, &key).await?;
     let issue = store::update_issue(
         &app.db,
@@ -441,12 +480,14 @@ pub async fn patch_issue(
 
 pub async fn move_issue_project(
     State(app): State<AppState>,
-    _user: AuthUser,
+    user: AuthUser,
     Path(key): Path<String>,
     Json(body): Json<MoveProject>,
 ) -> AppResult<Json<Issue>> {
+    let issue = access::require_issue_edit(&app.db, user.0.id, &key).await?;
     let project = store::find_project(&app.db, &body.project).await?;
-    let issue = sync::move_project(&app, &key, &project).await?;
+    access::require_edit_project(&app.db, user.0.id, project.id).await?;
+    let issue = sync::move_project(&app, &issue.key, &project).await?;
     app.bus.publish(BoardEvent::CardUpdated {
         id: issue.id,
         key: issue.key.clone(),
@@ -456,14 +497,14 @@ pub async fn move_issue_project(
 
 pub async fn delete_issue(
     State(app): State<AppState>,
-    _user: AuthUser,
+    user: AuthUser,
     Path(key): Path<String>,
 ) -> AppResult<StatusCode> {
-    let issue = store::get_issue_by_key(&app.db, &key).await?;
+    let issue = access::require_issue_edit(&app.db, user.0.id, &key).await?;
     store::delete_issue(&app.db, &key).await?;
     app.bus.publish(BoardEvent::CardDeleted {
         id: issue.id,
-        key: issue.key,
+        key: issue.key.clone(),
     });
     Ok(StatusCode::NO_CONTENT)
 }
@@ -472,6 +513,7 @@ pub async fn delete_issue(
 
 #[derive(Serialize)]
 pub struct RepoView {
+    provider: breadboard_core::GitProvider,
     repo: String,
     project_key: Option<String>,
     enabled: bool,
@@ -480,12 +522,13 @@ pub struct RepoView {
 
 pub async fn list_repos(
     State(app): State<AppState>,
-    _user: AuthUser,
+    user: AuthUser,
 ) -> AppResult<Json<Vec<RepoView>>> {
-    let rows = store::list_repos(&app.db).await?;
+    let rows = store::list_repos_for(&app.db, user.0.id).await?;
     Ok(Json(
         rows.into_iter()
             .map(|r| RepoView {
+                provider: r.provider,
                 repo: r.repo,
                 project_key: r.project_key,
                 enabled: r.enabled,
@@ -497,31 +540,52 @@ pub async fn list_repos(
 
 #[derive(Deserialize)]
 pub struct AddRepo {
-    /// `owner/name` on the configured Forgejo instance.
+    /// `owner/name` on the configured host.
     repo: String,
     /// Project key to file this repo's issues under (created if absent).
     key: String,
     #[serde(default)]
     name: Option<String>,
+    #[serde(default)]
+    provider: breadboard_core::GitProvider,
 }
 
 pub async fn add_repo(
     State(app): State<AppState>,
-    _user: AuthUser,
+    user: AuthUser,
     Json(body): Json<AddRepo>,
 ) -> AppResult<(StatusCode, Json<RepoView>)> {
     if crate::forgejo::split_repo(&body.repo).is_err() {
         return Err(AppError::bad_request("repo must be `owner/name`"));
     }
-    let name = body.name.unwrap_or_else(|| {
+    if body.provider == breadboard_core::GitProvider::Github {
+        app.git_for(body.provider, &body.repo)
+            .await
+            .map_err(|e| AppError::bad_request(e.to_string()))?;
+    }
+    let name = body.name.clone().unwrap_or_else(|| {
         body.repo
             .split('/')
             .next_back()
             .unwrap_or(&body.repo)
             .to_string()
     });
-    let project = store::upsert_project_for_repo(&app.db, &body.key, &name, &body.repo).await?;
-    store::upsert_repo(&app.db, &body.repo, true).await?;
+    // Check access before touching the existing mapping: upsert would otherwise
+    // attach a repo to someone else's project before the permission check.
+    if let Ok(existing) = store::get_project_by_key(&app.db, &body.key).await {
+        access::require_edit_project(&app.db, user.0.id, existing.id).await?;
+    }
+    let project = store::upsert_project_for_repo(
+        &app.db,
+        &body.key,
+        &name,
+        &body.repo,
+        body.provider,
+        Some(user.0.id),
+    )
+    .await?;
+    access::require_edit_project(&app.db, user.0.id, project.id).await?;
+    store::upsert_repo(&app.db, body.provider, &body.repo, true).await?;
 
     // Kick an initial import in the background.
     let state = app.clone();
@@ -535,6 +599,7 @@ pub async fn add_repo(
     Ok((
         StatusCode::CREATED,
         Json(RepoView {
+            provider: body.provider,
             repo: body.repo,
             project_key: Some(project.key),
             enabled: true,
@@ -543,21 +608,173 @@ pub async fn add_repo(
     ))
 }
 
+#[derive(Deserialize)]
+pub struct RepoProviderQuery {
+    #[serde(default)]
+    provider: breadboard_core::GitProvider,
+}
+
 pub async fn remove_repo(
     State(app): State<AppState>,
-    _user: AuthUser,
+    user: AuthUser,
     Path((owner, name)): Path<(String, String)>,
+    Query(q): Query<RepoProviderQuery>,
 ) -> AppResult<StatusCode> {
     let repo = format!("{owner}/{name}");
-    store::upsert_repo(&app.db, &repo, false).await?;
+    let project = store::get_project_by_repo(&app.db, q.provider, &repo).await?;
+    access::require_edit_project(&app.db, user.0.id, project.id).await?;
+    store::upsert_repo(&app.db, q.provider, &repo, false).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+// --- project sharing ------------------------------------------------------
+
+#[derive(Deserialize)]
+pub struct NewShare {
+    login: String,
+    #[serde(default)]
+    role: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct SharePatch {
+    role: String,
+}
+
+pub async fn list_shares(
+    State(app): State<AppState>,
+    user: AuthUser,
+    Path(id): Path<i64>,
+) -> AppResult<Json<Vec<store::ProjectShareView>>> {
+    access::require_read_project(&app.db, user.0.id, id).await?;
+    let project = store::get_project(&app.db, id).await?;
+    let mut out = Vec::new();
+    if let Some(owner_id) = project.owner_id {
+        if let Ok(owner) = store::get_user(&app.db, owner_id).await {
+            out.push(store::ProjectShareView {
+                user_id: owner.id,
+                login: owner.login,
+                display_name: owner.display_name,
+                avatar_url: owner.avatar_url,
+                role: "owner".to_string(),
+            });
+        }
+    }
+    out.extend(store::list_project_shares(&app.db, id).await?);
+    Ok(Json(out))
+}
+
+pub async fn add_share(
+    State(app): State<AppState>,
+    user: AuthUser,
+    Path(id): Path<i64>,
+    Json(body): Json<NewShare>,
+) -> AppResult<(StatusCode, Json<store::ProjectShareView>)> {
+    access::require_owner_project(&app.db, user.0.id, id).await?;
+    let login = body.login.trim().trim_start_matches('@');
+    if login.is_empty() {
+        return Err(AppError::bad_request("login is required"));
+    }
+    let project = store::get_project(&app.db, id).await?;
+    let target = store::find_user_for_share(&app.db, login)
+        .await?
+        .ok_or_else(|| AppError::NotFound)?;
+    if target.id == user.0.id || project.owner_id == Some(target.id) {
+        return Err(AppError::bad_request(
+            "the project owner already has access",
+        ));
+    }
+    let role = body.role.as_deref().unwrap_or("viewer");
+    store::upsert_project_share(&app.db, id, target.id, role).await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(store::ProjectShareView {
+            user_id: target.id,
+            login: target.login,
+            display_name: target.display_name,
+            avatar_url: target.avatar_url,
+            role: role.to_string(),
+        }),
+    ))
+}
+
+pub async fn update_share(
+    State(app): State<AppState>,
+    user: AuthUser,
+    Path((id, target_id)): Path<(i64, i64)>,
+    Json(body): Json<SharePatch>,
+) -> AppResult<StatusCode> {
+    access::require_owner_project(&app.db, user.0.id, id).await?;
+    store::upsert_project_share(&app.db, id, target_id, &body.role).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn remove_share(
+    State(app): State<AppState>,
+    user: AuthUser,
+    Path((id, target_id)): Path<(i64, i64)>,
+) -> AppResult<StatusCode> {
+    access::require_owner_project(&app.db, user.0.id, id).await?;
+    store::remove_project_share(&app.db, id, target_id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+pub struct UserQuery {
+    #[serde(default)]
+    q: String,
+}
+
+pub async fn search_users(
+    State(app): State<AppState>,
+    _user: AuthUser,
+    Query(q): Query<UserQuery>,
+) -> AppResult<Json<Vec<breadboard_core::User>>> {
+    let query = q.q.trim();
+    if query.len() < 2 {
+        return Ok(Json(Vec::new()));
+    }
+    Ok(Json(store::search_users(&app.db, query, 20).await?))
+}
+
+#[derive(Serialize)]
+pub struct GitHubRepoView {
+    full_name: String,
+    private: bool,
+    installation: String,
+}
+
+pub async fn list_github_repos(
+    State(app): State<AppState>,
+    user: AuthUser,
+) -> AppResult<Json<Vec<GitHubRepoView>>> {
+    let installations = store::list_github_installations_for_user(&app.db, user.0.id).await?;
+    let mut out = Vec::new();
+    for (id, account, _) in installations {
+        match app.github.installation_repos(id).await {
+            Ok(repos) => {
+                for repo in repos {
+                    out.push(GitHubRepoView {
+                        full_name: repo.full_name,
+                        private: repo.private,
+                        installation: account.clone(),
+                    });
+                }
+            }
+            Err(error) => {
+                tracing::warn!(installation = id, %error, "listing GitHub installation repos failed");
+            }
+        }
+    }
+    out.sort_by(|a, b| a.full_name.cmp(&b.full_name));
+    out.dedup_by(|a, b| a.full_name == b.full_name);
+    Ok(Json(out))
 }
 
 #[derive(Serialize)]
 pub struct ReconcileResponse {
     ok: bool,
 }
-
 pub async fn reconcile_now(
     State(app): State<AppState>,
     _user: AuthUser,
@@ -1627,7 +1844,7 @@ pub async fn claim_issue(
     Path(key): Path<String>,
     Json(body): Json<breadboard_core::dto::ClaimUpsert>,
 ) -> AppResult<(StatusCode, Json<breadboard_core::AgentClaim>)> {
-    let issue = store::get_issue_by_key(&app.db, &key).await?;
+    let issue = access::require_issue_edit(&app.db, user.0.id, &key).await?;
     if issue.issue_type == breadboard_core::IssueType::Pr {
         return Err(crate::error::AppError::bad_request(
             "cannot claim a PR card",
@@ -1798,7 +2015,7 @@ pub async fn heartbeat_claim(
     Query(q): Query<ClaimQuery>,
     Json(body): Json<breadboard_core::dto::ClaimUpdate>,
 ) -> AppResult<Json<breadboard_core::AgentClaim>> {
-    let issue = store::get_issue_by_key(&app.db, &key).await?;
+    let issue = access::require_issue_read(&app.db, user.0.id, &key).await?;
     if let Some(Some(url)) = &body.pr_url {
         if !breadboard_core::dto::is_safe_http_url(url) {
             return Err(crate::error::AppError::bad_request(
