@@ -87,6 +87,12 @@ async fn non_owner_cannot_reach_agent_chat_usage_or_operator_surfaces() {
         reqwest::StatusCode::FORBIDDEN
     );
 
+    // The live event stream carries agent and chat events, so it is owner-only.
+    assert_eq!(
+        status(&c, &base, reqwest::Method::GET, "/events", &other).await,
+        reqwest::StatusCode::FORBIDDEN
+    );
+
     // Ordinary project and issue reads are not part of the owner-only gate.
     assert_ne!(
         status(&c, &base, reqwest::Method::GET, "/api/projects", &other).await,

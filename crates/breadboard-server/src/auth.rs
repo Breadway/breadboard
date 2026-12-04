@@ -149,7 +149,8 @@ pub async fn is_instance_owner(app: &AppState, user_id: i64) -> AppResult<bool> 
 /// Paths that expose agent, chat, usage or operator state rather than a
 /// project the caller may have been shared into.
 fn owner_only_surface(path: &str) -> bool {
-    path == "/agents"
+    path == "/events"
+        || path == "/agents"
         || path.starts_with("/agents/")
         || path == "/chat"
         || path.starts_with("/chat/")

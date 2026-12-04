@@ -200,14 +200,7 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/notifications/prefs",
             get(api::get_notification_prefs).put(api::set_notification_prefs),
-        )
-        // Agents, chat, usage and operator approvals are instance-wide, not
-        // project-scoped. Keep them on the owner account until per-user agent
-        // ownership exists.
-        .route_layer(axum::middleware::from_fn_with_state(
-            state.clone(),
-            auth::owner_surface_guard,
-        ));
+        );
 
     let auth_routes = Router::new()
         .route("/login", get(auth::login))
@@ -246,6 +239,11 @@ pub fn router(state: AppState) -> Router {
             tracing::warn!(dir = %dir.display(), "web_dir does not exist: not serving SPA");
         }
     }
+
+    router = router.route_layer(axum::middleware::from_fn_with_state(
+        state.clone(),
+        auth::owner_surface_guard,
+    ));
 
     router
         .layer(TraceLayer::new_for_http())
