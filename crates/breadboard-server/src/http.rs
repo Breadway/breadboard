@@ -40,6 +40,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/users", get(api::search_users))
         .route("/github/repos", get(api::list_github_repos))
+        .route("/github/connect", post(api::connect_github))
         .route("/epics", get(api::list_epics).post(api::create_epic))
         .route(
             "/epics/{id}",

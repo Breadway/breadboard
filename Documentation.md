@@ -424,6 +424,7 @@ issues. Markdown imports use the same issue-creation rule.
 | `POST` | `/api/repos` | `{ repo, key, name?, provider? }`: maps the repo to a project (created if absent), enables sync, kicks an initial import. `repo` accepts `owner/name`, `github:owner/name` or `forgejo:owner/name`; the prefix wins over `provider`. `provider` is `forgejo` (default) or `github`; a GitHub repo must be covered by an App installation. `201` |
 | `DELETE` | `/api/repos/{owner}/{name}?provider=` | disables sync for the repo (keeps imported data). `204` |
 | `GET` | `/api/github/repos` | repositories visible to the signed-in user through linked GitHub App installations: `[{ full_name, private, installation }]` |
+| `POST` | `/api/github/connect` | first-run helper: `{ repos: [{ repo, key?, name? }] }`; connects each App-visible repo to a private project, deriving a unique key from the repo name when `key` is omitted. Existing mappings are returned unchanged; per-repo failures are collected in `errors[]`. Returns `{ connected: RepoView[], errors: string[] }` |
 | `POST` | `/api/sync/reconcile` | run a reconcile pass now (background). `202 { "ok": true }` |
 | `POST` | `/api/import` | `{ project, markdown, dry_run?, repair? }`: headings → epics, checklist items → issues (`[x]` creates closed/done remotely too); returns created/skipped entries, `remote_would_create[]`, and `pending_writebacks[]` (`key`, `error`). Ordinary imports mirror only cards created in that request. Set `repair: true` to retry existing unlinked matches; combine with `dry_run: true` to list local keys that would be created remotely without writing. Duplicate item titles in one outline and multiply-matched existing cards are rejected as ambiguous. |
 | `POST` | `/webhooks/forgejo` | inbound sync: **no session auth**; HMAC-SHA256 over the raw body in `X-Forgejo-Signature` (or `X-Gitea-Signature`), verified against `forgejo.webhook_secret`. Handles `issues`, `issue_comment` and `pull_request` events for enabled repos; always `200` once authenticated (reconcile is the safety net); `401` on a bad signature |
@@ -801,6 +802,13 @@ A GitHub App covers both sign-in and repository access. The user authorizes the
 app, then installs it on the account or organization that owns the repos. The
 personal OAuth token is used once to read the profile and is never stored; all
 repo traffic uses short-lived installation tokens cached in memory.
+
+First-run flow: a new GitHub user with no App installation and no owned or shared
+project is sent from the OAuth callback to the App installation page, then back
+to `/settings?welcome=github`. Settings lists the installation's repositories
+with checkboxes and suggested project keys; **Connect selected** calls
+`POST /api/github/connect`. A user who already owns or was shared into a project
+is never forced through installation, and the picker has a **Not now** control.
 
 Configuration (`[github]` in `breadboard.toml`, or `BREADBOARD_GITHUB_*`):
 

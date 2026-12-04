@@ -37,6 +37,99 @@ fn github_headers(event: &'static str, signature: String) -> Vec<(&'static str, 
 }
 
 #[tokio::test]
+async fn github_bulk_connect_derives_keys_and_is_idempotent() {
+    let app = tu::spawn_configured(|config| {
+        config.github.webhook_secret = GH_SECRET.into();
+    })
+    .await;
+    breadboard_server::store::upsert_github_installation(
+        &app.db,
+        99,
+        42,
+        "acme",
+        "Organization",
+        Some(1),
+    )
+    .await
+    .unwrap();
+    // An existing native project already uses the natural key.
+    breadboard_server::store::create_project(
+        &app.db,
+        &breadboard_core::dto::NewProject {
+            key: "ROCKET".into(),
+            name: "something else".into(),
+            forgejo_repo: None,
+            provider: Default::default(),
+            visibility: None,
+        },
+        Some(1),
+    )
+    .await
+    .unwrap();
+
+    let c = reqwest::Client::new();
+    let base = format!("http://{}", app.addr);
+    let auth = format!("Bearer {}", app.token);
+    let body = json!({
+        "repos": [
+            { "repo": "acme/rocket" },
+            { "repo": "github:acme/notes", "key": "NOTES" },
+            { "repo": "not-a-repo" }
+        ]
+    });
+    let result: Value = c
+        .post(format!("{base}/api/github/connect"))
+        .header("authorization", &auth)
+        .json(&body)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let connected = result["connected"].as_array().unwrap();
+    assert_eq!(connected.len(), 2);
+    assert_eq!(connected[0]["repo"], "acme/rocket");
+    assert_eq!(connected[0]["provider"], "github");
+    assert_eq!(connected[0]["project_key"], "ROCKET2");
+    assert_eq!(connected[1]["repo"], "acme/notes");
+    assert_eq!(connected[1]["project_key"], "NOTES");
+    assert_eq!(result["errors"].as_array().unwrap().len(), 1);
+
+    let project: Value = c
+        .get(format!("{base}/api/projects"))
+        .header("authorization", &auth)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let rocket = project
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["key"] == "ROCKET2")
+        .unwrap();
+    assert_eq!(rocket["provider"], "github");
+    assert_eq!(rocket["visibility"], "private");
+
+    // Connecting the same repo again returns the existing mapping.
+    let again: Value = c
+        .post(format!("{base}/api/github/connect"))
+        .header("authorization", &auth)
+        .json(&json!({ "repos": [{ "repo": "acme/rocket" }] }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(again["connected"][0]["project_key"], "ROCKET2");
+    assert_eq!(again["errors"].as_array().unwrap().len(), 0);
+}
+
+#[tokio::test]
 async fn github_webhook_imports_issues_and_comments() {
     let app = setup().await;
     let c = reqwest::Client::new();

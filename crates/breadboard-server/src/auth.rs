@@ -478,10 +478,25 @@ pub async fn github_callback(
     .await?;
 
     let cookie = create_session(&app, user.id).await?;
-    let next = jar
+    let mut next = jar
         .get(GH_NEXT_COOKIE)
         .and_then(|c| safe_next(Some(c.value())))
         .unwrap_or_else(|| "/".to_string());
+    // First GitHub sign-in with nothing to work on yet: send them to the App
+    // installation page, then back to Settings where the repository picker is
+    // waiting. A user who already owns or was shared into a project is left
+    // wherever they were, so a viewer is never forced to install the App.
+    if (next == "/" || next.starts_with("/settings"))
+        && store::list_github_installations_for_user(&app.db, user.id)
+            .await?
+            .is_empty()
+        && !store::user_has_own_or_shared_project(&app.db, user.id).await?
+    {
+        next = format!(
+            "/auth/github/install?next={}",
+            urlencoding::encode("/settings?welcome=github")
+        );
+    }
     let jar = jar
         .remove(clear_cookie(GH_STATE_COOKIE))
         .remove(clear_cookie(GH_NEXT_COOKIE))
@@ -547,7 +562,7 @@ pub async fn github_install_callback(
         let next = jar
             .get(INSTALL_NEXT_COOKIE)
             .and_then(|c| safe_next(Some(c.value())))
-            .unwrap_or_else(|| "/settings".to_string());
+            .unwrap_or_else(|| "/settings?welcome=github".to_string());
         return Ok((jar, Redirect::to(&next)).into_response());
     }
 
@@ -569,7 +584,7 @@ pub async fn github_install_callback(
     let next = jar
         .get(INSTALL_NEXT_COOKIE)
         .and_then(|c| safe_next(Some(c.value())))
-        .unwrap_or_else(|| "/settings".to_string());
+        .unwrap_or_else(|| "/settings?welcome=github".to_string());
     let jar = jar
         .remove(clear_cookie(INSTALL_STATE_COOKIE))
         .remove(clear_cookie(INSTALL_NEXT_COOKIE));

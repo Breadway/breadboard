@@ -346,6 +346,21 @@ pub async fn list_projects_for(db: &SqlitePool, user_id: i64) -> AppResult<Vec<P
     Ok(rows.into_iter().map(Into::into).collect())
 }
 
+/// True when the user owns or has been explicitly shared into at least one
+/// project. Used to decide whether a first GitHub sign-in should be pushed
+/// toward App installation: a viewer with a shared project should not be.
+pub async fn user_has_own_or_shared_project(db: &SqlitePool, user_id: i64) -> AppResult<bool> {
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM projects p \
+         WHERE p.owner_id = ?1 \
+            OR EXISTS (SELECT 1 FROM project_shares s WHERE s.project_id = p.id AND s.user_id = ?1)",
+    )
+    .bind(user_id)
+    .fetch_one(db)
+    .await?;
+    Ok(count > 0)
+}
+
 pub async fn get_project(db: &SqlitePool, id: i64) -> AppResult<Project> {
     let row: ProjectRow = sqlx::query_as(&format!(
         "SELECT {PROJECT_SELECT} FROM projects p WHERE p.id = ?1"

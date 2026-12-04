@@ -21,6 +21,10 @@
   // A cold load of /chat?dm=<agent> opens that DM. The SPA fallback serves
   // index.html for the path, so this runs before the first paint of a view.
   function applyPathRoute() {
+    if (/(^|\/)settings\/?$/.test(location.pathname)) {
+      store.view = "settings";
+      return;
+    }
     if (!/(^|\/)chat\/?$/.test(location.pathname)) return;
     const dm = new URLSearchParams(location.search).get("dm")?.trim();
     store.view = "chat";

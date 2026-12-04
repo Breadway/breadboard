@@ -789,6 +789,161 @@ pub async fn list_github_repos(
     Ok(Json(out))
 }
 
+#[derive(Deserialize)]
+pub struct ConnectGithub {
+    repos: Vec<GithubRepoChoice>,
+}
+
+#[derive(Deserialize)]
+pub struct GithubRepoChoice {
+    repo: String,
+    #[serde(default)]
+    key: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct ConnectGithubResult {
+    connected: Vec<RepoView>,
+    errors: Vec<String>,
+}
+
+/// First-run helper: connect several installation repos in one request. Each
+/// repo gets its own project unless one is already mapped, and keys are
+/// derived from the repo name when the caller does not choose one.
+pub async fn connect_github(
+    State(app): State<AppState>,
+    user: AuthUser,
+    Json(body): Json<ConnectGithub>,
+) -> AppResult<Json<ConnectGithubResult>> {
+    if body.repos.is_empty() {
+        return Err(AppError::bad_request("choose at least one repository"));
+    }
+    let mut connected = Vec::new();
+    let mut errors = Vec::new();
+    for choice in body.repos {
+        match connect_one_github(&app, user.0.id, choice).await {
+            Ok(view) => connected.push(view),
+            Err(error) => errors.push(error.to_string()),
+        }
+    }
+    if !connected.is_empty() {
+        let state = app.clone();
+        tokio::spawn(async move {
+            if let Err(error) = sync::reconcile_once(&state).await {
+                tracing::warn!(error = %error, "initial GitHub repo import failed");
+            }
+        });
+    }
+    Ok(Json(ConnectGithubResult { connected, errors }))
+}
+
+async fn connect_one_github(
+    app: &AppState,
+    user_id: i64,
+    choice: GithubRepoChoice,
+) -> AppResult<RepoView> {
+    let (prefix, repo) =
+        crate::git::parse_repo_ref(&choice.repo).map_err(|e| AppError::bad_request(e.to_string()))?;
+    if prefix == Some(breadboard_core::GitProvider::Forgejo) {
+        return Err(AppError::bad_request(
+            "this endpoint connects GitHub repositories",
+        ));
+    }
+    if let Ok(existing) = store::get_project_by_repo(
+        &app.db,
+        breadboard_core::GitProvider::Github,
+        &repo,
+    )
+    .await
+    {
+        access::require_edit_project(&app.db, user_id, existing.id).await?;
+        return Ok(RepoView {
+            provider: breadboard_core::GitProvider::Github,
+            repo,
+            project_key: Some(existing.key),
+            enabled: true,
+            last_synced_at: None,
+        });
+    }
+    app.git_for(breadboard_core::GitProvider::Github, &repo)
+        .await
+        .map_err(|e| AppError::bad_request(e.to_string()))?;
+
+    let repo_name = repo
+        .split('/')
+        .next_back()
+        .unwrap_or(&repo)
+        .to_string();
+    let key = match choice.key.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
+        Some(key) => {
+            let key = key.to_ascii_uppercase();
+            if let Ok(existing) = store::get_project_by_key(&app.db, &key).await {
+                if existing.forgejo_repo.as_deref() != Some(repo.as_str()) {
+                    return Err(AppError::Conflict(format!(
+                        "project key `{key}` is already used by {}",
+                        existing.forgejo_repo.as_deref().unwrap_or(&existing.key)
+                    )));
+                }
+                access::require_edit_project(&app.db, user_id, existing.id).await?;
+            }
+            key
+        }
+        None => unique_project_key(&app.db, &repo_name).await?,
+    };
+    let name = choice.name.unwrap_or(repo_name);
+    let project = store::upsert_project_for_repo(
+        &app.db,
+        &key,
+        &name,
+        &repo,
+        breadboard_core::GitProvider::Github,
+        Some(user_id),
+    )
+    .await?;
+    access::require_edit_project(&app.db, user_id, project.id).await?;
+    store::upsert_repo(&app.db, breadboard_core::GitProvider::Github, &repo, true).await?;
+    Ok(RepoView {
+        provider: breadboard_core::GitProvider::Github,
+        repo,
+        project_key: Some(project.key),
+        enabled: true,
+        last_synced_at: None,
+    })
+}
+
+/// `owner/name` to an uppercase project key, uniquified against every existing
+/// project key. Max 8 characters so it fits the same field as manual keys.
+async fn unique_project_key(db: &sqlx::SqlitePool, repo_name: &str) -> AppResult<String> {
+    let all: String = repo_name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    let base = if all.is_empty() {
+        "REPO".to_string()
+    } else {
+        all.chars().take(8).collect()
+    };
+    let existing: Vec<String> = sqlx::query_scalar("SELECT key FROM projects")
+        .fetch_all(db)
+        .await?;
+    let used: std::collections::HashSet<&str> = existing.iter().map(String::as_str).collect();
+    if !used.contains(base.as_str()) {
+        return Ok(base);
+    }
+    for n in 2..10_000u32 {
+        let suffix = n.to_string();
+        let keep = 8usize.saturating_sub(suffix.len()).max(1);
+        let candidate = format!("{}{suffix}", base.chars().take(keep).collect::<String>());
+        if !used.contains(candidate.as_str()) {
+            return Ok(candidate);
+        }
+    }
+    Err(AppError::Conflict("could not derive a project key".into()))
+}
+
 #[derive(Serialize)]
 pub struct ReconcileResponse {
     ok: bool,

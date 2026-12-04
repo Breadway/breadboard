@@ -27,6 +27,12 @@
   let shareBusy = $state(false);
   let shareError = $state<string | null>(null);
 
+  // GitHub first-run repository picker
+  let selectedRepos = $state<string[]>([]);
+  let pickerDismissed = $state(false);
+  let connectBusy = $state(false);
+  let connectErrors = $state<string[]>([]);
+
   const filteredProjects = $derived.by(() => {
     const q = projectFilter.trim().toLowerCase();
     if (!q) return store.projects;
@@ -246,6 +252,70 @@
     arProvider === "github" ? ghRepos.map((r) => r.full_name) : [],
   );
 
+  function suggestKey(repo: string, used: Set<string>) {
+    const raw = (repo.split("/").pop() ?? repo).replace(/[^A-Za-z0-9]/g, "").toUpperCase();
+    const base = (raw || "REPO").slice(0, 8);
+    let candidate = base;
+    let n = 2;
+    while (used.has(candidate)) {
+      const suffix = String(n);
+      candidate = base.slice(0, Math.max(1, 8 - suffix.length)) + suffix;
+      n++;
+    }
+    used.add(candidate);
+    return candidate;
+  }
+
+  const pickerRows = $derived.by(() => {
+    if (!connections?.github.connected) return [];
+    const linked = new Set(
+      store.repos.filter((r) => r.provider === "github").map((r) => r.repo),
+    );
+    const used = new Set(store.projects.map((p) => p.key));
+    return ghRepos
+      .filter((r) => !linked.has(r.full_name))
+      .map((r) => ({
+        ...r,
+        key: suggestKey(r.full_name, used),
+        suggestedName: r.full_name.split("/").pop() ?? r.full_name,
+      }));
+  });
+
+  const allPicked = $derived(
+    pickerRows.length > 0 && selectedRepos.length === pickerRows.length,
+  );
+
+  function toggleRepo(repo: string) {
+    selectedRepos = selectedRepos.includes(repo)
+      ? selectedRepos.filter((r) => r !== repo)
+      : [...selectedRepos, repo];
+  }
+
+  function toggleAllRepos() {
+    selectedRepos = allPicked ? [] : pickerRows.map((r) => r.full_name);
+  }
+
+  async function connectSelected() {
+    const rows = pickerRows.filter((r) => selectedRepos.includes(r.full_name));
+    if (!rows.length) return;
+    connectBusy = true;
+    connectErrors = [];
+    try {
+      const result = await api.connectGithub(
+        rows.map((r) => ({ repo: r.full_name, key: r.key, name: r.suggestedName })),
+      );
+      connectErrors = result.errors;
+      selectedRepos = [];
+      await store.loadSettings();
+      await refreshConnections();
+      if (!result.errors.length) store.info(`Connected ${result.connected.length} GitHub repo(s).`);
+    } catch (e) {
+      connectErrors = [e instanceof Error ? e.message : String(e)];
+    } finally {
+      connectBusy = false;
+    }
+  }
+
   const syncNow = () =>
     run(async () => {
       await api.reconcile();
@@ -369,6 +439,51 @@
         </div>
       </div>
     </section>
+
+    {#if pickerRows.length && !pickerDismissed}
+      <section class="card">
+        <h2>
+          Choose GitHub repositories
+          <span class="count">{pickerRows.length} available</span>
+          <button class="ghost" onclick={() => (pickerDismissed = true)}>Not now</button>
+        </h2>
+        <p class="hint" style="margin-top:0">
+          The GitHub App can see these repositories. Pick the ones to sync; each gets its own
+          private project and a key derived from the repo name.
+        </p>
+        <label class="pick-all">
+          <input type="checkbox" checked={allPicked} onchange={toggleAllRepos} />
+          Select all
+        </label>
+        <div class="picker-list">
+          {#each pickerRows as r (r.full_name)}
+            <label class="repo-choice">
+              <input
+                type="checkbox"
+                checked={selectedRepos.includes(r.full_name)}
+                onchange={() => toggleRepo(r.full_name)}
+              />
+              <span class="mono">{r.full_name}</span>
+              {#if r.private}<span class="badge">private</span>{/if}
+              <span class="key-preview">{r.key}</span>
+            </label>
+          {/each}
+        </div>
+        <div class="add-row" style="margin-top:12px">
+          <button
+            class="primary"
+            disabled={connectBusy || !selectedRepos.length}
+            onclick={connectSelected}
+          >
+            Connect {selectedRepos.length || ""} selected
+          </button>
+          <span class="hint" style="margin:0">You can connect more repos here later.</span>
+        </div>
+        {#if connectErrors.length}
+          {#each connectErrors as error}<p class="err">{error}</p>{/each}
+        {/if}
+      </section>
+    {/if}
 
     <section class="card">
       <h2>
@@ -951,6 +1066,43 @@
   }
   .conn-actions .btn {
     text-decoration: none;
+  }
+  .pick-all {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12px;
+    color: var(--ink-dim);
+    margin: 10px 0 4px;
+  }
+  .picker-list {
+    border: 1px solid var(--line);
+    border-radius: 9px;
+    overflow: hidden;
+  }
+  .repo-choice {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    padding: 8px 12px;
+    border-top: 1px solid var(--line);
+    cursor: pointer;
+  }
+  .repo-choice:first-child {
+    border-top: 0;
+  }
+  .repo-choice:hover {
+    background: color-mix(in srgb, var(--bg) 55%, transparent);
+  }
+  .key-preview {
+    margin-left: auto;
+    font: 500 10px/1 var(--font-mono);
+    letter-spacing: 0.04em;
+    color: var(--accent);
+    background: var(--accent-soft);
+    border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent);
+    border-radius: 4px;
+    padding: 3px 6px;
   }
   .repo-cell {
     display: flex;

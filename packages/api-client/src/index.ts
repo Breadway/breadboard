@@ -268,6 +268,17 @@ export interface RepoView {
   last_synced_at: string | null;
 }
 
+export interface GitHubConnectChoice {
+  repo: string;
+  key?: string;
+  name?: string;
+}
+
+export interface GitHubConnectResult {
+  connected: RepoView[];
+  errors: string[];
+}
+
 export interface ImportRequest {
   /** Project key to file everything under. */
   project: string;
@@ -952,6 +963,8 @@ export class BreadboardClient {
   connections = () => this.req<Connections>("GET", "/api/connections");
   githubDisconnect = () => this.req<void>("POST", "/auth/github/disconnect");
   listGitHubRepos = () => this.req<GitHubRepo[]>("GET", "/api/github/repos");
+  connectGithub = (repos: GitHubConnectChoice[]) =>
+    this.req<GitHubConnectResult>("POST", "/api/github/connect", { repos });
 
   listProjects = () => this.req<Project[]>("GET", "/api/projects");
   getProject = (id: number) => this.req<Project>("GET", `/api/projects/${id}`);
