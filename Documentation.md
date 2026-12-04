@@ -37,6 +37,17 @@ and the roster card with a paused badge, but refuses new claims and stops chat
 pushes from waking the agent; Resume restores it. The header counts live
 sessions (heartbeat inside 120 seconds) separately from claim holders.
 
+Pin is narrower than pause: it only tells automatic roster maintenance to skip
+the row. A pinned card shows a pinned badge with the pinner's name and a
+Pin/Unpin control, sorts above unpinned cards (paused last within each half),
+and renders even when it is stale or the next pass would call it abandoned. Pin
+does not freeze work: claims, chat, heartbeats and renaming still work, and the
+claim reaper is unchanged, so a pinned agent's stale claims can still be
+released. Kill is explicit and still removes a pinned row. Unpin is the only
+thing that lets a row age out; after unpinning, the normal idle window applies.
+The header counts pinned names, and the Show stale / Show abandoned counts only
+the unpinned rows those toggles can still reveal.
+
 Agents can be hidden from the default view without deleting them. Hidden is a
 server-side per-name flag: claims, chat identity and history stay intact, and
 every device sees the same state. The header shows how many agents are shown
@@ -51,14 +62,16 @@ reveals the stale cards, and live cards always sort first. Stale is separate
 from abandoned: abandoned means the next maintenance pass would remove the
 row, while stale only means it is not heartbeating right now.
 
-A daily maintenance pass releases stale claims and then removes rows nobody is
-using, so finished subagents and crashed MCP processes do not leave dead names
-behind. The claim reaper runs first: it releases a claim only when the claim's
-own `last_heartbeat` is older than `agents.claim_reap_after_hours` (default 72,
-`0` disables), the claim's `session_id` is null or is not the id of a live
-session for that agent name, and its agent is not paused by hand. The live
-session guard is per claim, not per name: a live session keeps only the claims
-that carry its own `session_id`, even if the claim row was not refreshed, and a
+Maintenance passes release stale claims and then remove rows nobody is using,
+so finished subagents and crashed MCP processes do not leave dead names behind.
+A pass runs once at startup and then every `agents.maintenance_interval_mins`
+(default 60, `0` disables the periodic passes while keeping the startup pass).
+The claim reaper runs first: it releases a claim only when the claim's own
+`last_heartbeat` is older than `agents.claim_reap_after_hours` (default 72, `0`
+disables), the claim's `session_id` is null or is not the id of a live session
+for that agent name, and its agent is not paused by hand. The live session
+guard is per claim, not per name: a live session keeps only the claims that
+carry its own `session_id`, even if the claim row was not refreshed, and a
 fresh session that reused an old name does not pin the dead claims left by
 earlier sessions. Each release writes a `handoff_notes` row (claim history,
 previous owner, mode and state), a `released` agent event, and an `agent_reap`
@@ -67,15 +80,27 @@ prune, so a released agent can be removed in the same pass.
 
 A row is abandoned only when it has no exclusive or intent claim, no chat room
 membership or DM, no open review request as the reviewer, is not paused by
-hand, and has not heartbeated for `agents.prune_after_hours` (default 24, `0`
-disables). The rule applies equally to sessionless rows and rows whose
-OpenCode session no longer exists. Each removal writes one `agent_removals`
-audit row holding the name and the reason, and the name is free for a fresh
-registration. The Agents header shows an abandoned count; the default view
-hides those rows, and "Show abandoned" reveals what the next pass would remove
-without touching live agents. Pruning also detaches the removed agent's
-children's name and session edges inside the same transaction, so a later agent
-that reuses the name inherits no subagents.
+hand, is not pinned, and has not heartbeated for its idle window. The window
+depends on whether the row has an OpenCode session id:
+
+- A sessionless row is a one-shot identity: it is removed after
+  `agents.ephemeral_prune_after_hours` (default 2, `0` disables the short
+  window). This is what clears ghosts left by an MCP client that cannot report
+  a session id, regardless of client version.
+- A row with a `session_id` keeps its subagent history and parent links for
+  `agents.prune_after_hours` (default 24, `0` disables the long window).
+
+Rows whose OpenCode session no longer exists remain covered by the long
+window. When the matching window is `0`, those rows are never removed. The pin
+check is applied in the candidate query and again in the write transaction, so
+a pin that lands mid-pass still saves the row, and it protects both windows.
+Each removal writes one `agent_removals` audit row holding the name and the
+reason; an ephemeral removal says so in the reason along with the idle hours.
+The name is free for a fresh registration. The Agents header shows an abandoned
+count; the default view hides those rows, and "Show abandoned" reveals what the
+next pass would remove without touching live agents. Pruning also detaches the
+removed agent's children's name and session edges inside the same transaction,
+so a later agent that reuses the name inherits no subagents.
 
 An agent can carry an explicit `parent_agent_name`; a registered session can
 also carry its OpenCode `parent_session_id`. The roster resolves the parent name
@@ -244,23 +269,32 @@ created, so chat injection cannot wake it. Registration refreshes the session
 without unpausing. Resume clears the flag and allows new claims; the existing
 claims were never released. Unknown names return 404 for both actions.
 
-Roster maintenance is lifecycle hygiene, not pause or kill. Once a day, at
-startup and every 24 hours after, it first reaps claims and then deletes
-`agent_sessions` rows that have no claims, no chat membership or DM, no open
-review request, are not paused, and have been idle longer than
-`agents.prune_after_hours`. A claim is reaped when its own heartbeat is older
-than `agents.claim_reap_after_hours`, its `session_id` is null or does not
-match a live session for that agent name, and its agent is not paused; the
-release keeps a `handoff_notes` row, a `released` agent event and an
-`agent_reap` audit entry naming the previous owner. Reaping before pruning lets a dead process's claim and row disappear in
-the same run. Sessionless rows and rows whose OpenCode session id no longer
-exists are covered by the same prune rule. Every removal writes an
-`agent_removals` row with the name and the reason; the row also loses its
-profile, hidden flag and chat notification state, so a later registration
-starts clean. `0` disables either pass. Both windows live in `breadboard.toml`
-(`[agents] claim_reap_after_hours` and `prune_after_hours`, env
-`BREADBOARD_AGENTS_CLAIM_REAP_AFTER_HOURS` and
-`BREADBOARD_AGENTS_PRUNE_AFTER_HOURS`) so they can be tuned without a
+Roster maintenance is lifecycle hygiene, not pause or kill. At startup and then
+every `agents.maintenance_interval_mins` (default 60, `0` disables only the
+periodic passes), it first reaps claims and then deletes `agent_sessions` rows
+that have no claims, no chat membership or DM, no open review request, are not
+paused, and have been idle longer than their window. A sessionless row uses
+`agents.ephemeral_prune_after_hours` (default 2, `0` disables removal of
+sessionless rows); a row with a `session_id` uses `agents.prune_after_hours`
+(default 24, `0` disables removal of session-bound rows). A claim is reaped when its own
+heartbeat is older than `agents.claim_reap_after_hours`, its `session_id` is
+null or does not match a live session for that agent name, and its agent is not
+paused; the release keeps a `handoff_notes` row, a `released` agent event and an
+`agent_reap` audit entry naming the previous owner. Reaping before pruning lets
+a dead process's claim and row disappear in the same run. Rows whose OpenCode
+session id no longer exists are covered by the long prune rule. Every removal
+writes an `agent_removals` row with the name and the reason; an ephemeral
+sessionless removal names that rule and the idle hours, and the removed row
+also loses its profile, hidden flag and chat notification state so a later
+registration starts clean. `0` disables either prune window and the claim
+reaper independently. The interval and the three windows live in
+`breadboard.toml`
+(`[agents] maintenance_interval_mins`, `ephemeral_prune_after_hours`,
+`prune_after_hours` and `claim_reap_after_hours`, env
+`BREADBOARD_AGENTS_MAINTENANCE_INTERVAL_MINS`,
+`BREADBOARD_AGENTS_EPHEMERAL_PRUNE_AFTER_HOURS`,
+`BREADBOARD_AGENTS_PRUNE_AFTER_HOURS` and
+`BREADBOARD_AGENTS_CLAIM_REAP_AFTER_HOURS`) so they can be tuned without a
 migration.
 
 Unknown names still auto-register on their first ordinary write, because every
@@ -379,6 +413,19 @@ issues. Markdown imports use the same issue-creation rule.
 | `GET` | `/api/reviews` | review queue. `?reviewer=` returns that human/agent reviewer's records, accepting either `scratch sentinel` or `scratch-sentinel`; `?outstanding=true` limits it to unresolved requests and composes with `?issue=`; `?issue=` returns one issue's requests; neither returns every outstanding request. `limit` caps the unfiltered list at 500 |
 | `PATCH` | `/api/reviews/{id}` | `{ state, note?, agent_name? }`: record `accepted`, `changes_requested` or `approved`. `agent_name` is the identity check for an agent reviewer using a shared human session. Only the named reviewer may record an outcome; the requester gets `403` and must withdraw instead. An approved request is terminal. Emits `review.updated`; an outcome notifies the requester |
 | `DELETE` | `/api/reviews/{id}` | requester withdraws an unresolved request: the record is removed so it no longer gates done. `204`. A non-requester is `403`; an approved request cannot be withdrawn (`409`). Emits `review.updated` with `state: "withdrawn"` |
+| `GET` | `/api/approvals` | approval inbox. Filters: `filter` (`needs`, `all`, `approval`, `maintenance`, `info`, `changes`, `answered`), `status`, `kind`, `project` (key or id), `issue`, `urgency`, `agent`, `unread`, `q` (title/summary/body substring), `limit` (default 200, max 500), `offset`. Pending asks sort first, then newest. Each ask carries its events, screenshot links and proposed window. Reading with no `?agent=` uses your operator read cursor for `unread` |
+| `GET` | `/api/approvals/counts` | `{ needs, unread, all, approval, maintenance, info, changes, answered }` for the navigation badge and filter chips |
+| `GET` | `/api/approvals/{id}` | one ask with thread, screenshots and window. An operator read advances the operator read cursor; `?agent=` reads as that agent, advances only the agent decision cursor, and leaves the operator cursor alone |
+| `GET` | `/api/approvals/{id}/events` | the audit trail for one ask: every `approval_events` row with `kind`, `actor_kind`, `actor_name`, `body_md`, `created_at` and `meta` (revision, decision, window). The page's Activity feed renders the same rows from the ask payload; this route serves clients that want the audit trail without the rest |
+| `POST` | `/api/approvals` | create as an agent: `{ agent_name, session_id?, project?, issue?, kind?, urgency?, title, summary?, body_md?, environment?, checklist?, risk_md?, rollback_md?, expires_at?, deadline?, attachments?, window? }`. `kind` is `approval`, `info` or `maintenance`; maintenance requires `window`. Attachments are `{ artifact_id, caption? }` or `{ filename, data_base64, mime?, caption? }` and reuse the screenshot artifact pipeline. `201` |
+| `POST` | `/api/approvals/{id}/revisions` | the owning agent resubmits: revision increments, status returns to `pending`, and a `revised` event is appended. Allowed only while `pending` or `changes`; anything else is `409`. Optional fields are unchanged when omitted; `expires_at` and `deadline` accept an explicit `null` to clear them; attachments append |
+| `POST` | `/api/approvals/{id}/comments` | `{ body_md, agent_name?, session_id? }`: a non-decision thread message. An agent must own the ask; a human omits `agent_name`. `201` |
+| `POST` | `/api/approvals/{id}/decision` | **operator only**: `{ decision, note_md?, window? }` with `approve`, `decline`, `changes` or `info`. One-shot: only a `pending` ask can be decided, and a second decision is `409`. `info` closes the ask as `answered`; `changes` hides it from Needs you until the agent resubmits. A request that presents an agent identity is `403`, as is a human outside `approvals.operators` when that list is set. An optional `window` patch is validated before anything commits; approving also approves the window |
+| `POST` | `/api/approvals/{id}/withdraw` | `{ agent_name, session_id?, note? }`: the owning agent withdraws an open ask (`pending` or `changes`). The row stays as history. `403` for another agent, `409` once closed |
+| `GET` | `/api/maintenance/windows` | windows overlapping `from`/`to` (RFC3339), filtered by `status`, `project` and `agent`. Includes status, services, reason, risks, rollback and runbook |
+| `PATCH` | `/api/maintenance/windows/{id}` | `{ agent_name, session_id?, title?, starts_at?, ends_at?, timezone?, services?, reason?, risks?, rollback?, runbook_md? }`: the proposing agent moves or edits a still-`proposed` window. The merged window is validated as a whole (15 minutes to 24 hours). An approved window is `409` |
+| `GET` | `/api/maintenance/freezes` | freeze and blackout periods overlapping `from`/`to`, optional `project`. The calendar renders these; overlaps never block a proposal or a decision |
+| `POST` | `/api/maintenance/freezes` | **operator only**: `{ label, starts_at, ends_at, project? }`. `201` |
 | `PATCH` | `/api/issues/{key}` | partial update (see IssuePatch below); synced-field changes append `sync_log` rows. The response does not wait for Forgejo; `x-breadboard-writeback: pending` means the push runs in the background |
 | `DELETE` | `/api/issues/{key}` | `204`, emits `card.deleted` |
 | `PUT` | `/api/issues/{key}/project` | `{ project }` (key or id): moves the issue to a different project: re-keys it from the target project's counter and clears any Forgejo link (it belonged to the old project's repo). Best-effort closes the old linked Forgejo issue with a note, then re-creates it fresh on the new project's repo if one is mapped. Emits `card.updated` |
@@ -406,10 +453,12 @@ issues. Markdown imports use the same issue-creation rule.
 | `GET` | `/api/agents` | live agent claims (each joined with its issue key/title/status), exclusive first then intents, most-recent heartbeat first |
 | `GET` | `/api/agents/status` | server-side roll-up mirroring the opencode `bb-status` widget line: `{ total, live, stale, queued, done, active, review, verifying, blocked, remaining, line, claims[] }`. Counts cover exclusive work only; `queued` counts intents, and the line adds `N queued` when any exist |
 | `POST` | `/api/agents/register` | `{ agent_name?, session_id?, session_title?, host?, pid?, note?, parent_session_id?, orchestrator? }`: upsert this session and refresh `last_seen`. Omit `agent_name` for a unique curated name, or to reuse the name the session already holds (one name per session). An explicit `agent_name` different from that session's existing name is refused with `409` and `rename_required`; use the rename route. `session_title` is the human-readable OpenCode title (the chat plugin reports it); a trimmed non-empty value replaces the stored title, while an omitted or empty value never clears one. `parent_session_id` is the OpenCode parent (the chat plugin reports it); `orchestrator` is an optional known name stored as the explicit `parent_agent_name` edge, which wins on display and may point at a sessionless agent, while its registered session (when any) is kept for fallback. Returns `{ agent_name, alternatives[], live, paused, session_id, session_title, parent_session_id, parent_agent_name, orchestrator, orchestrator_session_id }`; registration refreshes a paused name without unpausing it. `200` |
-| `GET` | `/api/agents/roster` | the union of `agent_sessions`, `agent_profiles` and `agent_claims`, deduplicated by lowercased name: `{ agent_name, session_id, session_title, host, pid, note, first_seen, last_seen, live, paused, status, abandoned, abandoned_reason, message, state, claim_count, exclusive_count, intent_count, exclusive_limit, orchestrator_exclusive_count, orchestrator_exclusive_limit, user_id, login, paused_by, paused_by_login, paused_at, hidden, hidden_by, hidden_by_login, hidden_at, parent_session_id, parent_agent_name, orchestrator, orchestrator_session_id }`. `session_title` is the human-readable OpenCode title reported at registration and omitted when no title was ever supplied. `live` is a heartbeat inside 120 seconds on a name that is not paused; `status` is `live`, `stale` or `paused`. `abandoned` is true when the daily pass would remove the row: no claims, no chat membership or DM, no open review request, not paused, and a heartbeat older than `agents.prune_after_hours`; `abandoned_reason` explains it. Hidden rows are still returned so clients can count and reveal them. `orchestrator` is resolved name-first from `parent_agent_name`, then from `parent_session_id` matched against another roster entry's `session_id`; when neither matches, the raw link stays populated and `orchestrator` is omitted so clients can show it. `exclusive_limit` is the per-agent claim cap and `orchestrator_exclusive_count` / `orchestrator_exclusive_limit` are the live usage and cap for the whole tree this name belongs to (an unlinked agent is its own one-name tree) |
+| `GET` | `/api/agents/roster` | the union of `agent_sessions`, `agent_profiles` and `agent_claims`, deduplicated by lowercased name: `{ agent_name, session_id, session_title, host, pid, note, first_seen, last_seen, live, paused, status, abandoned, abandoned_reason, message, state, claim_count, exclusive_count, intent_count, exclusive_limit, orchestrator_exclusive_count, orchestrator_exclusive_limit, user_id, login, paused_by, paused_by_login, paused_at, pinned, pinned_by, pinned_by_login, pinned_at, hidden, hidden_by, hidden_by_login, hidden_at, parent_session_id, parent_agent_name, orchestrator, orchestrator_session_id }`. `session_title` is the human-readable OpenCode title reported at registration and omitted when no title was ever supplied. `live` is a heartbeat inside 120 seconds on a name that is not paused; `status` is `live`, `stale` or `paused`. `abandoned` is true when the next maintenance pass would remove the row: no claims, no chat membership or DM, no open review request, not paused, not pinned, and a heartbeat older than `agents.ephemeral_prune_after_hours` for a sessionless row or `agents.prune_after_hours` for a row with a session id; `abandoned_reason` explains it. Hidden rows are still returned so clients can count and reveal them. `orchestrator` is resolved name-first from `parent_agent_name`, then from `parent_session_id` matched against another roster entry's `session_id`; when neither matches, the raw link stays populated and `orchestrator` is omitted so clients can show it. `exclusive_limit` is the per-agent claim cap and `orchestrator_exclusive_count` / `orchestrator_exclusive_limit` are the live usage and cap for the whole tree this name belongs to (an unlinked agent is its own one-name tree) |
 | `POST` | `/api/agents/{name}/kill` | remove the lowercased name: release every claim it holds (exclusive and intent), delete its session row, profile, hidden flag and chat push/subscription/read state, write one server-side `agent_removals` audit row, and emit `agent.removed`. Returns `{ agent_name, removed, claims_released, profile_removed }`. `404` for an unknown name, with no row created (BB-145) |
 | `POST` | `/api/agents/{name}/pause` | pause a known name: keep its claims, profile and roster row, set `paused_by`/`paused_at`, drop pending chat pushes and emit `agent.paused`. New claims are refused with `403`; heartbeats and registration still refresh the row. Idempotent. `404` for an unknown name |
 | `POST` | `/api/agents/{name}/resume` | clear the pause flag and emit `agent.resumed`. Idempotent. `404` for an unknown name |
+| `POST` | `/api/agents/{name}/pin` | pin a known name so automatic roster maintenance skips it, recording `pinned_by`/`pinned_at` and writing a `state_change` agent event with summary `Pinned` and the actor. Claims, chat, heartbeats and rename keep working; the claim reaper is unchanged and kill still removes the row. Same bearer auth as pause/resume. Idempotent, with no duplicate event on a repeated call. `404` for an unknown name and no row is created |
+| `POST` | `/api/agents/{name}/unpin` | clear the pin and its metadata, writing a `state_change` agent event with summary `Unpinned` and the actor. The row can then age out through the normal idle window. Idempotent. `404` for an unknown name |
 | `POST` | `/api/agents/{name}/hide` | hide a known agent from the default Agents view, recording `hidden_by` and `hidden_at`; emits `agent.hidden`. Idempotent, and claims plus chat identity are untouched. `404` for a name the roster does not know |
 | `POST` | `/api/agents/{name}/unhide` | clear the hidden flag; emits `agent.unhidden`. Idempotent. `404` when the name was never registered |
 | `POST` | `/api/agents/{name}/rename` | `{ new_name }`: rename an agent. Claims, profile, session row and `parent_agent_name` edges that point at the old name move in one transaction; refuse with `409` if the target is in use. Before claims exist the rename is free. Only the user owning the claims/profile/session may rename. Returns the new roster row |
@@ -525,6 +574,93 @@ A request that has not changed state for 60 minutes is escalated once
 change clears the escalation so a new stall can escalate again. `review.updated`
 carries the change to connected clients.
 
+
+### Approvals and maintenance windows
+
+An approval ask is a durable record between one agent and the operator. Kinds
+are `approval`, `info` and `maintenance`; statuses are `pending`, `approved`,
+`declined`, `changes`, `answered`, `withdrawn` and `expired`. The agent owns
+the ask: it creates, revises, comments on and withdraws it, and only a human
+operator records a decision. `approvals.operators` in the config pins the
+allowed logins; an empty list means any authenticated human. A decision request
+that presents an agent identity is refused even when the agent is the ask's
+owner, and the MCP surface exposes no decision tool.
+
+**Identity boundary.** The web session and the MCP tools authenticate with the
+same Forgejo OAuth session or API token, and an agent process runs with a token
+its owner minted. `approvals.operators` is a login allowlist, not a separate
+credential. The server refuses any decision request that presents an agent
+identity, and the MCP surface exposes no decision tool, but an agent that
+deliberately calls REST without declaring itself holds the operator's own token
+and cannot be distinguished from that human. True separation of agent and
+operator credentials is tracked as BB-258.
+
+A decision is one-shot. Only `pending` can be decided, and two decisions race
+safely because the status update is conditional. `approve` and `decline` are
+terminal, `info` (send instructions) closes the ask as `answered`, and
+`changes` is deliberately not an outcome: it hides the ask from Needs you and
+returns it to the agent, who resubmits the same row. A resubmission increments
+`revision`, appends a `revised` event and sets the status back to `pending`, so
+the full thread and the revision marker stay on one ask.
+
+A pending ask may carry `expires_at`. When it lapses it becomes `expired` with
+an audit event (including the revision it lapsed at) and can no longer be
+decided. Every expiry path goes through `approvals::expire_due`: list, get,
+counts, revise and decide expire lazily through it, and an hourly sweep runs the
+same pass, so a page read cannot swallow a pending expiry notification. The
+`(ask_id, event_id)` delivery record makes a lazy read and a later sweep send at
+most once. Expired asks leave Needs you and stay visible under All with the
+`expired` status; they are not in the Answered count.
+
+### Unread semantics
+
+Two cursors track unread state, both keyed to the newest event id:
+
+- `approval_reads (ask_id, user_id)` is the operator cursor. An ask is unread
+  for the operator while it is `pending` and its newest event is newer than
+  the cursor. Opening the ask (`GET /api/approvals/{id}` without `?agent=`)
+  clears it. A decision removes the ask from `needs`; an agent revision is a
+  new event, so it clears to unread again while the ask returns to `pending`.
+  The navigation badge and page count use `needs` (pending asks), matching the
+  mockup; `unread` is the finer "you have not opened this" signal.
+- `approval_agent_reads (ask_id, agent_name)` is the agent cursor. An ask is
+  unread for its owning agent only when a decision event (`approved`,
+  `declined`, `changes`, `info` or `expired`) is newer than that cursor.
+  Comments and the agent's own revisions never mark it unread. Reading with
+  `?agent=` advances only this cursor, which is why an MCP `get_approval` or
+  `list_my_approvals` read does not clear the operator's badge.
+
+### Gotify approval notifications
+
+Off unless `[approvals.notifications] enabled = true` and a `url` and `token`
+are configured. The token is the Gotify application token in that block; the
+server never reads the infra notification token, and it travels in the
+`X-Gotify-Key` header rather than the URL, so a proxy log or an error line cannot
+capture it. Requests have a two second timeout; a failure logs only a status or
+a transport classification (`timeout`, `connect`, and so on), never the URL or
+the raw reqwest error. Messages are sent only for asks with
+`urgency = "high"` or an ask linked to an issue labelled `incident`, and only
+for the `created` and `expired` transitions. Decisions are the
+operator's own action and do not ping them again; revisions, comments and
+re-reads never send. Delivery is recorded in `approval_notifications` per
+`(ask_id, event_id)` before the request, so one transition produces at most one
+message even under a race, and a failed send is logged rather than retried.
+The per-user `approvals` notification preference is the opt-out: with it off,
+Gotify is silent for that operator while the in-app badge is unchanged.
+
+Every transition appends an `approval_events` row (`created`, `revised`,
+`comment`, `approved`, `declined`, `changes`, `info`, `withdrawn`, `expired`)
+with the actor kind and name. Screenshots reuse `issue_artifacts`: an
+attachment points at a screenshot artifact on the ask's issue, so retention and
+the authenticated download route are unchanged.
+
+A `maintenance` ask owns one proposed `maintenance_windows` row. The agent may
+move or edit it while it is `proposed`; approving the ask approves the window.
+`maintenance_freezes` holds change freezes. Overlaps between windows, and
+between a window and a freeze, are computed by the calendar and shown as a
+visual conflict only. They never block a proposal or a decision and there is no
+override note.
+
 ### Device auth (CLI/TUI)
 
 | Method | Path | Notes |
@@ -541,7 +677,7 @@ carries the change to connected clients.
 | `GET` | `/api/notifications` | `{ unread, notifications[] }`; `?unread=true` filters |
 | `POST` | `/api/notifications/{id}/read` | mark one read; `204` |
 | `POST` | `/api/notifications/read-all` | mark all read; `204` |
-| `GET`/`PUT` | `/api/notifications/prefs` | `{ assigned, mention, cycle, digest }` bools |
+| `GET`/`PUT` | `/api/notifications/prefs` | `{ assigned, mention, cycle, digest, approvals }` bools; `approvals` is the Gotify approval opt-out (default on) |
 
 Generated on: an issue assigned to you (not by you), an `@login` mention in a
 comment or description, a cycle you have assigned issues in starting/ending, and
@@ -589,6 +725,7 @@ after reconnecting to recover missed changes.
 | `sync.drift` | `bread.board.sync.drift` | `issue_id`, `key`, `field`, `breadboard_value`, `forgejo_value`, `winner` (`breadboard`/`forgejo`), `at` |
 | `notified` | `bread.board.notified` | `user_id` (clients filter by their own id) |
 | `review.updated` | `bread.board.review.updated` | `id`, `issue_id`, `key`, `reviewer`, `state`, `escalated` |
+| `approval.updated` | `bread.board.approval.updated` | `id`, `status` (refetch the inbox, counts and open ask) |
 
 ---
 

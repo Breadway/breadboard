@@ -29,7 +29,7 @@ import {
 export const api = new BreadboardClient();
 
 type AuthState = "loading" | "in" | "out" | "error";
-export type View = "board" | "backlog" | "roadmap" | "agents" | "chat" | "inbox" | "settings";
+export type View = "board" | "backlog" | "roadmap" | "approvals" | "agents" | "chat" | "inbox" | "settings";
 
 /** Multi-select filter facets. Facets combine with AND; values inside one
  *  facet combine with OR. An empty facet means "no constraint". */
@@ -179,6 +179,11 @@ class Store {
   notifications = $state<Notification[]>([]);
   unread = $state(0);
 
+  /** Approval asks the operator still has to act on, for the nav badge. */
+  approvalUnread = $state(0);
+  /** Bumped on every approval event so the open page can refetch. */
+  approvalTick = $state(0);
+
   agents = $state<AgentClaim[]>([]);
   /** Claim awaiting a handoff note before release. Set by releaseById when no
    *  note was supplied; the ReleaseHandoff dialog consumes it. */
@@ -189,6 +194,10 @@ class Store {
    *  with no claims still render, as idle sessions. */
   roster = $state<AgentRosterEntry[]>([]);
   agentLine = $state<string>("");
+  /** Why the last roster fetch failed, or null. Kept separately from the data
+   *  so the Agents page can show an error without discarding the last known
+   *  roster. BB-246. */
+  agentsError = $state<string | null>(null);
 
   // Bumped whenever a live event touches an issue, so the open issue panel
   // knows to refetch its comments and activity.
@@ -468,6 +477,7 @@ class Store {
     }
     this.auth = "in";
     await this.loadInbox();
+    void this.loadApprovalCounts();
     void this.initChatPushes();
     void this.loadAgents();
     if (!this.#clockTimer) {
@@ -589,8 +599,10 @@ class Store {
       this.agents = claims;
       this.agentLine = status.line;
       this.roster = roster;
-    } catch {
-      /* ignore */
+      this.agentsError = null;
+    } catch (e) {
+      // Keep the last known roster; the page renders the failure and Retry.
+      this.agentsError = errMsg(e);
     }
   }
 
@@ -725,6 +737,31 @@ class Store {
       return true;
     } catch (e) {
       this.flash(`Couldn't resume ${name}: ${errMsg(e)}`);
+      return false;
+    }
+  }
+
+  /** Pin keeps the row out of automatic roster maintenance; kill still works. */
+  async pinAgent(name: string): Promise<boolean> {
+    try {
+      const entry = await api.pinAgent(name);
+      this.roster = [...this.roster.filter((r) => r.agent_name !== entry.agent_name), entry];
+      this.info(`Pinned ${entry.agent_name}; roster cleanup skips it until unpinned`);
+      return true;
+    } catch (e) {
+      this.flash(`Couldn't pin ${name}: ${errMsg(e)}`);
+      return false;
+    }
+  }
+
+  async unpinAgent(name: string): Promise<boolean> {
+    try {
+      const entry = await api.unpinAgent(name);
+      this.roster = [...this.roster.filter((r) => r.agent_name !== entry.agent_name), entry];
+      this.info(`Unpinned ${entry.agent_name}; it can age out after the idle window`);
+      return true;
+    } catch (e) {
+      this.flash(`Couldn't unpin ${name}: ${errMsg(e)}`);
       return false;
     }
   }
@@ -926,6 +963,16 @@ class Store {
     }
   }
 
+  /** Refresh the approvals badge without opening the page. */
+  async loadApprovalCounts() {
+    try {
+      const counts = await api.approvalCounts();
+      this.approvalUnread = counts.needs;
+    } catch {
+      // The next approval event or reconnect retries.
+    }
+  }
+
   async loadSettings() {
     const [projects, repos, cycles] = await Promise.all([
       api.listProjects(),
@@ -1020,6 +1067,10 @@ class Store {
       }
       case "review.updated":
         this.reviewTick++;
+        break;
+      case "approval.updated":
+        this.approvalTick++;
+        void this.loadApprovalCounts();
         break;
       case "chat.message":
         this.chatRoom = ev.room_id;

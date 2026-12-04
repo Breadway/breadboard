@@ -17,12 +17,23 @@
     "test:agents-ux": "node tests/agents-ux.browser.mjs",
     "test:agents-stale": "node tests/agents-stale.static.mjs",
     "test:agents-stale-filter": "node tests/agents-stale-filter.browser.mjs",
+    "test:agents-pinned": "node tests/agents-pinned.static.mjs",
+    "test:agents-pinned-ui": "node tests/agents-pinned.browser.mjs",
     "test:chat-dm": "node tests/chat-dm.browser.mjs",
     "test:chat-followups": "node tests/chat-followups.browser.mjs",
     "test:web-a11y": "node tests/web-a11y.browser.mjs",
     "preview": "vite preview",
     "check": "svelte-check --tsconfig ./tsconfig.json",
-    "test:markdown": "node tests/markdown.static.mjs"
+    "test:markdown": "node tests/markdown.static.mjs",
+    "test:approvals": "node tests/approvals.browser.mjs",
+    "test:title-wrap": "node tests/title-wrap.static.mjs",
+    "test:drawer-title": "node tests/issue-drawer-title.browser.mjs",
+    "test:chat-composer": "node tests/chat-composer.browser.mjs",
+    "test:agent-dialog-focus": "node tests/agent-dialog-focus.browser.mjs",
+    "test:agent-filters-narrow": "node tests/agent-filters-narrow.browser.mjs",
+    "test:agents-error": "node tests/agents-error.browser.mjs",
+    "test:review-outcome": "node tests/review-outcome.browser.mjs",
+    "test:activity-truncate": "node tests/activity-truncate.browser.mjs"
   },
   "license": "MIT",
   "dependencies": {
@@ -31,12 +42,13 @@
     "@fontsource/instrument-sans": "^5.3.0",
     "@fontsource/jetbrains-mono": "^5.3.0",
     "dompurify": "^3.4.14",
-    "marked": "^18.0.11"
+    "marked": "^18.0.11",
+    "mermaid": "^11.17.2"
   },
   "devDependencies": {
-    "playwright": "^1.55.0",
     "@sveltejs/vite-plugin-svelte": "^5.0.0",
     "@tsconfig/svelte": "^5.0.4",
+    "playwright": "^1.55.0",
     "svelte": "^5.19.0",
     "svelte-check": "^4.1.0",
     "typescript": "^5.7.0",

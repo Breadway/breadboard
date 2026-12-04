@@ -1814,6 +1814,7 @@ pub async fn agent_roster(
             &app.db,
             &app.config.claim_limits(),
             app.config.agents.prune_after_hours,
+            app.config.agents.ephemeral_prune_after_hours,
         )
         .await?,
     ))
@@ -1873,6 +1874,29 @@ pub async fn resume_agent(
         app.bus.publish(event.clone());
         notify::emit_bread(&app, &event);
     }
+    Ok(Json(entry))
+}
+
+/// Pin a known agent so automatic roster maintenance never removes its row.
+/// Claims, chat and heartbeats keep working; kill is still explicit.
+pub async fn pin_agent(
+    State(app): State<AppState>,
+    user: AuthUser,
+    Path(name): Path<String>,
+) -> AppResult<Json<breadboard_core::dto::AgentRosterEntry>> {
+    let (entry, _changed) =
+        store::pin_agent(&app.db, user.0.id, &name, &app.config.claim_limits()).await?;
+    Ok(Json(entry))
+}
+
+/// Unpin an agent so the next maintenance pass may remove it once it is idle.
+pub async fn unpin_agent(
+    State(app): State<AppState>,
+    user: AuthUser,
+    Path(name): Path<String>,
+) -> AppResult<Json<breadboard_core::dto::AgentRosterEntry>> {
+    let (entry, _changed) =
+        store::unpin_agent(&app.db, user.0.id, &name, &app.config.claim_limits()).await?;
     Ok(Json(entry))
 }
 

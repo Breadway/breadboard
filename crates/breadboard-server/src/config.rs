@@ -35,17 +35,75 @@ pub struct Config {
     pub usage: UsageConfig,
     pub claims: ClaimBudgetConfig,
     pub agents: AgentRosterConfig,
+    pub approvals: ApprovalConfig,
 }
 
-/// Agent roster lifecycle. Rows nobody is using are pruned by a daily
+/// Approval decisions are the operator's. An empty `operators` list means any
+/// authenticated human may decide; listing logins pins the decision to those
+/// accounts and refuses every other human as well as any request that
+/// presents an agent identity.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct ApprovalConfig {
+    pub operators: Vec<String>,
+    pub notifications: ApprovalNotificationConfig,
+}
+
+/// Gotify delivery for approval asks. Off unless `enabled` is true and both a
+/// url and token are set. The token is the Gotify application token from this
+/// config block; the server never reads the infra notification token.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct ApprovalNotificationConfig {
+    pub enabled: bool,
+    /// Base Gotify URL, e.g. `http://127.0.0.1:7601`.
+    pub url: String,
+    /// Gotify application token used to post messages.
+    pub token: String,
+    /// App name shown in the message title. Defaults to `breadboard`.
+    pub app: String,
+}
+
+impl Default for ApprovalNotificationConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            url: String::new(),
+            token: String::new(),
+            app: "breadboard".into(),
+        }
+    }
+}
+
+impl ApprovalNotificationConfig {
+    /// Whether this config can deliver a message at all.
+    pub fn usable(&self) -> bool {
+        self.enabled && !self.url.trim().is_empty() && !self.token.trim().is_empty()
+    }
+}
+
+/// Agent roster lifecycle. Rows nobody is using are pruned by a periodic
 /// maintenance pass, after a stale-claim pass has released claims that would
 /// otherwise pin them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct AgentRosterConfig {
-    /// Hours without a heartbeat before a claimless, chatless, review-free
-    /// agent row is considered abandoned. `0` disables pruning. Default 24.
+    /// Minutes between periodic maintenance passes, each of which reaps stale
+    /// claims and then prunes abandoned rows. `0` disables the periodic pass
+    /// but keeps the pass that runs once at startup. Default 60.
+    pub maintenance_interval_mins: u64,
+    /// Hours without a heartbeat before a session-bound agent row is
+    /// considered abandoned. Rows that carry a `session_id` use this window so
+    /// subagent history and parent links survive a day. The row must also be
+    /// unpaused and unpinned; a pin only guards this automatic pass, so kill
+    /// still removes it. `0` disables pruning of session-bound rows. Default 24.
     pub prune_after_hours: u64,
+    /// Hours without a heartbeat before a sessionless agent row is removed.
+    /// A sessionless row is a one-shot identity with no history: it applies
+    /// only when the row also has no claims, no chat membership or DM, no open
+    /// review as reviewer, and is not paused or pinned. `0` disables removal of
+    /// sessionless rows. Default 2.
+    pub ephemeral_prune_after_hours: u64,
     /// Hours without a claim heartbeat before roster maintenance releases it,
     /// so a dead MCP process cannot pin its agent row forever. A claim survives
     /// only when its own `session_id` matches a live session for that agent
@@ -319,6 +377,7 @@ impl Default for Config {
             usage: UsageConfig::default(),
             claims: ClaimBudgetConfig::default(),
             agents: AgentRosterConfig::default(),
+            approvals: ApprovalConfig::default(),
         }
     }
 }
@@ -421,7 +480,9 @@ impl Default for ClaimBudgetConfig {
 impl Default for AgentRosterConfig {
     fn default() -> Self {
         Self {
+            maintenance_interval_mins: 60,
             prune_after_hours: 24,
+            ephemeral_prune_after_hours: 2,
             claim_reap_after_hours: 72,
         }
     }
@@ -553,6 +614,28 @@ impl Config {
         if let Ok(v) = std::env::var("BREADBOARD_USAGE_PROVIDERS_TOML") {
             self.usage.merge_provider_toml(&v)?;
         }
+        if let Ok(v) = std::env::var("BREADBOARD_APPROVALS_NOTIFICATIONS_ENABLED") {
+            self.approvals.notifications.enabled = matches!(v.as_str(), "1" | "true" | "yes");
+        }
+        if let Ok(v) = std::env::var("BREADBOARD_APPROVALS_NOTIFICATIONS_URL") {
+            self.approvals.notifications.url = v;
+        }
+        if let Ok(v) = std::env::var("BREADBOARD_APPROVALS_NOTIFICATIONS_TOKEN") {
+            self.approvals.notifications.token = v;
+        }
+        if let Ok(v) = std::env::var("BREADBOARD_APPROVALS_NOTIFICATIONS_APP") {
+            if !v.trim().is_empty() {
+                self.approvals.notifications.app = v;
+            }
+        }
+        if let Ok(v) = std::env::var("BREADBOARD_APPROVALS_OPERATORS") {
+            self.approvals.operators = v
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect();
+        }
         if let Ok(v) = std::env::var("BREADBOARD_CLAIMS_MAX_EXCLUSIVE_PER_AGENT") {
             if let Ok(n) = v.parse::<i64>() {
                 self.claims.max_exclusive_per_agent = n.max(1);
@@ -563,9 +646,19 @@ impl Config {
                 self.claims.max_exclusive_per_orchestrator = n.max(1);
             }
         }
+        if let Ok(v) = std::env::var("BREADBOARD_AGENTS_MAINTENANCE_INTERVAL_MINS") {
+            if let Ok(n) = v.parse::<u64>() {
+                self.agents.maintenance_interval_mins = n;
+            }
+        }
         if let Ok(v) = std::env::var("BREADBOARD_AGENTS_PRUNE_AFTER_HOURS") {
             if let Ok(n) = v.parse::<u64>() {
                 self.agents.prune_after_hours = n;
+            }
+        }
+        if let Ok(v) = std::env::var("BREADBOARD_AGENTS_EPHEMERAL_PRUNE_AFTER_HOURS") {
+            if let Ok(n) = v.parse::<u64>() {
+                self.agents.ephemeral_prune_after_hours = n;
             }
         }
         if let Ok(v) = std::env::var("BREADBOARD_AGENTS_CLAIM_REAP_AFTER_HOURS") {

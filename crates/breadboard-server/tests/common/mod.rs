@@ -3,6 +3,7 @@
 #![allow(dead_code)] // each test binary uses a different subset
 
 use std::net::SocketAddr;
+use std::sync::{Mutex, OnceLock};
 
 use breadboard_server::{
     auth::sha256_hex, config::Config, config::ForgejoConfig, config::UsageConfig, db, http, store,
@@ -26,6 +27,58 @@ pub async fn spawn() -> TestApp {
     spawn_configured(|_| {}).await
 }
 
+/// Server logs captured by the test subscriber. Tests that must prove a secret
+/// never reaches the log read this buffer.
+static LOGS: OnceLock<Mutex<String>> = OnceLock::new();
+
+/// Serialises tests that clear and assert on the shared log buffer. Acquire it
+/// before clearing and hold it until the assertion; otherwise two security
+/// tests can wipe each other's line.
+pub static LOG_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+struct LogBuffer;
+
+impl LogBuffer {
+    fn buffer() -> &'static Mutex<String> {
+        LOGS.get_or_init(|| Mutex::new(String::new()))
+    }
+}
+
+impl std::io::Write for LogBuffer {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self::LogBuffer::buffer()
+            .lock()
+            .expect("log buffer lock")
+            .push_str(&String::from_utf8_lossy(buf));
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuffer {
+    type Writer = LogBuffer;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        LogBuffer
+    }
+}
+
+pub fn log_text() -> String {
+    LogBuffer::buffer().lock().expect("log buffer lock").clone()
+}
+
+pub fn clear_logs() {
+    LogBuffer::buffer().lock().expect("log buffer lock").clear();
+}
+
+/// Spawn with a caller-prepared config, e.g. a pinned approvals operator list.
+pub async fn spawn_with_config(mutate: impl FnOnce(&mut Config)) -> TestApp {
+    spawn_full_with(None, None, |_| {}, mutate).await
+}
+
 pub async fn spawn_with_forgejo(fake: Option<(String, String)>) -> TestApp {
     spawn_full(fake, None, |_| {}).await
 }
@@ -42,7 +95,7 @@ pub async fn spawn_with_usage(mutate: impl FnOnce(&mut UsageConfig)) -> TestApp 
 
 /// Spawn with a config mutator, for tests that need provider credentials.
 pub async fn spawn_configured(configure: impl FnOnce(&mut Config)) -> TestApp {
-    spawn_full_configured(None, None, |_| {}, configure).await
+    spawn_full_with(None, None, |_| {}, configure).await
 }
 
 async fn spawn_full(
@@ -50,15 +103,20 @@ async fn spawn_full(
     claim_limits: Option<(i64, i64)>,
     usage: impl FnOnce(&mut UsageConfig),
 ) -> TestApp {
-    spawn_full_configured(fake, claim_limits, usage, |_| {}).await
+    spawn_full_with(fake, claim_limits, usage, |_| {}).await
 }
 
-async fn spawn_full_configured(
+async fn spawn_full_with(
     fake: Option<(String, String)>,
     claim_limits: Option<(i64, i64)>,
     usage: impl FnOnce(&mut UsageConfig),
-    configure: impl FnOnce(&mut Config),
+    config_mutate: impl FnOnce(&mut Config),
 ) -> TestApp {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::new("breadboard_server=warn"))
+        .with_writer(LogBuffer)
+        .with_ansi(false)
+        .try_init();
     let tmp = tempfile::tempdir().unwrap();
     let mut config = Config {
         database_path: tmp.path().join("test.db"),
@@ -80,7 +138,7 @@ async fn spawn_full_configured(
         config.claims.max_exclusive_per_orchestrator = per_orchestrator;
     }
     usage(&mut config.usage);
-    configure(&mut config);
+    config_mutate(&mut config);
 
     let db = db::connect(&config.database_url()).await.unwrap();
     store::ensure_seed(&db).await.unwrap();

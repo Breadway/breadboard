@@ -2625,6 +2625,13 @@ pub struct NotificationPrefs {
     pub mention: bool,
     pub cycle: bool,
     pub digest: bool,
+    /// Receive Gotify pings for urgent and incident approval asks.
+    #[serde(default = "default_true")]
+    pub approvals: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for NotificationPrefs {
@@ -2634,23 +2641,26 @@ impl Default for NotificationPrefs {
             mention: true,
             cycle: true,
             digest: false,
+            approvals: true,
         }
     }
 }
 
 pub async fn get_prefs(db: &SqlitePool, user_id: i64) -> AppResult<NotificationPrefs> {
-    let row: Option<(i64, i64, i64, i64)> = sqlx::query_as(
-        "SELECT assigned, mention, cycle, digest FROM notification_prefs WHERE user_id = ?1",
+    let row: Option<(i64, i64, i64, i64, i64)> = sqlx::query_as(
+        "SELECT assigned, mention, cycle, digest, approvals
+           FROM notification_prefs WHERE user_id = ?1",
     )
     .bind(user_id)
     .fetch_optional(db)
     .await?;
     Ok(match row {
-        Some((a, m, c, d)) => NotificationPrefs {
+        Some((a, m, c, d, ap)) => NotificationPrefs {
             assigned: a != 0,
             mention: m != 0,
             cycle: c != 0,
             digest: d != 0,
+            approvals: ap != 0,
         },
         None => NotificationPrefs::default(),
     })
@@ -2662,17 +2672,19 @@ pub async fn set_prefs(
     p: NotificationPrefs,
 ) -> AppResult<NotificationPrefs> {
     sqlx::query(
-        "INSERT INTO notification_prefs (user_id, assigned, mention, cycle, digest)
-         VALUES (?1, ?2, ?3, ?4, ?5)
+        "INSERT INTO notification_prefs (user_id, assigned, mention, cycle, digest, approvals)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
          ON CONFLICT(user_id) DO UPDATE SET
             assigned = excluded.assigned, mention = excluded.mention,
-            cycle = excluded.cycle, digest = excluded.digest",
+            cycle = excluded.cycle, digest = excluded.digest,
+            approvals = excluded.approvals",
     )
     .bind(user_id)
     .bind(p.assigned as i64)
     .bind(p.mention as i64)
     .bind(p.cycle as i64)
     .bind(p.digest as i64)
+    .bind(p.approvals as i64)
     .execute(db)
     .await?;
     Ok(p)
@@ -3648,6 +3660,10 @@ struct AgentSessionRow {
     paused_by: Option<i64>,
     paused_by_login: Option<String>,
     paused_at: Option<String>,
+    pinned: i64,
+    pinned_by: Option<i64>,
+    pinned_by_login: Option<String>,
+    pinned_at: Option<String>,
 }
 
 #[derive(FromRow)]
@@ -3669,13 +3685,15 @@ struct AgentHiddenRow {
 const AGENT_SESSION_COLS: &str =
     "s.agent_name, s.session_id, s.session_title, s.parent_session_id, s.parent_agent_name, \
     s.host, s.pid, s.note, s.user_id, u.login AS login, s.first_seen, s.last_seen, s.paused, \
-    s.paused_by, p.login AS paused_by_login, s.paused_at";
+    s.paused_by, p.login AS paused_by_login, s.paused_at, s.pinned, s.pinned_by, \
+    pb.login AS pinned_by_login, s.pinned_at";
 
 fn agent_session_join() -> String {
     format!(
         "SELECT {AGENT_SESSION_COLS} FROM agent_sessions s \
          LEFT JOIN users u ON u.id = s.user_id \
-         LEFT JOIN users p ON p.id = s.paused_by"
+         LEFT JOIN users p ON p.id = s.paused_by \
+         LEFT JOIN users pb ON pb.id = s.pinned_by"
     )
 }
 
@@ -3707,6 +3725,10 @@ fn empty_roster_entry(name: &str) -> AgentRosterEntry {
         paused_by: None,
         paused_by_login: None,
         paused_at: None,
+        pinned: false,
+        pinned_by: None,
+        pinned_by_login: None,
+        pinned_at: None,
         hidden: false,
         hidden_by: None,
         hidden_by_login: None,
@@ -4361,6 +4383,111 @@ pub async fn resume_agent(
     Ok((entry, changed))
 }
 
+/// Pin a known name so automatic roster maintenance never removes the row.
+/// Claims, chat, heartbeats and rename keep working; kill is still explicit.
+/// A claim-only or profile-only name gets a session row so the pin has
+/// somewhere to live, exactly like pause. Idempotent; returns whether the call
+/// changed anything.
+pub async fn pin_agent(
+    db: &SqlitePool,
+    user_id: i64,
+    raw_name: &str,
+    limits: &ClaimLimits,
+) -> AppResult<(AgentRosterEntry, bool)> {
+    let name = names::normalize(raw_name);
+    validate_agent_name(&name)?;
+    let known = known_agent_names(db).await?;
+    if !known.contains(&name) {
+        return Err(AppError::NotFound);
+    }
+
+    let ts = now_rfc3339();
+    upsert_agent_session(
+        db, user_id, &name, None, None, None, None, None, None, None, &ts,
+    )
+    .await?;
+    let was_pinned: Option<i64> =
+        sqlx::query_scalar("SELECT pinned FROM agent_sessions WHERE agent_name = ?1")
+            .bind(&name)
+            .fetch_optional(db)
+            .await?;
+    let changed = was_pinned != Some(1);
+    if changed {
+        sqlx::query(
+            "UPDATE agent_sessions
+                SET pinned = 1, pinned_by = ?2, pinned_at = ?3
+              WHERE agent_name = ?1",
+        )
+        .bind(&name)
+        .bind(user_id)
+        .bind(&ts)
+        .execute(db)
+        .await?;
+        crate::agent_events::record_best_effort(
+            db,
+            crate::agent_events::AgentEventInsert::new(
+                &name,
+                breadboard_core::AgentEventKind::StateChange,
+            )
+            .summary("Pinned")
+            .actor(Some(user_id)),
+        )
+        .await;
+    }
+
+    let entry = roster_entry(db, &name, limits)
+        .await?
+        .ok_or(AppError::NotFound)?;
+    Ok((entry, changed))
+}
+
+/// Clear a pin so the row can age out through the next maintenance pass.
+/// Idempotent; unknown names are a 404.
+pub async fn unpin_agent(
+    db: &SqlitePool,
+    user_id: i64,
+    raw_name: &str,
+    limits: &ClaimLimits,
+) -> AppResult<(AgentRosterEntry, bool)> {
+    let name = names::normalize(raw_name);
+    validate_agent_name(&name)?;
+    let known = known_agent_names(db).await?;
+    if !known.contains(&name) {
+        return Err(AppError::NotFound);
+    }
+
+    let was_pinned: Option<i64> =
+        sqlx::query_scalar("SELECT pinned FROM agent_sessions WHERE agent_name = ?1")
+            .bind(&name)
+            .fetch_optional(db)
+            .await?;
+    let changed = was_pinned == Some(1);
+    if changed {
+        sqlx::query(
+            "UPDATE agent_sessions
+                SET pinned = 0, pinned_by = NULL, pinned_at = NULL
+              WHERE agent_name = ?1",
+        )
+        .bind(&name)
+        .execute(db)
+        .await?;
+        crate::agent_events::record_best_effort(
+            db,
+            crate::agent_events::AgentEventInsert::new(
+                &name,
+                breadboard_core::AgentEventKind::StateChange,
+            )
+            .summary("Unpinned")
+            .actor(Some(user_id)),
+        )
+        .await;
+    }
+    let entry = roster_entry(db, &name, limits)
+        .await?
+        .ok_or(AppError::NotFound)?;
+    Ok((entry, changed))
+}
+
 /// Hide a known agent name from the default Agents view. Idempotent; claims
 /// and chat identity are deliberately untouched.
 pub async fn hide_agent(
@@ -4800,22 +4927,35 @@ pub async fn set_agent_orchestrator(
 /// configured window.
 pub const AGENT_ABANDONED_AFTER_HOURS: u64 = 24;
 
+/// Default short window for sessionless rows, mirroring
+/// `agents.ephemeral_prune_after_hours`.
+pub const AGENT_EPHEMERAL_AFTER_HOURS: u64 = 2;
+
 /// The union of sessions, profiles and claims, deduplicated by lowercased
 /// agent name. This is what the Agents page renders.
 pub async fn agent_roster(
     db: &SqlitePool,
     limits: &ClaimLimits,
 ) -> AppResult<Vec<AgentRosterEntry>> {
-    agent_roster_with_window(db, limits, AGENT_ABANDONED_AFTER_HOURS).await
+    agent_roster_with_window(
+        db,
+        limits,
+        AGENT_ABANDONED_AFTER_HOURS,
+        AGENT_EPHEMERAL_AFTER_HOURS,
+    )
+    .await
 }
 
-/// Roster with the abandoned flag computed against the configured window.
+/// Roster with the abandoned flag computed against the configured windows.
 /// The same predicate as the maintenance pass: no claims, no chat membership
-/// or DM, no open review request, not paused, and a stale heartbeat.
+/// or DM, no open review request, not paused, and a stale heartbeat. Rows with
+/// no OpenCode session use the short ephemeral window; session-bound rows use
+/// the long one.
 pub async fn agent_roster_with_window(
     db: &SqlitePool,
     limits: &ClaimLimits,
     prune_after_hours: u64,
+    ephemeral_prune_after_hours: u64,
 ) -> AppResult<Vec<AgentRosterEntry>> {
     let claims = list_claims(db).await?;
     let usage = claim_usage(db).await?;
@@ -4924,6 +5064,10 @@ pub async fn agent_roster_with_window(
         entry.paused_by = session.paused_by;
         entry.paused_by_login = session.paused_by_login.clone();
         entry.paused_at = session.paused_at.as_deref().map(parse_ts);
+        entry.pinned = session.pinned != 0;
+        entry.pinned_by = session.pinned_by;
+        entry.pinned_by_login = session.pinned_by_login.clone();
+        entry.pinned_at = session.pinned_at.as_deref().map(parse_ts);
         if entry.user_id.is_none() {
             entry.user_id = session.user_id;
             entry.login = session.login.clone();
@@ -4962,10 +5106,13 @@ pub async fn agent_roster_with_window(
             entry.abandoned = crate::agent_prune::is_abandoned(
                 entry.claim_count,
                 entry.paused,
+                entry.pinned,
                 has_chat,
                 has_review,
+                entry.session_id.is_none(),
                 entry.last_seen,
                 prune_after_hours,
+                ephemeral_prune_after_hours,
                 now,
             );
             if entry.abandoned {
@@ -4973,13 +5120,17 @@ pub async fn agent_roster_with_window(
                     .last_seen
                     .map(|at| (now - at).num_hours().max(0))
                     .unwrap_or(0);
-                entry.abandoned_reason = Some(format!(
-                    "no claims, chat or reviews; idle {idle_hours}h{}",
-                    if entry.session_id.is_none() {
-                        " (sessionless)"
+                let sessionless_note = if entry.session_id.is_none() {
+                    if ephemeral_prune_after_hours > 0 {
+                        " (ephemeral sessionless)"
                     } else {
-                        ""
+                        " (sessionless)"
                     }
+                } else {
+                    ""
+                };
+                entry.abandoned_reason = Some(format!(
+                    "no claims, chat or reviews; idle {idle_hours}h{sessionless_note}"
                 ));
             }
             // Budget visibility: per-agent usage is `exclusive_count`, and the
