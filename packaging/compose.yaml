@@ -78,7 +78,7 @@ services:
       # and takes a read lock plus periodic checkpoints, so :ro will not work.
       - breadboard-data:/var/lib/breadboard
       - ${BREADBOARD_BACKUP_DIR:-./backups}:/var/backups/breadboard
-      - ./packaging/litestream.yml:/etc/litestream.yml:ro
+      - ./litestream.yml:/etc/litestream.yml:ro
     depends_on:
       - breadboard
 
