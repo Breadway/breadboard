@@ -141,7 +141,7 @@
 
   <div class="sh">Projects</div>
   <div class="projects">
-    {#each projects as p (p.id)}
+    {#each projects.filter((p) => !p.archived) as p (p.id)}
       <button class="nav" class:on={store.isFiltered("projects", p.key)} onclick={() => pickProject(p.key)} title={p.forgejo_repo ?? "Planning project, not synced"}>
         <span class="pj" style="background:{projectColor(p.key)}">{p.key[0]}</span>
         <span class="nm">{p.name}</span>

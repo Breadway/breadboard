@@ -124,6 +124,8 @@ export interface Toast {
 interface MatchCtx {
   projectKeys: Set<string>;
   projectKeyById: Map<number, string>;
+  /** Archived projects leave the board unless one is named explicitly. */
+  archivedProjectIds: Set<number>;
   /** Cycle constraint; empty when the caller ignores cycles. */
   cycles: Set<number>;
   /** Number of cycles in the real filter, for the closed-cycle archive rule. */
@@ -314,6 +316,9 @@ class Store {
     return {
       projectKeys: new Set(f.projects),
       projectKeyById: new Map(this.projects.map((p) => [p.id, p.key] as const)),
+      archivedProjectIds: new Set(
+        this.projects.filter((p) => p.archived).map((p) => p.id),
+      ),
       cycles: ignoreCycles ? new Set<number>() : new Set(f.cycles),
       filterCycleCount: f.cycles.length,
       closedCycles: new Set(this.cycles.filter((c) => c.closed).map((c) => c.id)),
@@ -344,6 +349,9 @@ class Store {
     // still there if you explicitly pick that cycle from the filter.
     if (c.filterCycleCount === 0 && i.status === "done" && i.cycle_id != null && c.closedCycles.has(i.cycle_id)) return false;
     if (c.projectKeys.size && !c.projectKeys.has(c.projectKeyById.get(i.project_id) ?? "?")) return false;
+    // An archived project leaves the board. Naming it in the project filter
+    // still shows its history, which is how you inspect it before unarchiving.
+    if (!c.projectKeys.size && c.archivedProjectIds.has(i.project_id)) return false;
     if (c.cycles.size && (i.cycle_id == null || !c.cycles.has(i.cycle_id))) return false;
     if (c.epics.size && (i.epic_id == null || !c.epics.has(i.epic_id))) return false;
     if (c.statuses.size && !c.statuses.has(i.status)) return false;

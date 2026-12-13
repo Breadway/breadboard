@@ -359,7 +359,7 @@
   }
   function who(a: ActivityEntry) {
     if (a.actor) return a.actor;
-    if (a.field === "created" && issue?.reporter_id === store.me?.id) return store.me.login;
+    if (a.field === "created" && issue?.reporter_id === store.me?.id) return store.me?.login ?? "Unknown user";
     if (a.source === "breadboard") return "Unknown user";
     return `${providerName(issue?.provider)} sync`;
   }
