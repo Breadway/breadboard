@@ -333,3 +333,166 @@ async fn token_binding_follows_a_rename_by_the_holding_session() {
     let (status, _) = claim(&c, &base, &agent, &key_two, "bound-agent", "ses_bound").await;
     assert_eq!(status, 403, "old identity no longer passes");
 }
+
+/// Artifact uploads record a presented uploader identity (BB-277 rework):
+/// both the multipart route and the base64 route the MCP attach tools use
+/// must refuse a bound credential presenting a foreign name, refuse a bound
+/// credential omitting the name, and refuse any presented name from a
+/// credential with no bound identity, persisting no artifact row on refusal.
+/// Human attribution uploads keep working unchanged.
+#[tokio::test]
+async fn artifact_uploads_are_bound_to_the_minted_identity() {
+    let app = tu::spawn().await;
+    let c = reqwest::Client::new();
+    let base = format!("http://{}", app.addr);
+    let human = format!("Bearer {}", app.token);
+    ensure_project(&c, &base, &human).await;
+    register(&c, &base, &human, "bound-agent", "ses_bound").await;
+    register(&c, &base, &human, "other-agent", "ses_other").await;
+    let key = create_issue(&c, &base, &human, "artifact evidence").await;
+    let agent = install_agent_token(&app, "artifact-token-value", Some("bound-agent")).await;
+    let unnamed = install_agent_token(&app, "artifact-unnamed-value", None).await;
+
+    let artifact_count = |app: &tu::TestApp, key: String| {
+        let db = app.db.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM issue_artifacts ia
+                   JOIN issues i ON i.id = ia.issue_id WHERE i.key = ?1",
+            )
+            .bind(key)
+            .fetch_one(&db)
+            .await
+            .unwrap()
+        }
+    };
+    assert_eq!(artifact_count(&app, key.clone()).await, 0);
+
+    // Base64 route: foreign presenter refused, nothing persisted.
+    let res = c
+        .post(format!("{base}/api/issues/{key}/artifacts/base64"))
+        .header("authorization", &agent)
+        .json(&json!({
+            "filename": "note.txt",
+            "mime": "text/plain",
+            "kind": "other",
+            "data_base64": "aGVsbG8gYXJ0aWZhY3Q=",
+            "agent_name": "other-agent",
+            "session_id": "ses_other",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 403, "foreign base64 uploader refused");
+    assert_eq!(artifact_count(&app, key.clone()).await, 0, "no row persisted");
+
+    // Base64 route: bound presenter uploads under its own name.
+    let res = c
+        .post(format!("{base}/api/issues/{key}/artifacts/base64"))
+        .header("authorization", &agent)
+        .json(&json!({
+            "filename": "note.txt",
+            "mime": "text/plain",
+            "kind": "other",
+            "data_base64": "aGVsbG8gYXJ0aWZhY3Q=",
+            "agent_name": "bound-agent",
+            "session_id": "ses_bound",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 201, "bound base64 upload");
+    let created: Value = res.json().await.unwrap();
+    assert_eq!(created["uploader_agent"], "bound-agent");
+    assert_eq!(artifact_count(&app, key.clone()).await, 1);
+
+    // Base64 route: bound credential omitting the name fails closed here,
+    // because the upload itself is the identity assertion.
+    let res = c
+        .post(format!("{base}/api/issues/{key}/artifacts/base64"))
+        .header("authorization", &agent)
+        .json(&json!({
+            "filename": "note.txt",
+            "mime": "text/plain",
+            "kind": "other",
+            "data_base64": "aGVsbG8gYXJ0aWZhY3Q=",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 403, "bound credential omitting agent_name refused");
+    assert_eq!(artifact_count(&app, key.clone()).await, 1, "no row persisted");
+
+    // Base64 route: a credential with no bound identity may not present
+    // any agent name.
+    let res = c
+        .post(format!("{base}/api/issues/{key}/artifacts/base64"))
+        .header("authorization", &unnamed)
+        .json(&json!({
+            "filename": "note.txt",
+            "mime": "text/plain",
+            "kind": "other",
+            "data_base64": "aGVsbG8gYXJ0aWZhY3Q=",
+            "agent_name": "bound-agent",
+            "session_id": "ses_bound",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 403, "unnamed credential presenting a name refused");
+    assert_eq!(artifact_count(&app, key.clone()).await, 1, "no row persisted");
+
+    // Base64 route: human attribution is preserved unchanged.
+    let res = c
+        .post(format!("{base}/api/issues/{key}/artifacts/base64"))
+        .header("authorization", &human)
+        .json(&json!({
+            "filename": "note.txt",
+            "mime": "text/plain",
+            "kind": "other",
+            "data_base64": "aGVsbG8gYXJ0aWZhY3Q=",
+            "agent_name": "other-agent",
+            "session_id": "ses_other",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 201, "human attribution upload");
+    let created: Value = res.json().await.unwrap();
+    assert_eq!(created["uploader_agent"], "other-agent");
+    assert_eq!(artifact_count(&app, key.clone()).await, 2);
+
+    // Multipart route: same enforcement through the shared resolution.
+    let multipart = |boundary: &str, agent_name: &str, session_id: &str| {
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"kind\"\r\n\r\ndiff\r\n\
+             --{boundary}\r\nContent-Disposition: form-data; name=\"agent_name\"\r\n\r\n{agent_name}\r\n\
+             --{boundary}\r\nContent-Disposition: form-data; name=\"session_id\"\r\n\r\n{session_id}\r\n\
+             --{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"change.patch\"\r\nContent-Type: text/x-diff\r\n\r\n--- a\n+++ b\n\
+             \r\n--{boundary}--\r\n"
+        )
+    };
+    let res = c
+        .post(format!("{base}/api/issues/{key}/artifacts"))
+        .header("authorization", &agent)
+        .header("content-type", "multipart/form-data; boundary=----bb277a")
+        .body(multipart("----bb277a", "other-agent", "ses_other"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 403, "foreign multipart uploader refused");
+    assert_eq!(artifact_count(&app, key.clone()).await, 2, "no row persisted");
+
+    let res = c
+        .post(format!("{base}/api/issues/{key}/artifacts"))
+        .header("authorization", &agent)
+        .header("content-type", "multipart/form-data; boundary=----bb277b")
+        .body(multipart("----bb277b", "bound-agent", "ses_bound"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 201, "bound multipart upload");
+    let created: Value = res.json().await.unwrap();
+    assert_eq!(created["uploader_agent"], "bound-agent");
+    assert_eq!(artifact_count(&app, key.clone()).await, 3);
+}

@@ -473,7 +473,7 @@ type CountRow = (Option<i64>, i64, Option<i64>, Option<i64>, Option<i64>, Option
 #[allow(clippy::too_many_arguments)]
 async fn store_and_link_attachments(
     app: &AppState,
-    user: &AuthUser,
+    user: &AuthContext,
     ask_id: i64,
     issue: Option<&Issue>,
     agent_name: &str,
@@ -1338,12 +1338,12 @@ pub async fn mark_read(db: &SqlitePool, ask_id: i64, user_id: i64) -> AppResult<
 
 pub async fn create_ask(
     app: &AppState,
-    user: &User,
+    user: &AuthContext,
     new: &NewApprovalAsk,
 ) -> AppResult<ApprovalAsk> {
     new.validate().map_err(AppError::bad_request)?;
     let (agent_name, session_id) =
-        resolve_agent(app, user, &new.agent_name, new.session_id.as_deref()).await?;
+        resolve_agent(app, &user.user, &new.agent_name, new.session_id.as_deref()).await?;
 
     let issue = match new.issue.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(key) => Some(store::get_issue_by_key(&app.db, key).await?),
@@ -1456,7 +1456,7 @@ pub async fn create_ask(
     if !new.attachments.is_empty() {
         let linked = store_and_link_attachments(
             app,
-            &AuthUser(user.clone()),
+            user,
             ask_id,
             issue.as_ref(),
             &agent_name,
@@ -1486,14 +1486,14 @@ pub async fn create_ask(
 
 pub async fn revise_ask(
     app: &AppState,
-    user: &User,
+    user: &AuthContext,
     id: i64,
     revision: &ApprovalRevision,
 ) -> AppResult<ApprovalAsk> {
     revision.validate().map_err(AppError::bad_request)?;
     let current = get_ask(app, id, None, None).await?;
     let (agent_name, session_id) =
-        resolve_agent(app, user, &revision.agent_name, revision.session_id.as_deref()).await?;
+        resolve_agent(app, &user.user, &revision.agent_name, revision.session_id.as_deref()).await?;
     if !agent_matches(&current.agent_name, &agent_name) {
         return Err(AppError::forbidden_msg(
             "only the agent that opened this ask can revise it",
@@ -1644,7 +1644,7 @@ pub async fn revise_ask(
         };
         store_and_link_attachments(
             app,
-            &AuthUser(user.clone()),
+            user,
             id,
             issue.as_ref(),
             &agent_name,
@@ -2196,7 +2196,7 @@ pub async fn create(
     Json(body): Json<NewApprovalAsk>,
 ) -> AppResult<(StatusCode, Json<ApprovalAsk>)> {
     user.require_presented_agent_name(Some(&body.agent_name))?;
-    let ask = create_ask(&app, &user.user, &body).await?;
+    let ask = create_ask(&app, &user, &body).await?;
     Ok((StatusCode::CREATED, Json(ask)))
 }
 
@@ -2207,7 +2207,7 @@ pub async fn revise(
     Json(body): Json<ApprovalRevision>,
 ) -> AppResult<Json<ApprovalAsk>> {
     user.require_presented_agent_name(Some(&body.agent_name))?;
-    Ok(Json(revise_ask(&app, &user.user, id, &body).await?))
+    Ok(Json(revise_ask(&app, &user, id, &body).await?))
 }
 
 pub async fn comment(

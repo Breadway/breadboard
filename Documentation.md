@@ -731,9 +731,11 @@ writes that assert an identity an agent credential must present or resolve
 to that bound name: claims, heartbeats and releases (including resolved
 claim names and heartbeat rename targets), registration under an explicit
 name, agent message and roster management by path name, chat author and
-push identity, approval ask creation, revision, agent comments, withdrawal
-and maintenance window updates, review outcomes, commit attribution, and
-dispatch (which already bound this way). A mismatch is `403`. For a bound
+push identity, artifact uploads (multipart and base64, including the MCP
+attach tools through the shared server resolution), approval ask creation,
+revision, agent comments, withdrawal and maintenance window updates, review
+outcomes, commit attribution, and dispatch (which already bound this way).
+A mismatch is `403`. For a bound
 credential, omitting the name where the write itself is the assertion is
 also `403`, so it never falls back to the human identity on those surfaces.
 A credential with no bound name (a pre-0037 token) may not present any agent
@@ -947,7 +949,10 @@ Evidence lives on the issue as a typed artifact rather than in prose comments.
 Kinds are `bench`, `screenshot`, `ci-log`, `diff`, `trace` and `other`. An
 upload is authenticated and may optionally name a comment (`comment_id`) and a
 review request (`review_ref`, a key or URL). The row records the uploader agent
-and its session id; a web upload made by a human records `human:<login>`.
+and its session id; a web upload made by a human records `human:<login>`. A
+presented `agent_name` asserts the uploader identity: an agent credential
+must present the name its token was minted for, and no credential may present
+a name its token does not prove (BB-277).
 
 Files live under `<upload-dir>/artifacts/` with a server-generated name. Rows
 are immutable: a database trigger rejects `UPDATE`, and there is no update or
