@@ -12,7 +12,7 @@ use breadboard_core::{
     IssueType, LinkKind, Priority, Project, Status, SyncSource, User,
 };
 use chrono::{DateTime, Utc};
-use sqlx::{FromRow, SqlitePool};
+use sqlx::{FromRow, SqliteConnection, SqlitePool};
 
 use crate::config::ClaimLimits;
 use crate::dto::{
@@ -2957,11 +2957,18 @@ fn agent_claim_join() -> String {
 
 /// True when the issue currently has an exclusive claim.
 pub async fn has_exclusive_claim(db: &SqlitePool, issue_id: i64) -> AppResult<bool> {
+    let mut conn = db.acquire().await?;
+    has_exclusive_claim_conn(&mut conn, issue_id).await
+}
+
+/// [`has_exclusive_claim`] on a caller-held connection, so the claim
+/// transaction can re-check exclusivity under its write lock (BB-176).
+async fn has_exclusive_claim_conn(conn: &mut SqliteConnection, issue_id: i64) -> AppResult<bool> {
     let n: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM agent_claims WHERE issue_id = ?1 AND mode = 'exclusive'",
     )
     .bind(issue_id)
-    .fetch_one(db)
+    .fetch_one(&mut *conn)
     .await?;
     Ok(n > 0)
 }
@@ -3021,13 +3028,20 @@ fn tree_root(name: &str, parents: &HashMap<String, String>) -> String {
 
 /// Snapshot exclusive claim counts and the orchestrator forest in one pass.
 pub async fn claim_usage(db: &SqlitePool) -> AppResult<ClaimUsage> {
+    let mut conn = db.acquire().await?;
+    claim_usage_conn(&mut conn).await
+}
+
+/// [`claim_usage`] on a caller-held connection, so the claim transaction
+/// reads the budget counts under its write lock (BB-176).
+async fn claim_usage_conn(conn: &mut SqliteConnection) -> AppResult<ClaimUsage> {
     let count_rows: Vec<(String, i64)> = sqlx::query_as(
         "SELECT lower(agent_name) AS name, COUNT(*) AS n
            FROM agent_claims
           WHERE mode = 'exclusive'
           GROUP BY lower(agent_name)",
     )
-    .fetch_all(db)
+    .fetch_all(&mut *conn)
     .await?;
     let counts: HashMap<String, i64> = count_rows.into_iter().collect();
 
@@ -3035,7 +3049,7 @@ pub async fn claim_usage(db: &SqlitePool) -> AppResult<ClaimUsage> {
         "SELECT lower(agent_name), session_id, parent_agent_name, parent_session_id
            FROM agent_sessions",
     )
-    .fetch_all(db)
+    .fetch_all(&mut *conn)
     .await?;
     let by_session: HashMap<String, String> = sessions
         .iter()
@@ -3100,7 +3114,19 @@ pub async fn ensure_claim_budget(
     agent_name: &str,
     limits: &ClaimLimits,
 ) -> AppResult<()> {
-    let usage = claim_usage(db).await?;
+    let mut conn = db.acquire().await?;
+    ensure_claim_budget_conn(&mut conn, agent_name, limits).await
+}
+
+/// [`ensure_claim_budget`] on a caller-held connection. The check is only
+/// as strong as the transaction around it: callers that pair it with an
+/// INSERT must hold the write lock across both (BB-176).
+async fn ensure_claim_budget_conn(
+    conn: &mut SqliteConnection,
+    agent_name: &str,
+    limits: &ClaimLimits,
+) -> AppResult<()> {
+    let usage = claim_usage_conn(conn).await?;
     let name = agent_name.trim().to_lowercase();
     let own = usage.own_count(&name);
     if own >= limits.per_agent {
@@ -3193,7 +3219,16 @@ pub async fn insert_claim(
         None => crate::usage::session_for_agent(db, claimed_by, &input.agent_name).await?,
     };
 
-    if mode == ClaimMode::Exclusive && has_exclusive_claim(db, issue.id).await? {
+    // The exclusivity check, the live-budget check, the intent cleanup and
+    // the INSERT below are one atomic unit (BB-176). As separate autocommit
+    // statements, two concurrent claims under one agent could both pass
+    // the budget reads and both insert, exceeding the cap by the number in
+    // flight. BEGIN IMMEDIATE takes the writer lock before the first read,
+    // so rival claimants queue behind this transaction and only re-read
+    // the counts after it commits (or rolls back when a check refuses).
+    let mut tx = crate::db::begin_write(db).await?;
+
+    if mode == ClaimMode::Exclusive && has_exclusive_claim_conn(&mut tx, issue.id).await? {
         return Err(AppError::Conflict("issue is already claimed".into()));
     }
 
@@ -3201,7 +3236,7 @@ pub async fn insert_claim(
     // exclusive claim: both arrive here as `mode = exclusive`. The intent is
     // still in place, so a refusal leaves the soft reservation untouched.
     if mode == ClaimMode::Exclusive {
-        ensure_claim_budget(db, &input.agent_name, limits).await?;
+        ensure_claim_budget_conn(&mut tx, &input.agent_name, limits).await?;
     }
 
     // Taking the work makes the same agent's queued intent redundant, and
@@ -3215,7 +3250,7 @@ pub async fn insert_claim(
         .bind(issue.id)
         .bind(claimed_by)
         .bind(input.agent_name.trim())
-        .execute(db)
+        .execute(&mut *tx)
         .await?;
     }
 
@@ -3228,9 +3263,13 @@ pub async fn insert_claim(
         .bind(issue.id)
         .bind(claimed_by)
         .bind(input.agent_name.trim())
-        .fetch_optional(db)
+        .fetch_optional(&mut *tx)
         .await?;
         if let Some(id) = existing {
+            // End this transaction before update_claim_row opens its own
+            // BEGIN IMMEDIATE on another pooled connection; holding the
+            // write lock across that call would stall it on busy_timeout.
+            tx.commit().await?;
             // A re-claim refreshes the fields it carries and leaves the rest.
             let upd = crate::dto::ClaimUpdate {
                 agent_name: Some(input.agent_name.trim().to_string()),
@@ -3272,10 +3311,11 @@ pub async fn insert_claim(
     .bind(input.head_sha.clone())
     .bind(issue.status.as_str())
     .bind(&ts)
-    .execute(db)
+    .execute(&mut *tx)
     .await;
     match res {
         Ok(done) => {
+            tx.commit().await?;
             // The claim row is already written. The message and session
             // links below are auxiliary refreshes, so a lock-contention
             // failure there must not report the claim as failed: the
@@ -3348,6 +3388,11 @@ pub async fn insert_claim(
             Ok(claim)
         }
         Err(sqlx::Error::Database(dbe)) if dbe.is_unique_violation() => {
+            // Roll the claim transaction back before the loser path reads
+            // and updates through the pool: update_claim_row opens its own
+            // BEGIN IMMEDIATE, which cannot proceed while this transaction
+            // still holds the write lock.
+            drop(tx);
             // Two concurrent intent claims: the loser updates the winner's
             // row instead of surfacing a conflict for a soft reservation.
             if mode == ClaimMode::Intent {
