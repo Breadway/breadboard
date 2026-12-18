@@ -140,6 +140,11 @@ impl AuthContext {
         matches!(self.principal, PrincipalKind::Agent)
     }
 
+    /// True when this is an agent credential with no bound identity yet.
+    pub fn is_unbound_agent(&self) -> bool {
+        self.is_agent() && self.proven_agent_name().is_none()
+    }
+
     /// The identity this credential proves, when it proves one. Only agent
     /// credentials carry a bound name; human credentials return None here
     /// even when a request presents an agent name as attribution.
@@ -205,6 +210,31 @@ impl AuthContext {
             Ok(())
         } else {
             Err(self.binding_mismatch())
+        }
+    }
+
+    /// Enforce the token binding on an agent registration request. A bound
+    /// agent credential must present its bound name here, exactly as before.
+    /// An unbound agent credential may pass any presented name, or no name
+    /// for a server-assigned one: registration is the one bootstrap path
+    /// that creates its binding (BB-296). The handler writes that binding to
+    /// the token row after the registration succeeds; ordinary agent writes
+    /// keep using `require_presented_agent_name` and `enforce_agent_name`
+    /// and still fail closed until the binding exists. Human credentials
+    /// always pass unchanged.
+    pub fn enforce_agent_registration_name(&self, presented: Option<&str>) -> AppResult<()> {
+        if !self.is_agent() {
+            return Ok(());
+        }
+        match self.proven_agent_name() {
+            Some(proven) => match presented.map(str::trim).filter(|name| !name.is_empty()) {
+                None => Err(AppError::forbidden_msg(
+                    "agent_name is required and must match this credential's agent identity",
+                )),
+                Some(name) if canonical_agent_identity(name) == proven => Ok(()),
+                Some(_) => Err(self.binding_mismatch()),
+            },
+            None => Ok(()),
         }
     }
 

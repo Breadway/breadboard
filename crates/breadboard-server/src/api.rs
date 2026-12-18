@@ -2046,10 +2046,23 @@ pub async fn register_agent(
 ) -> AppResult<Json<breadboard_core::dto::AgentRegistration>> {
     // Registration under an explicit name asserts that identity (BB-277), so
     // a bound agent credential must present its bound name. Nameless
-    // registration asks the server to pick a fresh name and stays available
-    // to human credentials and to legacy credentials with no bound name;
-    // presenting any name still requires a matching binding.
-    user.require_presented_agent_name(body.agent_name.as_deref())?;
+    // registration asks the server to pick a fresh name. An unbound agent
+    // credential may use either form to bootstrap a fresh unclaimed binding
+    // (BB-296); existing or token-bound names are refused and the session
+    // row plus token bind commit in one transaction.
+    user.enforce_agent_registration_name(body.agent_name.as_deref())?;
+    if user.is_unbound_agent() {
+        let token_id = user.token_id.ok_or(AppError::Unauthorized)?;
+        let registration = store::register_bootstrap_agent(
+            &app.db,
+            user.user.id,
+            token_id,
+            &body,
+            &app.config.claim_limits(),
+        )
+        .await?;
+        return Ok(Json(registration));
+    }
     Ok(Json(
         store::register_agent(&app.db, user.user.id, &body, &app.config.claim_limits()).await?,
     ))
