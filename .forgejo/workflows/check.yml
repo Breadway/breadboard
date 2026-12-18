@@ -5,6 +5,15 @@ on:
   push:
     branches: ['feature/**', 'fix/**', 'main']
 
+# One run per ref on the shared self-hosted runner. A newer push to a work
+# branch cancels the superseded run for that same ref, so burst pushes stop
+# queueing stale builds. Main never cancels: its runs queue behind each
+# other and every main head gets a verdict. Distinct refs keep distinct
+# groups, so a branch push can never cancel a main run (or another branch).
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_name != 'main' }}
+
 jobs:
   check:
     runs-on: [self-hosted]
