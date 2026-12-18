@@ -2169,6 +2169,79 @@ async fn exclusive_claim_budget_per_agent_and_release() {
     assert_eq!(roster_row(&roster, "greedy-loaf")["exclusive_count"], 10);
 }
 
+/// BB-122: a renewal burst (many heartbeats landing at once, as a
+/// resume_claims replay plus live keepalives produce) must persist every
+/// heartbeat. Each request succeeds and every claim reads fresh afterwards;
+/// none is left stale by a lost write under lock contention.
+#[tokio::test]
+async fn concurrent_heartbeats_all_persist() {
+    let app = tu::spawn_with_claim_limits(64, 512).await;
+    let c = reqwest::Client::new();
+    let base = format!("http://{}", app.addr);
+    let auth = format!("Bearer {}", app.token);
+
+    ensure_project(&c, &base, &auth).await;
+    let mut keys = Vec::new();
+    for i in 0..24 {
+        let issue = create_issue(&c, &base, &auth, &format!("burst item {i}")).await;
+        keys.push(issue["key"].as_str().unwrap().to_string());
+    }
+    for key in &keys {
+        let resp = claim_as(&c, &base, &auth, key, "burst-agent", "exclusive").await;
+        assert_eq!(resp.status(), 201, "seed claim {key}");
+    }
+
+    // Age every heartbeat far past the stale window so a lost renewal shows.
+    sqlx::query("UPDATE agent_claims SET last_heartbeat = '2026-01-01T00:00:00+00:00'")
+        .execute(&app.db)
+        .await
+        .unwrap();
+
+    // Fire the burst concurrently, the way keepalives landing together do.
+    let mut handles = Vec::new();
+    for key in &keys {
+        let c = c.clone();
+        let base = base.clone();
+        let auth = auth.clone();
+        let key = key.clone();
+        handles.push(tokio::spawn(async move {
+            let resp = c
+                .put(format!("{base}/api/issues/{key}/claim"))
+                .header("authorization", &auth)
+                .json(&json!({ "agent_name": "burst-agent", "session_id": "ses_burst" }))
+                .send()
+                .await
+                .unwrap();
+            (key, resp.status())
+        }));
+    }
+    for handle in handles {
+        let (key, status) = handle.await.unwrap();
+        assert_eq!(status, 200, "concurrent heartbeat for {key} must persist");
+    }
+
+    // Every claim heartbeat is fresh again: no renewal was lost in the burst.
+    let fresh: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM agent_claims WHERE last_heartbeat > '2026-06-01T00:00:00+00:00'",
+    )
+    .fetch_one(&app.db)
+    .await
+    .unwrap();
+    assert_eq!(fresh, 24, "every burst heartbeat must persist");
+
+    let status: Value = c
+        .get(format!("{base}/api/agents/status"))
+        .header("authorization", &auth)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["stale"], 0);
+    assert_eq!(status["live"], 24);
+}
+
 /// Intents are reservations, not work: the per-agent cap never applies.
 #[tokio::test]
 async fn intent_claims_are_not_capped() {

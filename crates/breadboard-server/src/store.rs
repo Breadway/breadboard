@@ -3276,24 +3276,43 @@ pub async fn insert_claim(
     .await;
     match res {
         Ok(done) => {
+            // The claim row is already written. The message and session
+            // links below are auxiliary refreshes, so a lock-contention
+            // failure there must not report the claim as failed: the
+            // caller would skip arming its keepalive for a claim that
+            // exists, and it goes stale (BB-122). Retry transient
+            // contention, then warn and continue.
+            let claim_id = done.last_insert_rowid();
             if let Some(message) = &input.message {
                 let normalized = breadboard_core::dto::normalize_agent_message(message)
                     .map_err(AppError::BadRequest)?;
-                set_agent_message(
-                    db,
-                    claimed_by,
-                    &input.agent_name.trim().to_lowercase(),
-                    normalized.as_deref(),
-                )
-                .await?;
+                let agent_key = input.agent_name.trim().to_lowercase();
+                if let Err(error) = crate::db::retry_transient(AppError::is_busy, || {
+                    set_agent_message(db, claimed_by, &agent_key, normalized.as_deref())
+                })
+                .await
+                {
+                    tracing::warn!(claim_id, error = %error, "agent message write after claim insert failed");
+                }
             }
-            crate::usage::link_session_issue(db, session_id.as_deref(), issue.id).await?;
-            let claim = get_claim_by_id(db, done.last_insert_rowid())
+            if let Err(error) = crate::db::retry_transient(AppError::is_busy, || {
+                crate::usage::link_session_issue(db, session_id.as_deref(), issue.id)
+            })
+            .await
+            {
+                tracing::warn!(claim_id, error = %error, "usage session link after claim insert failed");
+            }
+            let claim = get_claim_by_id(db, claim_id)
                 .await?
                 .ok_or(AppError::NotFound)?;
             if let Some(session) = claim.session_id.as_deref() {
-                link_issue_session(db, issue.id, session, &claim.agent_name, claim.state, &ts)
-                    .await?;
+                if let Err(error) = crate::db::retry_transient(AppError::is_busy, || {
+                    link_issue_session(db, issue.id, session, &claim.agent_name, claim.state, &ts)
+                })
+                .await
+                {
+                    tracing::warn!(claim_id, error = %error, "session link write after claim insert failed");
+                }
             }
             // Timeline: a new claim (not an intent re-claim, which returns
             // through update_claim_row above).
@@ -3462,25 +3481,37 @@ async fn update_claim_row(
     .await?;
     tx.commit().await?;
 
+    // The heartbeat and field updates committed above. The roster-message
+    // and session-link writes below are auxiliary: they refresh display
+    // state that the next heartbeat rewrites anyway. Failing the request
+    // when one of them loses a lock race (a renewal burst serializes on
+    // the single writer) would tell a resuming client its heartbeat did
+    // not persist, so it never re-arms its keepalive and the claim goes
+    // stale for real. Retry transient contention, then warn and move on
+    // (BB-122).
     if let Some(message) = &input.message {
         let normalized =
             breadboard_core::dto::normalize_agent_message(message.as_deref().unwrap_or_default())
                 .map_err(AppError::BadRequest)?;
-        set_agent_message(db, claimed_by, &agent_name, normalized.as_deref()).await?;
+        if let Err(error) = crate::db::retry_transient(AppError::is_busy, || {
+            set_agent_message(db, claimed_by, &agent_name, normalized.as_deref())
+        })
+        .await
+        {
+            tracing::warn!(claim_id = id, error = %error, "agent message write after heartbeat commit failed");
+        }
     }
 
     let claim = get_claim_by_id(db, id).await?.ok_or(AppError::NotFound)?;
 
     if let Some(session) = claim.session_id.as_deref() {
-        link_issue_session(
-            db,
-            claim.issue_id,
-            session,
-            &claim.agent_name,
-            claim.state,
-            ts,
-        )
-        .await?;
+        if let Err(error) = crate::db::retry_transient(AppError::is_busy, || {
+            link_issue_session(db, claim.issue_id, session, &claim.agent_name, claim.state, ts)
+        })
+        .await
+        {
+            tracing::warn!(claim_id = id, error = %error, "session link write after heartbeat commit failed");
+        }
     }
 
     if claim.state.as_str() != before_state {
