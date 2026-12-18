@@ -327,7 +327,10 @@ test("two sessions behind one MCP process keep separate names and attribution", 
   });
 });
 
-test("a startup session id is never sent on registration or a write", async () => {
+test("a startup OPENCODE_SESSION_ID is never sent on registration or a write", async () => {
+  // Without per-call metadata the harness-agnostic fallback is the generated
+  // per-process id (or BREADBOARD_SESSION_ID), never OpenCode's stale
+  // startup value.
   await withClient({ OPENCODE_SESSION_ID: "ses_stale" }, async ({ client, api }) => {
     const result = await call(client, "record_commit", {
       repo: "Breadway/breadboard",
@@ -338,18 +341,12 @@ test("a startup session id is never sent on registration or a write", async () =
 
     const registrations = posts(api, "/api/agents/register");
     assert.equal(registrations.length, 1);
-    assert.equal(
-      registrations[0].body.session_id,
-      undefined,
-      "a shared process must not register a startup session id",
-    );
+    assert.match(registrations[0].body.session_id, /^ses_[0-9a-f-]{36}$/);
+    assert.notEqual(registrations[0].body.session_id, "ses_stale");
     const commits = posts(api, "/api/commits");
     assert.equal(commits.length, 1);
-    assert.equal(
-      commits[0].body.session_id,
-      undefined,
-      "a shared process must not send a startup session id on a write",
-    );
+    assert.equal(commits[0].body.session_id, registrations[0].body.session_id);
+    assert.notEqual(commits[0].body.session_id, "ses_stale");
   });
 });
 
