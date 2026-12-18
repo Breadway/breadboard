@@ -389,24 +389,67 @@ pub async fn run_maintenance(state: &AppState, reason: &str) {
     if reap_window == 0 {
         tracing::info!(reason, "stale claim reaping disabled");
     } else {
-        match crate::claim_reap::reap_stale_claims(
-            &state.db,
-            reap_window,
-            crate::store::AGENT_LIVE_SECS,
-        )
-        .await
-        {
-            Ok(reaped) if reaped.is_empty() => {}
-            Ok(reaped) => {
-                tracing::info!(
-                    count = reaped.len(),
-                    window_hours = reap_window,
-                    reason,
-                    "reaped stale agent claims"
-                );
+        // BB-164: with the stale_claim trigger enabled, this pass first
+        // claims a run slot under its cap and cooldown; a refusal skips the
+        // pass (recorded in automation_runs). Disabled keeps the existing
+        // reaping behaviour unchanged.
+        match crate::automation::reap_gate(&state.db).await {
+            Ok(crate::automation::ReapGate::Skip(why)) => {
+                tracing::info!(%why, reason, "stale claim reaping skipped by automation gate");
             }
-            Err(error) => {
-                tracing::warn!(%error, reason, "reaping stale agent claims failed");
+            gate => {
+                let run_id = match gate {
+                    Ok(crate::automation::ReapGate::Acquired(id)) => Some(id),
+                    _ => None,
+                };
+                match crate::claim_reap::reap_stale_claims(
+                    &state.db,
+                    reap_window,
+                    crate::store::AGENT_LIVE_SECS,
+                )
+                .await
+                {
+                    Ok(reaped) if reaped.is_empty() => {
+                        if let Some(id) = run_id {
+                            let _ = crate::automation::finish_run(
+                                &state.db,
+                                id,
+                                true,
+                                "reaped 0 stale claims",
+                            )
+                            .await;
+                        }
+                    }
+                    Ok(reaped) => {
+                        tracing::info!(
+                            count = reaped.len(),
+                            window_hours = reap_window,
+                            reason,
+                            "reaped stale agent claims"
+                        );
+                        if let Some(id) = run_id {
+                            let _ = crate::automation::finish_run(
+                                &state.db,
+                                id,
+                                true,
+                                &format!("reaped {} stale claims", reaped.len()),
+                            )
+                            .await;
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, reason, "reaping stale agent claims failed");
+                        if let Some(id) = run_id {
+                            let _ = crate::automation::finish_run(
+                                &state.db,
+                                id,
+                                false,
+                                "reaping failed",
+                            )
+                            .await;
+                        }
+                    }
+                }
             }
         }
     }

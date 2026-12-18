@@ -483,6 +483,12 @@ issues. Markdown imports use the same issue-creation rule.
 | `GET` | `/api/usage/issues/{key}` | the same totals for the sessions recorded as touching the issue, plus `agents[]` split by share, each with its own `cost`, `allowance_usd`, `unpriced_tokens` and `unrated_tokens` |
 | `GET`/`PUT` | `/api/usage/settings` | `{ spend_warn_usd }`: the global billed-spend threshold. `0` disables the warning; cost above zero then reports `over_threshold: false`. Allowance consumption is reported against allowance windows and never counts toward this threshold |
 | `POST` | `/api/usage/import` | import now. Body `{ path? }`; defaults to `usage.opencode_db`. Returns `{ path, sessions, rows, skipped_sessions }`. Importing the same session again replaces its rows, so totals never double count. A missing database file is a `500`; no configured path is a `400` |
+
+| `GET` | `/api/automation/settings` | every automation trigger's effective settings (BB-164): `[{ key, label, description, enabled, owner, cooldown_mins, max_runs_per_day, runs_today, last_run_at, updated_at }]`. All triggers ship disabled. Operator only (human principal, instance owner) |
+| `PUT` | `/api/automation/settings/{key}` | replace one trigger's `{ enabled, owner, cooldown_mins (0..10080), max_runs_per_day (0..100000; 0 = no daily cap) }`. Unknown key `404`, out-of-range `400`. Operator only |
+| `GET` | `/api/automation/runs?limit=` | recent `automation_runs` audit rows, newest first (status `started`, `ran`, `failed`, `skipped_cap`, `skipped_cooldown`). This is where a reached cap stays visible. Operator only |
+| `POST` | `/api/automation/{key}/acquire` | claim one run slot for a trigger (external schedulers and enforcement points): `{ detail? }` answers `{ trigger_key, decision, run_id? }` where decision is `allowed`, `disabled` (nothing written, nothing fires), `cap_reached` or `cooldown` (refusal recorded). Any authenticated caller |
+| `POST` | `/api/automation/runs/{id}/finish` | close an acquired run: `{ success, detail? }` marks it `ran` or `failed`. Any authenticated caller, `404` for an unknown run |
 | `GET` | `/api/agents/{name}/events` | per-agent activity timeline, newest first: `{ events[], has_more, next_before }`; each event is `{ id, agent_name, kind, issue_id?, issue_key?, pr_url?, pr_number?, room_id?, message_id?, summary, detail?, actor?, at }`. `kind` is `registered`, `claimed`, `released`, `state_change`, `paused`, `removed`, `pr_opened`, `pr_merged`, `ci_result`, `chat_sent` or `handoff`. Filter with a comma-separated `kind`, bound with RFC 3339 `since` / `until`, and page with `limit` (1-200, default 50) plus `before` from the previous page's `next_before`. Rows are written where the action happens and retained for 90 days; a kind whose action does not exist yet simply has no rows |
 | `GET` | `/api/repos` | synced repos visible to the user: `{ provider, repo, project_key, enabled, last_synced_at }` |
 | `POST` | `/api/repos` | `{ repo, key, name?, provider? }`: maps the repo to a project (created if absent), enables sync, kicks an initial import. `repo` accepts `owner/name`, `github:owner/name` or `forgejo:owner/name`; the prefix wins over `provider`. `provider` is `forgejo` (default) or `github`; a GitHub repo must be covered by an App installation. `201` |
@@ -609,6 +615,53 @@ records its `restart_policy` (`off`, `always` or `on-failure`) on the launch
 row and roster entry. Installing and configuring runners on real machines is
 operator deployment work: until a machine is configured here and its runner
 answers, launches to it fail closed with the reason on the card.
+
+### Automation triggers (BB-164)
+
+Every automation trigger ships disabled. With the defaults, no automation
+fires and no run rows are written, so nothing burns quota on its own.
+Enabling a trigger routes its runs through the acquire gate: the daily cap
+and cooldown are checked atomically with the run row insert, a reached cap
+or active cooldown records a visible `skipped_cap` / `skipped_cooldown`
+row in `GET /api/automation/runs`, and the automation stops instead of
+retrying around the limit. Settings live in `automation_settings`
+(`enabled`, `owner`, `cooldown_mins`, `max_runs_per_day` per trigger) and
+are operator-only to read or change (human principal, instance owner);
+acquire and finish accept any authenticated caller because external
+schedulers hold ordinary credentials.
+
+Server-side consumers today:
+
+- `pr_merged_verify`: when enabled, a merged PR's closing targets pass a
+  verification gate instead of the plain merge-to-done inference. Other
+  still-open linked PRs, a reached cap, or a cooldown hold the target in
+  `review` (the `verify-before-done` label still wins for its human
+  verification). When disabled, the legacy cascade runs unchanged and
+  nothing is recorded.
+- `stale_claim`: when enabled, each roster maintenance pass claims a run
+  slot before reaping stale claims (the threshold stays
+  `agents.claim_reap_after_hours`); a reached cap or cooldown skips that
+  pass for the cycle. When disabled, reaping runs exactly as before.
+- `dispatch_rate`: the dispatch path acquires a run slot before creating a
+  dispatch. A reached cap or active cooldown refuses the dispatch closed
+  (recorded in the run log, no dispatch row, and no fallback to the claim
+  pool). When disabled, dispatching behaves exactly as it did before this
+  trigger existed and writes nothing.
+- `launch_rate`: the launch path acquires a run slot before recording a
+  launch attempt. A reached cap or cooldown fails the attempt closed: the
+  refusal is recorded in the run log and as a failed launch row with the
+  reason on the agent card, and the runner is never called. When disabled,
+  launching behaves exactly as before.
+
+Two triggers remain unwired follow-ups and must not be read as enforced:
+`ci_failure` is filed separately as BB-282 (CI event ingestion does not
+exist yet: the webhook handlers currently accept issues, comments and pull
+requests only, so no CI failure reaches the server to act on), and
+`nightly_sweep` scheduling is filed separately as BB-283 (the server does
+not schedule agent sweeps itself; the external scheduler claims slots
+through acquire/finish). By contrast, `dispatch_rate`, `launch_rate`,
+`pr_merged_verify` and `stale_claim` are enforced by their paths as
+described above.
 
 ### Review requests
 
