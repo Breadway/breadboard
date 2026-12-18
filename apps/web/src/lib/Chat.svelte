@@ -1135,6 +1135,7 @@
   .atts {
     display: flex;
     flex-wrap: wrap;
+    align-items: flex-start;
     gap: 7px;
   }
   .img {

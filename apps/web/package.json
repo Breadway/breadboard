@@ -18,6 +18,7 @@
     "test:agents-stale": "node tests/agents-stale.static.mjs",
     "test:agents-stale-filter": "node tests/agents-stale-filter.browser.mjs",
     "test:agents-pinned": "node tests/agents-pinned.static.mjs",
+    "test:agents-polish": "node tests/agents-polish.static.mjs",
     "test:agents-pinned-ui": "node tests/agents-pinned.browser.mjs",
     "test:chat-dm": "node tests/chat-dm.browser.mjs",
     "test:chat-followups": "node tests/chat-followups.browser.mjs",

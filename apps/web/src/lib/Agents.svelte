@@ -560,17 +560,6 @@
     closeAgent();
   }
 
-  function jumpTo(g: Group) {
-    focusOn(g.name);
-    queueMicrotask(() => {
-      requestAnimationFrame(() => {
-        document
-          .querySelector<HTMLElement>(`[data-section="orch:${g.id}"]`)
-          ?.scrollIntoView({ block: "start", behavior: "smooth" });
-      });
-    });
-  }
-
   function clearFocus() {
     focus = null;
   }
@@ -1066,20 +1055,7 @@
       </span>
     </header>
 
-    {#if parent}
-      <button
-        class="rel-link"
-        title="Jump to orchestrator {parent.name}"
-        onclick={(e) => {
-          e.stopPropagation();
-          jumpTo(parent);
-        }}
-        onkeydown={(e) => e.stopPropagation()}
-      >
-        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 12V6a2 2 0 0 1 2-2h6m-2-2 2 2-2 2" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" /></svg>
-        orchestrator
-      </button>
-    {:else if unlinkedParent}
+    {#if unlinkedParent}
       <span class="rel-raw" title="Parent session {unlinkedParent} is not a registered roster entry">
         parent <code>{unlinkedParent}</code>
       </span>
@@ -1274,22 +1250,26 @@
       <span class="widget-line" title="Server roll-up, same shape as the opencode bb-status widget">{store.agentLine || "No active agent claims"}</span>
     </div>
 
-    <div class="stats">
-      <div class="stat"><b>{shownCount}</b><span>shown</span></div>
-      <div class="stat" class:live={liveSessions > 0}><b>{liveSessions}</b><span>live</span></div>
-      <div class="stat" class:warn={staleAgentCount > 0}><b>{staleAgentCount}</b><span>stale</span></div>
-      <div class="stat" class:warn={abandonedCount > 0}><b>{abandonedCount}</b><span>abandoned</span></div>
-      <div class="stat" class:warn={hiddenCount > 0}><b>{hiddenCount}</b><span>hidden</span></div>
-      <div class="stat" class:live={pinnedCount > 0}><b>{pinnedCount}</b><span>pinned</span></div>
-      <div class="stat"><b>{orchestratorCount}</b><span>orchestrators</span></div>
-      <div class="stat"><b>{subagentCount}</b><span>subagents</span></div>
-      <div class="stat" class:warn={unlinkedCount > 0}><b>{unlinkedCount}</b><span>unlinked</span></div>
-      <div class="stat"><b>{claimHolders}</b><span>claim holders</span></div>
-      <div class="stat"><b>{tallies.active}</b><span>active</span></div>
-      <div class="stat"><b>{tallies.review}</b><span>review</span></div>
-      <div class="stat" class:bad={tallies.blocked > 0}><b>{tallies.blocked}</b><span>blocked</span></div>
-      <div class="stat" class:warn={pausedCount > 0}><b>{pausedCount}</b><span>paused</span></div>
-    </div>
+    <!-- Zero-agent roster: no stat tiles at all. A dashboard of zeros above
+         the empty message is noise; the empty state below says it plainly. -->
+    {#if allGroups.length}
+      <div class="stats">
+        <div class="stat"><b>{shownCount}</b><span>shown</span></div>
+        <div class="stat" class:live={liveSessions > 0}><b>{liveSessions}</b><span>live</span></div>
+        <div class="stat" class:warn={staleAgentCount > 0}><b>{staleAgentCount}</b><span>stale</span></div>
+        <div class="stat" class:warn={abandonedCount > 0}><b>{abandonedCount}</b><span>abandoned</span></div>
+        <div class="stat" class:warn={hiddenCount > 0}><b>{hiddenCount}</b><span>hidden</span></div>
+        <div class="stat" class:live={pinnedCount > 0}><b>{pinnedCount}</b><span>pinned</span></div>
+        <div class="stat"><b>{orchestratorCount}</b><span>orchestrators</span></div>
+        <div class="stat"><b>{subagentCount}</b><span>subagents</span></div>
+        <div class="stat" class:warn={unlinkedCount > 0}><b>{unlinkedCount}</b><span>unlinked</span></div>
+        <div class="stat"><b>{claimHolders}</b><span>claim holders</span></div>
+        <div class="stat"><b>{tallies.active}</b><span>active</span></div>
+        <div class="stat"><b>{tallies.review}</b><span>review</span></div>
+        <div class="stat" class:bad={tallies.blocked > 0}><b>{tallies.blocked}</b><span>blocked</span></div>
+        <div class="stat" class:warn={pausedCount > 0}><b>{pausedCount}</b><span>paused</span></div>
+      </div>
+    {/if}
     {#if dragReason}
       <p class="drag-reason" role="status" aria-live="polite">{dragReason}</p>
     {/if}
@@ -1369,26 +1349,30 @@
     <button class="btn ghost sm" onclick={() => void store.loadAgents()}>Refresh</button>
   </div>
 
-  <div
-    class="root-drop"
-    class:active={!!draggingId}
-    class:over={rootDropOver}
-    data-drop-root="true"
-    role="button"
-    tabindex="-1"
-    aria-label="Drop here to make a card top level, or use the card menu's Clear orchestrator entry"
-    ondragover={(e) => {
-      e.preventDefault();
-      rootDropOver = true;
-      if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
-    }}
-    ondragleave={() => (rootDropOver = false)}
-    ondrop={dropOnRoot}
-  >
-    <b>Top level</b>
-    <span class="drop-hint">drop a card here to clear its orchestrator</span>
-    <span class="touch-hint">no drag on touch: open a card's ⋮ menu and choose Clear orchestrator</span>
-  </div>
+  <!-- The drop target only makes sense while cards are on screen to drag;
+       above an empty state it is one more zone saying nothing. -->
+  {#if sections.length}
+    <div
+      class="root-drop"
+      class:active={!!draggingId}
+      class:over={rootDropOver}
+      data-drop-root="true"
+      role="button"
+      tabindex="-1"
+      aria-label="Drop here to make a card top level, or use the card menu's Clear orchestrator entry"
+      ondragover={(e) => {
+        e.preventDefault();
+        rootDropOver = true;
+        if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
+      }}
+      ondragleave={() => (rootDropOver = false)}
+      ondrop={dropOnRoot}
+    >
+      <b>Top level</b>
+      <span class="drop-hint">drop a card here to clear its orchestrator</span>
+      <span class="touch-hint">no drag on touch: open a card's ⋮ menu and choose Clear orchestrator</span>
+    </div>
+  {/if}
 
   {#if !sections.length}
     <div class="empty">
@@ -2019,10 +2003,14 @@
     overflow-wrap: anywhere;
     word-break: break-all;
   }
+  /* Row-wise grid, not CSS columns: cards flow left to right, top to
+     bottom in roster order, so the busiest-first sort is the order the eye
+     reads and a height change never rebalances a card into another column. */
   .cardgrid {
-    columns: 240px;
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(min(240px, 100%), 1fr));
     column-gap: 10px;
-    column-fill: balance;
+    align-items: start;
   }
   .node {
     break-inside: avoid;
@@ -2217,29 +2205,6 @@
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
-  }
-  .rel-link {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    align-self: flex-start;
-    max-width: 100%;
-    padding: 3px 6px;
-    border: 1px solid color-mix(in srgb, var(--status-review) 30%, var(--line));
-    border-radius: 5px;
-    background: color-mix(in srgb, var(--status-review) 8%, transparent);
-    font: 400 9.5px/1.2 var(--font-mono);
-    color: var(--status-review);
-    cursor: pointer;
-  }
-  .rel-link:hover {
-    border-color: color-mix(in srgb, var(--accent) 45%, var(--line));
-    color: var(--ink);
-  }
-  .rel-link svg {
-    width: 10px;
-    height: 10px;
-    flex: none;
   }
   .rel-raw {
     display: block;

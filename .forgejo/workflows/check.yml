@@ -50,5 +50,6 @@ jobs:
           npm run test:artifacts -w breadboard-web
           npm run test:agents-stale -w breadboard-web
           npm run test:agents-pinned -w breadboard-web
+          npm run test:agents-polish -w breadboard-web
           npm run test:title-wrap -w breadboard-web
           npm run test:chat-mentions-static -w breadboard-web

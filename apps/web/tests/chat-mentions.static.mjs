@@ -45,4 +45,9 @@ assert.ok(
   chat.includes("{mentionTotal} matches: showing {mentionItems.length}, keep typing to narrow"),
   "a truncated list reports the full count and how to narrow it",
 );
-console.log("chat-mentions static checks passed: 8 assertions over Chat.svelte");
+assert.ok(
+  chat.includes(".atts {") && chat.includes("align-items: flex-start;"),
+  "attachment rows size to content instead of stretching to the tallest tile (BB-212)",
+);
+
+console.log("chat-mentions static checks passed: 9 assertions over Chat.svelte");
