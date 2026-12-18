@@ -1347,7 +1347,10 @@ tool(
         // that came from config but failed registration may belong to another
         // live session, and renaming it would move that session's claims.
         if (previousConfirmed && previous && previous !== name) {
-          await client.renameAgent(previous, name);
+          // Send this conversation's session id so the server refuses when
+          // the name has been reclaimed by another session (BB-187) instead
+          // of moving that session's claims with the rename.
+          await client.renameAgent(previous, name, callSessionId());
           renamed = true;
         }
         identity.name = name;

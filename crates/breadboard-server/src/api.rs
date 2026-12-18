@@ -2153,7 +2153,8 @@ pub async fn unhide_agent(
 }
 
 /// Rename an agent. Claims and profile move in one transaction; a name owned
-/// by another user or an already-used target is refused.
+/// by another user, an already-used target, or a name held by a different
+/// session than the caller's is refused (BB-187).
 pub async fn rename_agent(
     State(app): State<AppState>,
     user: AuthUser,
@@ -2167,6 +2168,7 @@ pub async fn rename_agent(
             user.0.id,
             &name,
             &body.new_name,
+            body.session_id.as_deref(),
             &app.config.claim_limits(),
         )
         .await?,

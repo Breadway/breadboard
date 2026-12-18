@@ -516,7 +516,7 @@ async fn renamed_agent_keeps_usage_under_the_current_name() {
 
     c.post(format!("{base}/api/agents/old%20crust/rename"))
         .header("authorization", &auth)
-        .json(&json!({ "new_name": "new crust" }))
+        .json(&json!({ "new_name": "new crust", "session_id": session }))
         .send()
         .await
         .unwrap()

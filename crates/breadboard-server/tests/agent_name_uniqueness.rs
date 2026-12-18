@@ -164,6 +164,102 @@ async fn stale_name_is_reclaimable_after_the_live_window() {
 }
 
 #[tokio::test]
+async fn reclaimed_name_cannot_be_renamed_by_the_former_holder() {
+    // BB-187: after a stale name is reclaimed by a second session, the former
+    // holder renaming the name must not move the new holder's session row,
+    // profile or claims to the new name.
+    let app = tu::spawn().await;
+    let c = reqwest::Client::new();
+    let base = format!("http://{}", app.addr);
+    let auth = format!("Bearer {}", app.token);
+
+    ensure_project(&c, &base, &auth).await;
+    let issue = create_issue(&c, &base, &auth, "reclaimed name rename").await;
+    let key = issue["key"].as_str().unwrap().to_string();
+
+    let first = register(&c, &base, &auth, "stolen-name", "ses_old").await;
+    assert!(first.status().is_success());
+    let claimed = c
+        .post(format!("{base}/api/issues/{key}/claim"))
+        .header("authorization", &auth)
+        .json(&json!({ "agent_name": "stolen-name", "session_id": "ses_old" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(claimed.status(), 201);
+
+    // The holder goes idle past the live window and a second session reclaims.
+    sqlx::query("UPDATE agent_sessions SET last_seen = ?1 WHERE agent_name = 'stolen-name'")
+        .bind((chrono::Utc::now() - chrono::Duration::seconds(600)).to_rfc3339())
+        .execute(&app.db)
+        .await
+        .unwrap();
+    let reclaimed = register(&c, &base, &auth, "stolen-name", "ses_new").await;
+    assert_eq!(reclaimed.status(), 200);
+
+    // The former holder, still sending its own session id, is refused and the
+    // refusal names the current holder.
+    let refused = c
+        .post(format!("{base}/api/agents/stolen-name/rename"))
+        .header("authorization", &auth)
+        .json(&json!({ "new_name": "renamed-name", "session_id": "ses_old" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), 409);
+    let body: Value = refused.json().await.unwrap();
+    let error = body["error"].as_str().unwrap();
+    assert!(error.contains("ses_new"), "{error}");
+    assert!(error.contains("held by"), "{error}");
+
+    // Omitting the session id fails closed too: a session-held name cannot be
+    // renamed sessionlessly.
+    let refused = c
+        .post(format!("{base}/api/agents/stolen-name/rename"))
+        .header("authorization", &auth)
+        .json(&json!({ "new_name": "renamed-name" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), 409);
+
+    // Nothing moved: the new holder keeps the name, the session and the claim.
+    let row = roster_row(&c, &base, &auth, "stolen-name").await;
+    assert_eq!(row["session_id"], "ses_new");
+    assert_eq!(row["claim_count"], 1);
+    let claims: Value = c
+        .get(format!("{base}/api/agents"))
+        .header("authorization", &auth)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let claim = claims
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|claim| claim["key"] == key)
+        .unwrap();
+    assert_eq!(claim["agent_name"], "stolen-name");
+
+    // The current holder can rename its own reclaimed name, claims following.
+    let renamed = c
+        .post(format!("{base}/api/agents/stolen-name/rename"))
+        .header("authorization", &auth)
+        .json(&json!({ "new_name": "renamed-name", "session_id": "ses_new" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(renamed.status(), 200);
+    let renamed: Value = renamed.json().await.unwrap();
+    assert_eq!(renamed["agent_name"], "renamed-name");
+    assert_eq!(renamed["session_id"], "ses_new");
+    assert_eq!(renamed["claim_count"], 1);
+}
+
+#[tokio::test]
 async fn rename_then_claim_under_the_new_name_works() {
     let app = tu::spawn().await;
     let c = reqwest::Client::new();
@@ -182,7 +278,7 @@ async fn rename_then_claim_under_the_new_name_works() {
     let renamed = c
         .post(format!("{base}/api/agents/before-name/rename"))
         .header("authorization", &auth)
-        .json(&json!({ "new_name": "after-name" }))
+        .json(&json!({ "new_name": "after-name", "session_id": "ses_rename" }))
         .send()
         .await
         .unwrap();

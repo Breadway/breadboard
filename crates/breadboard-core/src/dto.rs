@@ -572,10 +572,14 @@ pub struct AgentRegistration {
     pub orchestrator_session_id: Option<String>,
 }
 
-/// `POST /api/agents/{name}/rename` body.
+/// `POST /api/agents/{name}/rename` body. `session_id` names the calling
+/// session: while the old name is held by a session, only that session may
+/// rename it (BB-187), so an omitted or mismatched id is refused.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentRename {
     pub new_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
 }
 
 /// `POST /api/agents/{name}/orchestrator` body. A registered agent name (or a
@@ -683,6 +687,29 @@ pub struct AgentRosterEntry {
     /// resolution succeeded).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub orchestrator_session_id: Option<String>,
+    /// Latest launch attempt for this name (BB-156), when the agent was
+    /// created through the launch form. Absent for agents that only ever
+    /// registered themselves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_machine: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_area: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_model: Option<String>,
+    /// True when the latest launch marked this agent persistent. A successful
+    /// persistent launch also pins the roster row so automatic maintenance
+    /// never removes it.
+    pub persistent: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restart_policy: Option<String>,
+    /// `pending`, `launched` or `failed` for the latest attempt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_status: Option<String>,
+    /// Why the latest attempt failed. Shown on the agent card.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_error: Option<String>,
     /// Active dispatches (BB-155) queueing work for this agent, oldest first.
     /// Empty for agents nobody has dispatched to.
     #[serde(default)]
@@ -744,6 +771,58 @@ pub struct IssueDispatchRecord {
     pub dispatched_by_agent_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cleared_reason: Option<String>,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub updated_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// `POST /api/agents/launch` body (BB-156). Operator only: the server sends a
+/// typed job to the chosen machine's runner and never executes shell itself.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AgentLaunchRequest {
+    pub agent_name: String,
+    /// Machine name as configured in `[[launch.machines]]` on the server.
+    pub machine: String,
+    #[serde(default)]
+    pub area: String,
+    pub model: String,
+    #[serde(default)]
+    pub opening_prompt: String,
+    #[serde(default)]
+    pub persistent: bool,
+    /// `off`, `always` or `on-failure`. Requires `persistent` unless `off`.
+    #[serde(default)]
+    pub restart_policy: String,
+}
+
+/// One configured launch machine, as the form sees it. Deliberately carries no
+/// runner URL and no secret: only whether the machine is configured enough to
+/// attempt a launch.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentLaunchMachine {
+    pub name: String,
+    pub available: bool,
+}
+
+/// `POST /api/agents/launch` response, and one `agent_launches` row.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentLaunchRecord {
+    pub launch_id: i64,
+    pub agent_name: String,
+    pub machine: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub area: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub model: String,
+    pub persistent: bool,
+    pub restart_policy: String,
+    /// `pending`, `launched` or `failed`.
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_by_login: Option<String>,
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub updated_at: chrono::DateTime<chrono::Utc>,
 }

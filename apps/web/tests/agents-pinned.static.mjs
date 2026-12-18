@@ -20,7 +20,7 @@ assert.ok(agents.includes("pinnedBy: string | null;"), "the group carries the pi
 assert.ok(agents.includes("g.pinned = r.pinned;"), "roster pinned is copied into the group");
 assert.ok(agents.includes("g.pinnedBy = r.pinned_by_login ?? null;"), "roster pinner is copied");
 assert.ok(
-  agents.includes("!staleVisible && !g.pinned && g.dispatches.length === 0 && g.name !== focus"),
+  agents.includes("!staleVisible && !g.pinned && !g.launchError && g.dispatches.length === 0 && g.name !== focus"),
   "pinned cards bypass the stale and abandoned hide rules",
 );
 assert.ok(
@@ -40,7 +40,7 @@ assert.ok(
   "the header counts pinned agents",
 );
 assert.ok(
-  agents.includes("staleGroups.filter((g) => !g.pinned && g.dispatches.length === 0)"),
+  agents.includes("staleGroups.filter((g) => !g.pinned && !g.launchError && g.dispatches.length === 0)"),
   "the stale toggle counts only the cards it can reveal",
 );
 assert.ok(

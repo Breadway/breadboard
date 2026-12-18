@@ -145,7 +145,7 @@ async fn rename_moves_the_identity_and_nameless_registration_follows() {
     let renamed = c
         .post(format!("{base}/api/agents/before-rename/rename"))
         .header("authorization", &auth)
-        .json(&json!({ "new_name": "after-rename" }))
+        .json(&json!({ "new_name": "after-rename", "session_id": "ses_rename_flow" }))
         .send()
         .await
         .unwrap();
