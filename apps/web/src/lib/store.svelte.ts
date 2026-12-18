@@ -49,7 +49,23 @@ export interface Filters {
   claimed: "" | "claimed" | "unclaimed";
   types: IssueType[];
   text: string;
+  /** Composite `facet:value` keys to hide. This is the opposite of the
+   *  include facets: an issue matching any excluded key is dropped. */
+  excluded: string[];
 }
+
+/** Facet names used by the hide rules. Singular, unlike the include keys. */
+export type ExcludeFacet =
+  | "project"
+  | "cycle"
+  | "epic"
+  | "status"
+  | "priority"
+  | "label"
+  | "assignee"
+  | "agent"
+  | "agentState"
+  | "type";
 
 export function emptyFilters(): Filters {
   return {
@@ -66,6 +82,7 @@ export function emptyFilters(): Filters {
     claimed: "",
     types: [],
     text: "",
+    excluded: [],
   };
 }
 
@@ -126,6 +143,8 @@ interface MatchCtx {
   projectKeyById: Map<number, string>;
   /** Archived projects leave the board unless one is named explicitly. */
   archivedProjectIds: Set<number>;
+  /** Composite `facet:value` keys to hide. */
+  excluded: Set<string>;
   /** Cycle constraint; empty when the caller ignores cycles. */
   cycles: Set<number>;
   /** Number of cycles in the real filter, for the closed-cycle archive rule. */
@@ -281,7 +300,8 @@ class Store {
       f.agentStates.length +
       (f.claimed ? 1 : 0) +
       f.types.length +
-      (f.text.trim() ? 1 : 0)
+      (f.text.trim() ? 1 : 0) +
+      f.excluded.length
     );
   }
 
@@ -305,7 +325,11 @@ class Store {
     const f = this.filters;
     // Only track claims when a claim facet can actually exclude an issue, so
     // heartbeat updates do not invalidate issue filtering.
-    const wantsClaims = f.claimed !== "" || f.agents.length > 0 || f.agentStates.length > 0;
+    const wantsClaims =
+      f.claimed !== "" ||
+      f.agents.length > 0 ||
+      f.agentStates.length > 0 ||
+      f.excluded.some((k) => k.startsWith("agent:") || k.startsWith("agentState:"));
     const claims = wantsClaims
       ? new Map(
           this.agents
@@ -319,6 +343,7 @@ class Store {
       archivedProjectIds: new Set(
         this.projects.filter((p) => p.archived).map((p) => p.id),
       ),
+      excluded: new Set(f.excluded),
       cycles: ignoreCycles ? new Set<number>() : new Set(f.cycles),
       filterCycleCount: f.cycles.length,
       closedCycles: new Set(this.cycles.filter((c) => c.closed).map((c) => c.id)),
@@ -371,6 +396,24 @@ class Store {
       if (c.agents.size && (!claim || !c.agents.has(claim.agent_name))) return false;
       if (c.agentStates.size && (!claim || !c.agentStates.has(claim.state))) return false;
     }
+    // Exclusions are the opposite of the include facets: one matching key is
+    // enough to hide the issue, and they apply after every positive filter.
+    if (c.excluded.size) {
+      const projectKey = c.projectKeyById.get(i.project_id) ?? "?";
+      if (c.excluded.has(`project:${projectKey}`)) return false;
+      if (i.cycle_id != null && c.excluded.has(`cycle:${i.cycle_id}`)) return false;
+      if (i.epic_id != null && c.excluded.has(`epic:${i.epic_id}`)) return false;
+      if (c.excluded.has(`status:${i.status}`)) return false;
+      if (c.excluded.has(`priority:${i.priority}`)) return false;
+      if (i.labels.some((l) => c.excluded.has(`label:${l}`))) return false;
+      if (i.assignee_id != null && c.excluded.has(`assignee:${i.assignee_id}`)) return false;
+      if (c.excluded.has(`type:${i.type}`)) return false;
+      const claim = c.claims?.get(i.id);
+      if (claim) {
+        if (c.excluded.has(`agent:${claim.agent_name}`)) return false;
+        if (c.excluded.has(`agentState:${claim.state}`)) return false;
+      }
+    }
     return true;
   }
 
@@ -405,6 +448,19 @@ class Store {
     value: Filters[K][number],
   ): boolean {
     return (this.filters[facet] as unknown as (typeof value)[]).includes(value);
+  }
+
+  /** Toggle a hide rule. This is the opposite of toggleFilter: the value is
+   *  removed from the board instead of narrowed to. */
+  toggleExcluded(facet: ExcludeFacet, value: string | number) {
+    const key = `${facet}:${value}`;
+    const i = this.filters.excluded.indexOf(key);
+    if (i === -1) this.filters.excluded.push(key);
+    else this.filters.excluded.splice(i, 1);
+  }
+
+  isExcluded(facet: ExcludeFacet, value: string | number): boolean {
+    return this.filters.excluded.includes(`${facet}:${value}`);
   }
 
   setOnlyFilter(facet: "epics" | "cycles", value: number) {

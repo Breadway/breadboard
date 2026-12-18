@@ -38,6 +38,32 @@ pub struct Config {
     pub chat: ChatConfig,
     pub approvals: ApprovalConfig,
     pub launch: LaunchConfig,
+    pub automation: AutomationConfig,
+}
+
+/// Nightly sweep scheduler (BB-283). The loop itself is inert while the
+/// `nightly_sweep` trigger is disabled (the default), which is the
+/// settings-level opt-in that matters; the interval only bounds how often
+/// an enabled trigger is considered.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct AutomationConfig {
+    /// Minutes between sweep scheduler ticks. `0` disables the loop
+    /// entirely. Default 60.
+    pub sweep_interval_mins: u64,
+    /// Project key that sweep cards are filed in. Unset means: use the
+    /// only unarchived project when there is exactly one, otherwise ticks
+    /// fail closed with a recorded run and no card.
+    pub sweep_project: Option<String>,
+}
+
+impl Default for AutomationConfig {
+    fn default() -> Self {
+        Self {
+            sweep_interval_mins: 60,
+            sweep_project: None,
+        }
+    }
 }
 
 /// Approval decisions are the operator's. An empty `operators` list means any
@@ -483,6 +509,7 @@ impl Default for Config {
             chat: ChatConfig::default(),
             approvals: ApprovalConfig::default(),
             launch: LaunchConfig::default(),
+            automation: AutomationConfig::default(),
         }
     }
 }
@@ -780,6 +807,16 @@ impl Config {
         if let Ok(v) = std::env::var("BREADBOARD_AGENTS_CLAIM_REAP_AFTER_HOURS") {
             if let Ok(n) = v.parse::<u64>() {
                 self.agents.claim_reap_after_hours = n;
+            }
+        }
+        if let Ok(v) = std::env::var("BREADBOARD_AUTOMATION_SWEEP_INTERVAL_MINS") {
+            if let Ok(n) = v.parse::<u64>() {
+                self.automation.sweep_interval_mins = n;
+            }
+        }
+        if let Ok(v) = std::env::var("BREADBOARD_AUTOMATION_SWEEP_PROJECT") {
+            if !v.trim().is_empty() {
+                self.automation.sweep_project = Some(v.trim().to_string());
             }
         }
         Ok(())

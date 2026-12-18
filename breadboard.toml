@@ -169,3 +169,11 @@ app     = "breadboard"                      # BREADBOARD_APPROVALS_NOTIFICATIONS
 # name       = "hermes"
 # url        = "http://127.0.0.1:7690"
 # secret_env = "BREADBOARD_LAUNCH_SECRET_HERMES"
+
+# Nightly sweep scheduler (BB-283): the in-server timer that files one
+# deduped sweep card per owner area per day and dispatches it to the
+# nightly_sweep Owner. The trigger switch itself lives in automation
+# settings (Settings page); with it off the loop writes nothing.
+# [automation]
+# sweep_interval_mins = 60                       # BREADBOARD_AUTOMATION_SWEEP_INTERVAL_MINS
+# sweep_project = "BB"                           # BREADBOARD_AUTOMATION_SWEEP_PROJECT

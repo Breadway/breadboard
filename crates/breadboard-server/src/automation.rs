@@ -62,7 +62,7 @@ pub const TRIGGERS: &[TriggerDef] = &[
         key: "ci_failure",
         label: "CI failure creates a card",
         description:
-            "When CI fails on a bread repo, create an issue card for it and dispatch it to the owning agent named in Owner.",
+            "When CI fails on a bread repo, create an issue card for it and dispatch it to the owning agent named in Owner (subject to this cap and cooldown; see BB-282).",
         cooldown_mins: 60,
         max_runs_per_day: 20,
     },
@@ -86,7 +86,7 @@ pub const TRIGGERS: &[TriggerDef] = &[
         key: "nightly_sweep",
         label: "Nightly sweep (external scheduler)",
         description:
-            "Opt-in slot accounting for the nightly per-area sweep: the scheduler acquires a run before sweeping and finishes it after. The sweep itself runs outside the server; nothing here schedules it.",
+            "In-server timer (automation.sweep_interval_mins) schedules one sweep card per area (the owning agent's launch areas) and dispatches it to Owner, each run subject to this cap and cooldown (BB-283).",
         cooldown_mins: 0,
         max_runs_per_day: 2,
     },
@@ -563,6 +563,536 @@ pub async fn reap_gate(db: &SqlitePool) -> AppResult<ReapGate> {
         AcquireDecision::CapReached => ReapGate::Skip("daily automation cap reached".to_string()),
         AcquireDecision::Cooldown => ReapGate::Skip("automation cooldown active".to_string()),
     })
+}
+
+// --- Nightly sweep scheduling (BB-283) -----------------------------------
+
+/// What one sweep tick decided. The loop logs it; tests assert on it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SweepOutcome {
+    /// Trigger disabled (or raced off): nothing written beyond the
+    /// settings seed read.
+    Disabled,
+    /// Enabled but no owning agent configured: nothing acquired, nothing
+    /// scheduled. The owner field in Settings is the configure-me signal.
+    NoOwner,
+    /// Enabled with an owner, but no sweep project could be resolved. One
+    /// failed run is recorded so the misconfiguration is visible.
+    NoProject,
+    /// Tick completed: `areas` scopes were considered, `created` cards
+    /// were filed (the rest deduped, capped or cooled down, all recorded).
+    Completed { areas: usize, created: usize },
+}
+
+// --- CI failure ingestion (BB-282) ---------------------------------------
+
+/// One normalized CI failure candidate from a webhook delivery. The webhook
+/// layer authenticates (existing HMAC check) and strict-decodes the fields
+/// below; this struct is the only shape the ingestion logic trusts.
+#[derive(Debug, Clone)]
+pub struct CiFailureEvent {
+    pub provider: breadboard_core::GitProvider,
+    pub repo: String,
+    pub workflow_name: String,
+    pub action: String,
+    pub conclusion: String,
+    pub head_branch: Option<String>,
+    pub head_sha: Option<String>,
+    pub html_url: Option<String>,
+    pub pr_number: Option<i64>,
+    pub run_id: Option<i64>,
+}
+
+fn ci_ref_part(ev: &CiFailureEvent) -> String {
+    if let Some(sha) = ev
+        .head_sha
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return format!("{}@{}", ev.repo, sha.chars().take(7).collect::<String>());
+    }
+    if let Some(run) = ev.run_id {
+        return format!("{}@run-{}", ev.repo, run);
+    }
+    if let Some(pr) = ev.pr_number {
+        return format!("{}#{}", ev.repo, pr);
+    }
+    if let Some(branch) = ev
+        .head_branch
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return format!("{}:{}", ev.repo, branch);
+    }
+    format!("{}@unknown-ref", ev.repo)
+}
+
+fn ci_title(ev: &CiFailureEvent) -> String {
+    format!(
+        "CI failed: {} ({})",
+        bound_detail(ev.workflow_name.trim())
+            .chars()
+            .take(80)
+            .collect::<String>(),
+        ci_ref_part(ev)
+    )
+}
+
+fn ci_body(ev: &CiFailureEvent, owner: &str) -> String {
+    let mut body = format!(
+        "CI failure reported by webhook ingestion (BB-282).\n\n- Workflow or check: {}\n- Repository: {}\n- Branch: {}\n- Head: {}\n",
+        ev.workflow_name.trim(),
+        ev.repo,
+        ev.head_branch.as_deref().unwrap_or("unknown"),
+        ev.head_sha.as_deref().unwrap_or("unknown"),
+    );
+    if let Some(pr) = ev.pr_number {
+        body.push_str(&format!("- Pull request: #{pr}\n"));
+    }
+    if let Some(url) = ev.html_url.as_deref() {
+        body.push_str(&format!("- Run: {url}\n"));
+    }
+    body.push_str(&format!(
+        "\nCreated by the ci_failure automation trigger for owning agent {}.\n",
+        if owner.is_empty() {
+            "(unconfigured)"
+        } else {
+            owner
+        }
+    ));
+    body
+}
+
+/// A provider URL is only carried into the card body when it is a plain
+/// http(s) URL with no whitespace or markup characters. Anything else is
+/// dropped (fail closed on the link, not on the whole event).
+fn safe_ci_url(raw: Option<String>) -> Option<String> {
+    let url = raw?.trim().to_string();
+    if url.is_empty()
+        || !(url.starts_with("https://") || url.starts_with("http://"))
+        || url
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '<' | '>' | '`'))
+    {
+        return None;
+    }
+    Some(url)
+}
+
+/// The instance owner for attribution of automation-created work: the
+/// oldest account, matching the operator surfaces. None on a userless DB.
+async fn automation_user_id(db: &SqlitePool) -> Option<i64> {
+    sqlx::query_scalar("SELECT MIN(id) FROM users")
+        .fetch_optional(db)
+        .await
+        .ok()
+        .flatten()
+        .flatten()
+}
+
+/// Resolve the project sweep cards file into: the configured
+/// `automation.sweep_project` key when set, else the single unarchived
+/// project when there is exactly one.
+async fn sweep_project(db: &SqlitePool, state: &AppState) -> Option<(i64, String)> {
+    if let Some(key) = state
+        .config
+        .automation
+        .sweep_project
+        .as_deref()
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+    {
+        return sqlx::query_as("SELECT id, key FROM projects WHERE key = ?1 AND archived = 0")
+            .bind(key)
+            .fetch_optional(db)
+            .await
+            .ok()
+            .flatten();
+    }
+    let rows: Vec<(i64, String)> =
+        sqlx::query_as("SELECT id, key FROM projects WHERE archived = 0 ORDER BY key")
+            .fetch_all(db)
+            .await
+            .ok()?;
+    match rows.len() {
+        1 => rows.into_iter().next(),
+        _ => None,
+    }
+}
+
+/// One still-open issue with an exact deterministic title in a project:
+/// the sweep dedupe lookup (one card per area per day).
+async fn find_open_titled_issue(
+    db: &SqlitePool,
+    project_id: i64,
+    title: &str,
+) -> AppResult<Option<breadboard_core::Issue>> {
+    let found: Option<(i64, String)> = sqlx::query_as(
+        "SELECT id, key FROM issues
+          WHERE project_id = ?1 AND title = ?2 AND status != 'done'
+          ORDER BY id ASC LIMIT 1",
+    )
+    .bind(project_id)
+    .bind(title)
+    .fetch_optional(db)
+    .await?;
+    match found {
+        Some((_, key)) => Ok(Some(crate::store::get_issue_by_key(db, &key).await?)),
+        None => Ok(None),
+    }
+}
+
+/// Find a still-open issue with the deterministic CI failure title in this
+/// project. This is the dedupe key: redeliveries of the same failure event
+/// compute the same title and reuse the card instead of filing duplicates.
+async fn find_open_ci_issue(
+    db: &SqlitePool,
+    project_id: i64,
+    title: &str,
+) -> AppResult<Option<breadboard_core::Issue>> {
+    let found: Option<(i64, String)> = sqlx::query_as(
+        "SELECT id, key FROM issues
+          WHERE project_id = ?1 AND title = ?2 AND status != 'done'
+          ORDER BY id ASC LIMIT 1",
+    )
+    .bind(project_id)
+    .bind(title)
+    .fetch_optional(db)
+    .await?;
+    match found {
+        Some((_, key)) => Ok(Some(crate::store::get_issue_by_key(db, &key).await?)),
+        None => Ok(None),
+    }
+}
+
+/// One nightly sweep tick (BB-283).
+///
+/// Decision record: scheduling lives in-server as a timer loop following
+/// the existing maintenance-loop pattern in main.rs, rather than an
+/// external operator scheduler. The server already runs interval loops
+/// for roster maintenance, approvals expiry and usage import; the sweep
+/// needs the same acquire accounting and can now be tested in-tree. An
+/// external scheduler would own the cadence outside the repo and could
+/// not be verified here. The timer only ever *schedules*: each area gets
+/// one card per day (deterministic title dedupe) dispatched to the owning
+/// agent through the BB-155 path, so dispatch_rate and the sweeper's own
+/// claim budgets still govern the actual work, and the sweep agent does
+/// the auditing. Areas are the owning agent's distinct launch areas; an
+/// owner with no launches sweeps the single `all areas` scope.
+pub async fn run_sweep_tick(state: &AppState) -> anyhow::Result<SweepOutcome> {
+    let setting = match setting_for(&state.db, "nightly_sweep").await? {
+        Some(s) if s.enabled => s,
+        _ => return Ok(SweepOutcome::Disabled),
+    };
+    let owner = setting.owner.trim().to_string();
+    if owner.is_empty() {
+        tracing::warn!("nightly_sweep enabled without an owner; scheduling nothing");
+        return Ok(SweepOutcome::NoOwner);
+    }
+
+    let Some((project_id, _project_key)) = sweep_project(&state.db, state).await else {
+        // Visible misconfiguration: spend one slot recording the failure so
+        // the Settings run list shows why nothing is being scheduled.
+        let outcome = try_acquire(
+            &state.db,
+            "nightly_sweep",
+            "nightly sweep: no sweep project configured",
+            None,
+        )
+        .await?;
+        if let AcquireDecision::Allowed = outcome.decision {
+            if let Some(run_id) = outcome.run_id {
+                let _ = finish_run(
+                    &state.db,
+                    run_id,
+                    false,
+                    "no sweep project configured (set automation.sweep_project, or keep exactly one unarchived project)",
+                )
+                .await;
+            }
+        }
+        return Ok(SweepOutcome::NoProject);
+    };
+
+    let mut areas: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT area FROM agent_launches
+          WHERE lower(agent_name) = lower(?1) AND trim(area) != ''
+          ORDER BY area ASC",
+    )
+    .bind(&owner)
+    .fetch_all(&state.db)
+    .await?;
+    if areas.is_empty() {
+        areas.push("all areas".to_string());
+    }
+
+    let actor = match automation_user_id(&state.db).await {
+        Some(user_id) => crate::store::DispatchActor {
+            user_id,
+            login: "automation".to_string(),
+            agent_name: None,
+        },
+        None => {
+            return Ok(SweepOutcome::NoProject);
+        }
+    };
+    let today = Utc::now().date_naive().to_string();
+    let mut created = 0usize;
+    for area in &areas {
+        let title = format!("Nightly sweep: {} ({})", area, today);
+        if find_open_titled_issue(&state.db, project_id, &title)
+            .await?
+            .is_some()
+        {
+            continue;
+        }
+        let detail = format!("nightly sweep: {area}");
+        let outcome = try_acquire(&state.db, "nightly_sweep", &detail, None).await?;
+        let run_id = match outcome.decision {
+            AcquireDecision::Disabled => return Ok(SweepOutcome::Disabled),
+            AcquireDecision::CapReached | AcquireDecision::Cooldown => continue,
+            AcquireDecision::Allowed => outcome.run_id.expect("allowed carries a run id"),
+        };
+        let body = format!(
+            "Nightly sweep for area \"{area}\" scheduled by the nightly_sweep automation (BB-283).\n\nAudit this area and file findings as issues; do not fix them in the sweep. One card per area per day: redeliveries and later ticks reuse this card while it stays open.\n"
+        );
+        let new_issue = crate::dto::NewIssue {
+            title: title.clone(),
+            body,
+            project: Some(project_id.to_string()),
+            status: None,
+            priority: Some(breadboard_core::Priority::Medium),
+            estimate: None,
+            assignee_id: None,
+            epic_id: None,
+            cycle_id: None,
+            labels: vec!["nightly-sweep".to_string(), "automation".to_string()],
+        };
+        match crate::store::create_issue(&state.db, &new_issue, Some(actor.user_id)).await {
+            Ok(issue) => {
+                created += 1;
+                let note = format!("Nightly sweep for area \"{area}\" (BB-283).");
+                let finish_detail = match crate::store::create_issue_dispatch(
+                    &state.db,
+                    &issue,
+                    &owner,
+                    &actor,
+                    &note,
+                    &state.config.claim_limits(),
+                )
+                .await
+                {
+                    Ok(record) => {
+                        crate::dispatch::notify_dispatch(state, &actor, &record).await;
+                        format!("card {} created; dispatched to {owner}", issue.key)
+                    }
+                    Err(e) => format!("card {} created; dispatch refused: {e}", issue.key),
+                };
+                finish_run(&state.db, run_id, true, &finish_detail).await?;
+            }
+            Err(e) => {
+                finish_run(&state.db, run_id, false, "sweep card creation failed").await?;
+                return Err(anyhow::Error::from(e));
+            }
+        }
+    }
+    Ok(SweepOutcome::Completed {
+        areas: areas.len(),
+        created,
+    })
+}
+
+/// The sweep scheduler loop: one tick per `automation.sweep_interval_mins`
+/// (0 disables the loop). The first tick runs after one interval, never at
+/// startup, so deploying or restarting the server schedules nothing by
+/// itself. Each tick goes through the acquire gate, so caps, cooldowns and
+/// the disabled default all apply exactly as for event-driven triggers.
+pub fn spawn_sweep_scheduler(state: AppState) {
+    let mins = state.config.automation.sweep_interval_mins;
+    tokio::spawn(async move {
+        if mins == 0 {
+            tracing::info!("nightly sweep scheduler disabled (automation.sweep_interval_mins = 0)");
+            return;
+        }
+        let period = std::time::Duration::from_secs(mins * 60);
+        loop {
+            tokio::time::sleep(period).await;
+            match run_sweep_tick(&state).await {
+                Ok(outcome) => {
+                    tracing::debug!(?outcome, "nightly sweep tick");
+                }
+                Err(e) => {
+                    tracing::warn!(%e, "nightly sweep tick failed; next tick will retry");
+                }
+            }
+        }
+    });
+}
+
+/// Dispatch a CI failure card to the owning agent named in the ci_failure
+/// settings, through the normal dispatch path (dispatch_rate gate included)
+/// and its DM wake-up. Returns (dispatched, detail) for the run record:
+/// every refusal is a detail string, never a silent drop.
+async fn dispatch_ci_issue(
+    state: &AppState,
+    issue: &breadboard_core::Issue,
+    ev: &CiFailureEvent,
+    owner: &str,
+) -> (bool, String) {
+    if owner.trim().is_empty() {
+        return (
+            false,
+            "card created; no owning agent configured (set the ci_failure owner to dispatch)"
+                .to_string(),
+        );
+    }
+    let Some(user_id) = automation_user_id(&state.db).await else {
+        return (
+            false,
+            "card created; no user exists to attribute the dispatch".to_string(),
+        );
+    };
+    let actor = crate::store::DispatchActor {
+        user_id,
+        login: "automation".to_string(),
+        agent_name: None,
+    };
+    let note = format!(
+        "CI failure in {} ({}): {}",
+        ev.repo,
+        ev.workflow_name.trim(),
+        ev.html_url.as_deref().unwrap_or("see the card")
+    );
+    match crate::store::create_issue_dispatch(
+        &state.db,
+        issue,
+        owner,
+        &actor,
+        &note,
+        &state.config.claim_limits(),
+    )
+    .await
+    {
+        Ok(record) => {
+            crate::dispatch::notify_dispatch(state, &actor, &record).await;
+            (true, format!("dispatched to {owner}"))
+        }
+        Err(e) => (false, format!("card created; dispatch refused: {e}")),
+    }
+}
+
+/// Ingest one normalized CI event. Fail-closed contract: anything that is
+/// not a completed failure with a usable repository and workflow name is
+/// ignored (the webhook still answers 200 so the host does not retry
+/// poison deliveries). Disabled trigger, unknown repo, cap and cooldown
+/// all stop here with at most the recorded refusal; no card is created.
+pub async fn ingest_ci_failure(state: &AppState, ev: CiFailureEvent) -> anyhow::Result<()> {
+    if ev.action != "completed" || ev.conclusion != "failure" {
+        return Ok(());
+    }
+    let workflow_name = ev.workflow_name.trim().to_string();
+    if workflow_name.is_empty() || workflow_name.chars().count() > 200 {
+        tracing::warn!(repo = %ev.repo, "ci_failure event ignored: unusable workflow name");
+        return Ok(());
+    }
+    let repo_ok = ev.repo.split_once('/').is_some_and(|(owner, name)| {
+        !owner.is_empty()
+            && !name.is_empty()
+            && ev
+                .repo
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/'))
+    });
+    if !repo_ok {
+        tracing::warn!(repo = %ev.repo, "ci_failure event ignored: unusable repository");
+        return Ok(());
+    }
+    let ev = CiFailureEvent {
+        workflow_name,
+        html_url: safe_ci_url(ev.html_url),
+        ..ev
+    };
+
+    let project = match crate::store::get_project_by_repo(&state.db, ev.provider, &ev.repo).await {
+        Ok(p) => p,
+        Err(_) => {
+            tracing::debug!(repo = %ev.repo, "ci_failure ignored: repo has no synced project");
+            return Ok(());
+        }
+    };
+
+    let setting = match setting_for(&state.db, "ci_failure").await? {
+        Some(s) => s,
+        None => return Ok(()),
+    };
+    if !setting.enabled {
+        return Ok(());
+    }
+    let owner = setting.owner.trim().to_string();
+    let title = ci_title(&ev);
+
+    // Dedupe before the gate: a redelivery of an already-carded failure
+    // reuses the card (and tops up its dispatch if none stands) without
+    // burning another ci_failure slot.
+    if let Some(existing) = find_open_ci_issue(&state.db, project.id, &title).await? {
+        let active = crate::store::dispatch_for_issue(&state.db, existing.id)
+            .await?
+            .is_some_and(|d| d.status == "active" || d.status == "claimed");
+        if !active {
+            let (_dispatched, detail) = dispatch_ci_issue(state, &existing, &ev, &owner).await;
+            tracing::info!(key = %existing.key, %detail, "ci_failure redelivery reused the existing card");
+        }
+        return Ok(());
+    }
+
+    let detail = format!("CI failure {} on {}", ev.workflow_name, ev.repo);
+    let outcome = try_acquire(&state.db, "ci_failure", &detail, None).await?;
+    match outcome.decision {
+        AcquireDecision::Disabled => return Ok(()),
+        AcquireDecision::CapReached | AcquireDecision::Cooldown => return Ok(()),
+        AcquireDecision::Allowed => {}
+    }
+    let run_id = outcome.run_id.expect("allowed carries a run id");
+
+    let reporter = automation_user_id(&state.db).await;
+    let new_issue = crate::dto::NewIssue {
+        title: title.clone(),
+        body: ci_body(&ev, &owner),
+        project: Some(project.id.to_string()),
+        status: None,
+        priority: Some(breadboard_core::Priority::High),
+        estimate: None,
+        assignee_id: None,
+        epic_id: None,
+        cycle_id: None,
+        labels: vec!["ci-failure".to_string()],
+    };
+    let created = crate::store::create_issue(&state.db, &new_issue, reporter).await;
+    match created {
+        Ok(issue) => {
+            let (dispatched, dispatch_detail) = dispatch_ci_issue(state, &issue, &ev, &owner).await;
+            let finish_detail = if owner.is_empty() {
+                dispatch_detail
+            } else if dispatched {
+                format!("card {} created; {}", issue.key, dispatch_detail)
+            } else {
+                dispatch_detail
+            };
+            finish_run(&state.db, run_id, true, &finish_detail).await?;
+            tracing::info!(
+                key = %issue.key,
+                dispatched,
+                "ci_failure card created"
+            );
+            Ok(())
+        }
+        Err(e) => {
+            finish_run(&state.db, run_id, false, "card creation failed").await?;
+            Err(anyhow::Error::from(e).context("creating the ci_failure card"))
+        }
+    }
 }
 
 // --- handlers -------------------------------------------------------------

@@ -117,7 +117,11 @@ fn bound(text: &str, max: usize) -> String {
 /// Wake the dispatched agent with a DM naming the issue. Best effort: the
 /// dispatch row and the card queue are the durable record, so a chat failure
 /// is logged and never rolls the assignment back.
-async fn notify_dispatch(app: &AppState, actor: &DispatchActor, record: &IssueDispatchRecord) {
+pub(crate) async fn notify_dispatch(
+    app: &AppState,
+    actor: &DispatchActor,
+    record: &IssueDispatchRecord,
+) {
     let who = actor.agent_name.as_deref().unwrap_or(&actor.login);
     let mut body = format!(
         "Dispatch: {} \"{}\" is assigned to you by {who}. Only your agent name can claim it while this dispatch stands; unassigning returns it to the claim pool.",
