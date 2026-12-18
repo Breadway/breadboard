@@ -30,6 +30,8 @@
     "test:drawer-title": "node tests/issue-drawer-title.browser.mjs",
     "test:chat-composer": "node tests/chat-composer.browser.mjs",
     "test:agent-dialog-focus": "node tests/agent-dialog-focus.browser.mjs",
+    "test:chat-mentions": "node tests/chat-mentions.browser.mjs",
+    "test:chat-mentions-static": "node tests/chat-mentions.static.mjs",
     "test:agent-filters-narrow": "node tests/agent-filters-narrow.browser.mjs",
     "test:agents-error": "node tests/agents-error.browser.mjs",
     "test:review-outcome": "node tests/review-outcome.browser.mjs",
