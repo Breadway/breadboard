@@ -32,7 +32,7 @@
               noteTextColor: "#d6cec4",
               fontSize: "15px",
             },
-            flowchart: { htmlLabels: false, useMaxWidth: true, padding: 14 },
+            flowchart: { useMaxWidth: true, padding: 14 },
             gantt: {
               fontSize: 14,
               sectionFontSize: 14,
