@@ -62,7 +62,7 @@ pub const TRIGGERS: &[TriggerDef] = &[
         key: "ci_failure",
         label: "CI failure creates a card",
         description:
-            "When CI fails on a bread repo, create an issue card for it and dispatch it to the owning agent named in Owner.",
+            "When CI fails on a bread repo, create an issue card for it and dispatch it to the owning agent named in Owner (subject to this cap and cooldown; see BB-282).",
         cooldown_mins: 60,
         max_runs_per_day: 20,
     },
@@ -584,6 +584,105 @@ pub enum SweepOutcome {
     Completed { areas: usize, created: usize },
 }
 
+// --- CI failure ingestion (BB-282) ---------------------------------------
+
+/// One normalized CI failure candidate from a webhook delivery. The webhook
+/// layer authenticates (existing HMAC check) and strict-decodes the fields
+/// below; this struct is the only shape the ingestion logic trusts.
+#[derive(Debug, Clone)]
+pub struct CiFailureEvent {
+    pub provider: breadboard_core::GitProvider,
+    pub repo: String,
+    pub workflow_name: String,
+    pub action: String,
+    pub conclusion: String,
+    pub head_branch: Option<String>,
+    pub head_sha: Option<String>,
+    pub html_url: Option<String>,
+    pub pr_number: Option<i64>,
+    pub run_id: Option<i64>,
+}
+
+fn ci_ref_part(ev: &CiFailureEvent) -> String {
+    if let Some(sha) = ev
+        .head_sha
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return format!("{}@{}", ev.repo, sha.chars().take(7).collect::<String>());
+    }
+    if let Some(run) = ev.run_id {
+        return format!("{}@run-{}", ev.repo, run);
+    }
+    if let Some(pr) = ev.pr_number {
+        return format!("{}#{}", ev.repo, pr);
+    }
+    if let Some(branch) = ev
+        .head_branch
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return format!("{}:{}", ev.repo, branch);
+    }
+    format!("{}@unknown-ref", ev.repo)
+}
+
+fn ci_title(ev: &CiFailureEvent) -> String {
+    format!(
+        "CI failed: {} ({})",
+        bound_detail(ev.workflow_name.trim())
+            .chars()
+            .take(80)
+            .collect::<String>(),
+        ci_ref_part(ev)
+    )
+}
+
+fn ci_body(ev: &CiFailureEvent, owner: &str) -> String {
+    let mut body = format!(
+        "CI failure reported by webhook ingestion (BB-282).\n\n- Workflow or check: {}\n- Repository: {}\n- Branch: {}\n- Head: {}\n",
+        ev.workflow_name.trim(),
+        ev.repo,
+        ev.head_branch.as_deref().unwrap_or("unknown"),
+        ev.head_sha.as_deref().unwrap_or("unknown"),
+    );
+    if let Some(pr) = ev.pr_number {
+        body.push_str(&format!("- Pull request: #{pr}\n"));
+    }
+    if let Some(url) = ev.html_url.as_deref() {
+        body.push_str(&format!("- Run: {url}\n"));
+    }
+    body.push_str(&format!(
+        "\nCreated by the ci_failure automation trigger for owning agent {}.\n",
+        if owner.is_empty() {
+            "(unconfigured)"
+        } else {
+            owner
+        }
+    ));
+    body
+}
+
+/// A provider URL is only carried into the card body when it is a plain
+/// http(s) URL with no whitespace or markup characters. Anything else is
+/// dropped (fail closed on the link, not on the whole event).
+fn safe_ci_url(raw: Option<String>) -> Option<String> {
+    let url = raw?.trim().to_string();
+    if url.is_empty()
+        || !(url.starts_with("https://") || url.starts_with("http://"))
+        || url
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '<' | '>' | '`'))
+    {
+        return None;
+    }
+    Some(url)
+}
+
+/// The instance owner for attribution of automation-created work: the
+/// oldest account, matching the operator surfaces. None on a userless DB.
 async fn automation_user_id(db: &SqlitePool) -> Option<i64> {
     sqlx::query_scalar("SELECT MIN(id) FROM users")
         .fetch_optional(db)
@@ -626,6 +725,29 @@ async fn sweep_project(db: &SqlitePool, state: &AppState) -> Option<(i64, String
 /// One still-open issue with an exact deterministic title in a project:
 /// the sweep dedupe lookup (one card per area per day).
 async fn find_open_titled_issue(
+    db: &SqlitePool,
+    project_id: i64,
+    title: &str,
+) -> AppResult<Option<breadboard_core::Issue>> {
+    let found: Option<(i64, String)> = sqlx::query_as(
+        "SELECT id, key FROM issues
+          WHERE project_id = ?1 AND title = ?2 AND status != 'done'
+          ORDER BY id ASC LIMIT 1",
+    )
+    .bind(project_id)
+    .bind(title)
+    .fetch_optional(db)
+    .await?;
+    match found {
+        Some((_, key)) => Ok(Some(crate::store::get_issue_by_key(db, &key).await?)),
+        None => Ok(None),
+    }
+}
+
+/// Find a still-open issue with the deterministic CI failure title in this
+/// project. This is the dedupe key: redeliveries of the same failure event
+/// compute the same title and reuse the card instead of filing duplicates.
+async fn find_open_ci_issue(
     db: &SqlitePool,
     project_id: i64,
     title: &str,
@@ -807,6 +929,170 @@ pub fn spawn_sweep_scheduler(state: AppState) {
             }
         }
     });
+}
+
+/// Dispatch a CI failure card to the owning agent named in the ci_failure
+/// settings, through the normal dispatch path (dispatch_rate gate included)
+/// and its DM wake-up. Returns (dispatched, detail) for the run record:
+/// every refusal is a detail string, never a silent drop.
+async fn dispatch_ci_issue(
+    state: &AppState,
+    issue: &breadboard_core::Issue,
+    ev: &CiFailureEvent,
+    owner: &str,
+) -> (bool, String) {
+    if owner.trim().is_empty() {
+        return (
+            false,
+            "card created; no owning agent configured (set the ci_failure owner to dispatch)"
+                .to_string(),
+        );
+    }
+    let Some(user_id) = automation_user_id(&state.db).await else {
+        return (
+            false,
+            "card created; no user exists to attribute the dispatch".to_string(),
+        );
+    };
+    let actor = crate::store::DispatchActor {
+        user_id,
+        login: "automation".to_string(),
+        agent_name: None,
+    };
+    let note = format!(
+        "CI failure in {} ({}): {}",
+        ev.repo,
+        ev.workflow_name.trim(),
+        ev.html_url.as_deref().unwrap_or("see the card")
+    );
+    match crate::store::create_issue_dispatch(
+        &state.db,
+        issue,
+        owner,
+        &actor,
+        &note,
+        &state.config.claim_limits(),
+    )
+    .await
+    {
+        Ok(record) => {
+            crate::dispatch::notify_dispatch(state, &actor, &record).await;
+            (true, format!("dispatched to {owner}"))
+        }
+        Err(e) => (false, format!("card created; dispatch refused: {e}")),
+    }
+}
+
+/// Ingest one normalized CI event. Fail-closed contract: anything that is
+/// not a completed failure with a usable repository and workflow name is
+/// ignored (the webhook still answers 200 so the host does not retry
+/// poison deliveries). Disabled trigger, unknown repo, cap and cooldown
+/// all stop here with at most the recorded refusal; no card is created.
+pub async fn ingest_ci_failure(state: &AppState, ev: CiFailureEvent) -> anyhow::Result<()> {
+    if ev.action != "completed" || ev.conclusion != "failure" {
+        return Ok(());
+    }
+    let workflow_name = ev.workflow_name.trim().to_string();
+    if workflow_name.is_empty() || workflow_name.chars().count() > 200 {
+        tracing::warn!(repo = %ev.repo, "ci_failure event ignored: unusable workflow name");
+        return Ok(());
+    }
+    let repo_ok = ev.repo.split_once('/').is_some_and(|(owner, name)| {
+        !owner.is_empty()
+            && !name.is_empty()
+            && ev
+                .repo
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/'))
+    });
+    if !repo_ok {
+        tracing::warn!(repo = %ev.repo, "ci_failure event ignored: unusable repository");
+        return Ok(());
+    }
+    let ev = CiFailureEvent {
+        workflow_name,
+        html_url: safe_ci_url(ev.html_url),
+        ..ev
+    };
+
+    let project = match crate::store::get_project_by_repo(&state.db, ev.provider, &ev.repo).await {
+        Ok(p) => p,
+        Err(_) => {
+            tracing::debug!(repo = %ev.repo, "ci_failure ignored: repo has no synced project");
+            return Ok(());
+        }
+    };
+
+    let setting = match setting_for(&state.db, "ci_failure").await? {
+        Some(s) => s,
+        None => return Ok(()),
+    };
+    if !setting.enabled {
+        return Ok(());
+    }
+    let owner = setting.owner.trim().to_string();
+    let title = ci_title(&ev);
+
+    // Dedupe before the gate: a redelivery of an already-carded failure
+    // reuses the card (and tops up its dispatch if none stands) without
+    // burning another ci_failure slot.
+    if let Some(existing) = find_open_ci_issue(&state.db, project.id, &title).await? {
+        let active = crate::store::dispatch_for_issue(&state.db, existing.id)
+            .await?
+            .is_some_and(|d| d.status == "active" || d.status == "claimed");
+        if !active {
+            let (_dispatched, detail) = dispatch_ci_issue(state, &existing, &ev, &owner).await;
+            tracing::info!(key = %existing.key, %detail, "ci_failure redelivery reused the existing card");
+        }
+        return Ok(());
+    }
+
+    let detail = format!("CI failure {} on {}", ev.workflow_name, ev.repo);
+    let outcome = try_acquire(&state.db, "ci_failure", &detail, None).await?;
+    match outcome.decision {
+        AcquireDecision::Disabled => return Ok(()),
+        AcquireDecision::CapReached | AcquireDecision::Cooldown => return Ok(()),
+        AcquireDecision::Allowed => {}
+    }
+    let run_id = outcome.run_id.expect("allowed carries a run id");
+
+    let reporter = automation_user_id(&state.db).await;
+    let new_issue = crate::dto::NewIssue {
+        title: title.clone(),
+        body: ci_body(&ev, &owner),
+        project: Some(project.id.to_string()),
+        status: None,
+        priority: Some(breadboard_core::Priority::High),
+        estimate: None,
+        assignee_id: None,
+        epic_id: None,
+        cycle_id: None,
+        labels: vec!["ci-failure".to_string()],
+    };
+    let created = crate::store::create_issue(&state.db, &new_issue, reporter).await;
+    match created {
+        Ok(issue) => {
+            let (dispatched, dispatch_detail) = dispatch_ci_issue(state, &issue, &ev, &owner).await;
+            let finish_detail = if owner.is_empty() {
+                dispatch_detail
+            } else if dispatched {
+                format!("card {} created; {}", issue.key, dispatch_detail)
+            } else {
+                dispatch_detail
+            };
+            finish_run(&state.db, run_id, true, &finish_detail).await?;
+            tracing::info!(
+                key = %issue.key,
+                dispatched,
+                "ci_failure card created"
+            );
+            Ok(())
+        }
+        Err(e) => {
+            finish_run(&state.db, run_id, false, "card creation failed").await?;
+            Err(anyhow::Error::from(e).context("creating the ci_failure card"))
+        }
+    }
 }
 
 // --- handlers -------------------------------------------------------------

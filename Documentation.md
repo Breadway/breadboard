@@ -665,12 +665,25 @@ Server-side consumers today:
   disabled, ticks write no runs and create nothing. The scheduler only
   schedules: the sweep agent does the auditing work itself.
 
-One trigger remains an unwired follow-up and must not be read as enforced:
-`ci_failure` is filed separately as BB-282 (CI event ingestion does not
-exist yet: the webhook handlers currently accept issues, comments and pull
-requests only, so no CI failure reaches the server to act on). By contrast,
-`nightly_sweep`, `dispatch_rate`, `launch_rate`, `pr_merged_verify` and
-`stale_claim` are enforced by their paths as described above.
+- `ci_failure` (BB-282): the existing HMAC-authenticated Forgejo and GitHub
+  webhook endpoints also accept `workflow_run` and `check_run` events (no
+  new credentials; the endpoint signature check runs before any decoding).
+  A completed failure event for a synced repo project acquires a run slot,
+  creates an issue card (deterministic title from workflow, repo and head
+  sha or run id, so redeliveries dedupe onto the still-open card), and
+  dispatches it to the owning agent named in the trigger Owner through the
+  normal dispatch path (dispatch_rate gate included, with the DM wake-up).
+  A blank Owner still creates the card without dispatching. Malformed,
+  non-failure or unresolvable-repo events create nothing. When disabled,
+  events are accepted and ignored with no rows written.
+
+All six triggers are now enforced by their paths as described above,
+with two recorded caveats: the `ci_failure` payload field names follow
+the Forgejo/GitHub `workflow_run` and `check_run` shapes and need
+verification against one live delivery on the host before enabling in
+production (the BB-282 operator step), and `nightly_sweep` scheduling is
+the in-server timer described above (BB-283), not an external scheduler.
+No trigger remains unwired.
 
 ### Review requests
 

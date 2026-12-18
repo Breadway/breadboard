@@ -53,6 +53,80 @@ struct PrPayload {
     repository: Repository,
 }
 
+/// CI failure deliveries (BB-282): `workflow_run` and `check_run` events on
+/// either provider endpoint. Authentication is the endpoint's existing
+/// HMAC verification, applied before this decoding ever runs. Only the
+/// fields the ingestion trusts are modelled; anything missing or mistyped
+/// fails closed in `automation::ingest_ci_failure` with no card created.
+/// Real host payloads carry many more fields than these, which serde
+/// ignores by default.
+#[derive(Deserialize)]
+struct CiHookPayload {
+    #[serde(default)]
+    action: String,
+    #[serde(default)]
+    workflow_run: Option<CiRunObject>,
+    #[serde(default)]
+    check_run: Option<CiCheckRunObject>,
+    #[serde(default)]
+    repository: Option<CiRepoObject>,
+}
+
+#[derive(Deserialize)]
+struct CiRepoObject {
+    #[serde(default)]
+    full_name: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CiPrRef {
+    number: i64,
+}
+
+#[derive(Deserialize)]
+struct CiRunObject {
+    #[serde(default)]
+    id: Option<i64>,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    conclusion: Option<String>,
+    #[serde(default)]
+    head_branch: Option<String>,
+    #[serde(default)]
+    head_sha: Option<String>,
+    #[serde(default)]
+    html_url: Option<String>,
+    #[serde(default)]
+    pull_requests: Vec<CiPrRef>,
+    #[serde(default)]
+    repository: Option<CiRepoObject>,
+}
+
+#[derive(Deserialize)]
+struct CiCheckRunObject {
+    #[serde(default)]
+    id: Option<i64>,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    conclusion: Option<String>,
+    #[serde(default)]
+    html_url: Option<String>,
+    #[serde(default)]
+    pull_requests: Vec<CiPrRef>,
+    #[serde(default)]
+    check_suite: Option<CiCheckSuiteObject>,
+}
+
+#[derive(Deserialize)]
+struct CiCheckSuiteObject {
+    #[serde(default)]
+    head_branch: Option<String>,
+    #[serde(default)]
+    head_sha: Option<String>,
+}
+
 pub async fn handle_forgejo(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -91,6 +165,10 @@ pub async fn handle_forgejo(
         },
         "pull_request" => match serde_json::from_slice::<PrPayload>(&body) {
             Ok(p) => apply_pr(&state, GitProvider::Forgejo, p).await,
+            Err(e) => Err(e.into()),
+        },
+        "workflow_run" | "check_run" => match serde_json::from_slice::<CiHookPayload>(&body) {
+            Ok(p) => apply_ci_failure(&state, GitProvider::Forgejo, p).await,
             Err(e) => Err(e.into()),
         },
         other => {
@@ -141,6 +219,10 @@ pub async fn handle_github(
             Ok(p) => apply_gh_pr(&state, p).await,
             Err(e) => Err(e.into()),
         },
+        "workflow_run" | "check_run" => match serde_json::from_slice::<CiHookPayload>(&body) {
+            Ok(p) => apply_ci_failure(&state, GitProvider::Github, p).await,
+            Err(e) => Err(e.into()),
+        },
         "installation" => match serde_json::from_slice::<GhInstallationPayload>(&body) {
             Ok(p) => apply_gh_installation(&state, p).await,
             Err(e) => Err(e.into()),
@@ -153,6 +235,54 @@ pub async fn handle_github(
     };
 
     finish(event, result)
+}
+
+/// Normalize one CI delivery into the ingestion event (BB-282). A delivery
+/// with neither object is ignored here; field-level validation and every
+/// refusal live in `automation::ingest_ci_failure`.
+async fn apply_ci_failure(
+    state: &AppState,
+    provider: GitProvider,
+    p: CiHookPayload,
+) -> anyhow::Result<()> {
+    let repo_of = |payload_repo: Option<CiRepoObject>| {
+        p.repository
+            .as_ref()
+            .and_then(|r| r.full_name.clone())
+            .or_else(|| payload_repo.and_then(|r| r.full_name))
+            .unwrap_or_default()
+    };
+    let ev = if let Some(run) = p.workflow_run {
+        crate::automation::CiFailureEvent {
+            provider,
+            repo: repo_of(run.repository),
+            workflow_name: run.name,
+            action: p.action.clone(),
+            conclusion: run.conclusion.unwrap_or_default(),
+            head_branch: run.head_branch,
+            head_sha: run.head_sha,
+            html_url: run.html_url,
+            pr_number: run.pull_requests.first().map(|pr| pr.number),
+            run_id: run.id,
+        }
+    } else if let Some(check) = p.check_run {
+        let suite = check.check_suite;
+        crate::automation::CiFailureEvent {
+            provider,
+            repo: repo_of(None),
+            workflow_name: check.name,
+            action: p.action.clone(),
+            conclusion: check.conclusion.unwrap_or_default(),
+            head_branch: suite.as_ref().and_then(|s| s.head_branch.clone()),
+            head_sha: suite.and_then(|s| s.head_sha),
+            html_url: check.html_url,
+            pr_number: check.pull_requests.first().map(|pr| pr.number),
+            run_id: check.id,
+        }
+    } else {
+        return Ok(());
+    };
+    crate::automation::ingest_ci_failure(state, ev).await
 }
 
 fn finish(event: String, result: anyhow::Result<()>) -> StatusCode {
