@@ -18,7 +18,7 @@ use sqlx::SqlitePool;
 
 use breadboard_core::{ArtifactKind, IssueArtifact};
 
-use crate::auth::AuthUser;
+use crate::auth::{AuthContext, AuthUser};
 use crate::error::{AppError, AppResult};
 use crate::{access, store, AppState};
 
@@ -324,7 +324,7 @@ pub(crate) struct UploadInput {
 
 pub(crate) async fn save_artifact(
     app: &AppState,
-    user: &AuthUser,
+    user: &AuthContext,
     key: &str,
     input: UploadInput,
 ) -> AppResult<IssueArtifact> {
@@ -416,13 +416,19 @@ pub(crate) async fn save_artifact(
 }
 
 /// The uploader is the verified agent name when supplied, or `human:<login>`.
-/// A named agent must belong to the caller, matching chat attribution.
+/// A named agent must belong to the caller, matching chat attribution. The
+/// presented name is also an identity assertion (BB-277): a bound agent
+/// credential must present its minted name here, a credential with no bound
+/// name may not present any name, and human credentials keep attribution
+/// under the ownership checks below. This one resolution backs both the
+/// multipart and base64 routes (and the MCP attach tools through them).
 async fn resolve_uploader(
     app: &AppState,
-    user: &AuthUser,
+    user: &AuthContext,
     agent_name: Option<&str>,
     session_id: Option<&str>,
 ) -> AppResult<(String, Option<String>)> {
+    user.require_presented_agent_name(agent_name)?;
     let session_id = session_id
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -430,14 +436,14 @@ async fn resolve_uploader(
     match agent_name.map(str::trim).filter(|s| !s.is_empty()) {
         Some(name) => {
             let normalized =
-                store::ensure_agent_writable(&app.db, user.0.id, name, session_id.as_deref())
+                store::ensure_agent_writable(&app.db, user.user.id, name, session_id.as_deref())
                     .await?;
-            if !store::user_has_agent(&app.db, user.0.id, &normalized).await? {
+            if !store::user_has_agent(&app.db, user.user.id, &normalized).await? {
                 return Err(AppError::forbidden());
             }
             Ok((normalized, session_id))
         }
-        None => Ok((format!("human:{}", user.0.login), None)),
+        None => Ok((format!("human:{}", user.user.login), None)),
     }
 }
 
@@ -454,11 +460,11 @@ pub async fn list(
 
 pub async fn upload(
     State(app): State<AppState>,
-    user: AuthUser,
+    user: AuthContext,
     Path(key): Path<String>,
     mut multipart: Multipart,
 ) -> AppResult<(StatusCode, Json<IssueArtifact>)> {
-    access::require_issue_edit(&app.db, user.0.id, &key).await?;
+    access::require_issue_edit(&app.db, user.user.id, &key).await?;
     let mut filename = "file".to_string();
     let mut mime = None;
     let mut bytes = Vec::new();
@@ -577,7 +583,7 @@ pub struct ArtifactBase64 {
 /// Base64 variant for the MCP server and other JSON-only clients.
 pub async fn upload_base64(
     State(app): State<AppState>,
-    user: AuthUser,
+    user: AuthContext,
     Path(key): Path<String>,
     Json(body): Json<ArtifactBase64>,
 ) -> AppResult<(StatusCode, Json<IssueArtifact>)> {

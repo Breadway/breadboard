@@ -372,7 +372,7 @@ neither is valid.
 | `POST` | `/auth/github/disconnect` | remove the GitHub identity from the current user; `204`. Installations stay until uninstalled on GitHub |
 | `POST` | `/auth/logout` | clear the session; `204` |
 
-| `POST` | `/api/issues/{key}/dispatch` | `{ agent_name, from_agent_name?, note? }`: assign the issue to a named agent (BB-155). Requires issue-edit rights, like claiming. The target must be a known roster name, not paused, and below both live claim budgets, and the issue must not already hold an exclusive claim; refusals are `409` naming the gate and write no row (no fallback to first-come claiming). A new dispatch replaces any active one (kept as cleared history). The target is woken with a chat DM naming the issue. Dispatcher identity: a session-cookie human dispatches as themselves (presenting `from_agent_name` there is `403`); an agent credential dispatches only as the identity its token was minted for (mismatch `403`); a human bearer token (CLI/MCP) may present `from_agent_name` as attribution, the same trust level as claim `agent_name`. Self-dispatch is `400`. Returns the dispatch record |
+| `POST` | `/api/issues/{key}/dispatch` | `{ agent_name, from_agent_name?, note? }`: assign the issue to a named agent (BB-155). Requires issue-edit rights, like claiming. The target must be a known roster name, not paused, and below both live claim budgets, and the issue must not already hold an exclusive claim; refusals are `409` naming the gate and write no row (no fallback to first-come claiming). A new dispatch replaces any active one (kept as cleared history). The target is woken with a chat DM naming the issue. Dispatcher identity: a session-cookie human dispatches as themselves (presenting `from_agent_name` there is `403`); an agent credential dispatches only as the identity its token was minted for (mismatch `403`); a human bearer token (CLI/MCP) may present `from_agent_name` as attribution under the human credential rules in the identity boundary (BB-277). Self-dispatch is `400`. Returns the dispatch record |
 | `GET` | `/api/issues/{key}/dispatch` | `{ dispatch }`: the newest dispatch row for the issue (`active`, `claimed` or `cleared`), or `null` when never dispatched. Read access to the issue required |
 | `POST` | `/api/issues/{key}/dispatch/clear` | `{ from_agent_name? }`: unassign, returning the issue to the claim pool. A human with issue-edit rights may always clear; an agent may clear only its own dispatch or one dispatched to it (`403` otherwise). `404` when nothing is active. Returns the cleared record |
 | `GET` | `/api/agents/{name}/dispatches` | the active dispatch queue for one agent, oldest first. Owner-scoped like the roster: instance owner sees any queue, other users only agents they own |
@@ -740,9 +740,32 @@ of the human principal check. Tokens minted before migration 0037 default to
 the agent principal (fail closed): they keep working for agent surfaces but
 can no longer record decisions, so a human who needs a bearer credential runs
 the device flow again. A decision records the deciding principal and bearer
-token id on the ask and in the audit event metadata. The recorded agent name
-on an agent token is audit context; it is not yet enforced as a per-request
-identity binding on agent writes.
+token id on the ask and in the audit event metadata.
+
+The recorded agent name on an agent token is enforced per request (BB-277).
+Authentication carries the bound name on the request context, and on agent
+writes that assert an identity an agent credential must present or resolve
+to that bound name: claims, heartbeats and releases (including resolved
+claim names and heartbeat rename targets), registration under an explicit
+name, agent message and roster management by path name, chat author and
+push identity, artifact uploads (multipart and base64, including the MCP
+attach tools through the shared server resolution), approval ask creation,
+revision, agent comments, withdrawal and maintenance window updates, review
+outcomes, commit attribution, and dispatch (which already bound this way).
+A mismatch is `403`. For a bound
+credential, omitting the name where the write itself is the assertion is
+also `403`, so it never falls back to the human identity on those surfaces.
+A credential with no bound name (a pre-0037 token) may not present any agent
+name at all, matching the dispatch rule. A rename by the holding session
+moves the bound name on that
+user's agent tokens in the same transaction, so the renamed agent keeps
+proving its identity. Unbound by design: human credentials (session cookies
+and human bearer tokens) may still present any owned agent name as
+attribution, with the existing ownership and session gates applying at each
+surface; naming a target is not asserting an identity (the dispatch target,
+a review request's reviewer, an orchestrator parent, a chat recipient); and
+operator surfaces that already refuse agent principals outright (approval
+decisions, freezes, agent launch, minting agent tokens) are unchanged.
 
 A decision is one-shot. Only `pending` can be decided, and two decisions race
 safely because the status update is conditional. `approve` and `decline` are
@@ -943,7 +966,10 @@ Evidence lives on the issue as a typed artifact rather than in prose comments.
 Kinds are `bench`, `screenshot`, `ci-log`, `diff`, `trace` and `other`. An
 upload is authenticated and may optionally name a comment (`comment_id`) and a
 review request (`review_ref`, a key or URL). The row records the uploader agent
-and its session id; a web upload made by a human records `human:<login>`.
+and its session id; a web upload made by a human records `human:<login>`. A
+presented `agent_name` asserts the uploader identity: an agent credential
+must present the name its token was minted for, and no credential may present
+a name its token does not prove (BB-277).
 
 Files live under `<upload-dir>/artifacts/` with a server-generated name. Rows
 are immutable: a database trigger rejects `UPDATE`, and there is no update or

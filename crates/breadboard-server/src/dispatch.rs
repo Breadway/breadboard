@@ -12,13 +12,15 @@
 //!     Presenting an agent name from that surface is refused, the same rule
 //!     as approval decisions.
 //!   * An agent credential (BB-258) dispatches only as the identity its
-//!     token was minted for, read back from the token row. A mismatched (or
-//!     missing) presented name fails closed. This is the one path where the
-//!     dispatcher identity is proven rather than presented.
+//!     token was minted for, carried on the authenticated context since
+//!     BB-277. A mismatched (or missing) presented name fails closed. This
+//!     bound check now applies across the agent writes in `api.rs` as well;
+//!     dispatch keeps its own resolution because it also derives the
+//!     dispatcher identity for the record.
 //!   * A human bearer token (CLI/MCP under a user credential) dispatching
 //!     for an orchestrator presents `from_agent_name`, recorded as
-//!     attribution: the same trust level claim `agent_name` has always had
-//!     (per-agent attribution is not yet identity-proof, BB-277 follow-up).
+//!     attribution under the human credential rules (BB-277): the account
+//!     holder may present an owned name, and ownership gates still apply.
 //!
 //! Every dispatcher must already pass the issue-edit gate a claim requires.
 //! Dispatch respects pause and budgets at assign time (see

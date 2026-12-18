@@ -104,11 +104,23 @@ impl PrincipalKind {
 /// An authenticated request with its credential principal. `token_id` is the
 /// `api_tokens` row for bearer credentials and None for a web session, so an
 /// operator action can be attributed to the exact credential that made it.
+/// `agent_name` is the identity an agent credential was minted for, read from
+/// the token row at authentication time (BB-277); it is None for human
+/// credentials and for agent tokens minted without an identity.
 #[derive(Debug, Clone)]
 pub struct AuthContext {
     pub user: User,
     pub principal: PrincipalKind,
     pub token_id: Option<i64>,
+    pub agent_name: Option<String>,
+}
+
+/// Canonical comparison form for agent identity binding. Agent names in this
+/// codebase treat spaces and hyphens as the same separator (see the match
+/// helpers in approvals and reviews), so binding uses the same equivalence
+/// instead of inventing a stricter one for tokens.
+fn canonical_agent_identity(name: &str) -> String {
+    name.trim().to_lowercase().replace(' ', "-")
 }
 
 impl AuthContext {
@@ -121,6 +133,110 @@ impl AuthContext {
             Err(AppError::forbidden_msg(
                 "operator-only actions require a human credential; agent credentials are refused",
             ))
+        }
+    }
+
+    pub fn is_agent(&self) -> bool {
+        matches!(self.principal, PrincipalKind::Agent)
+    }
+
+    /// The identity this credential proves, when it proves one. Only agent
+    /// credentials carry a bound name; human credentials return None here
+    /// even when a request presents an agent name as attribution.
+    fn proven_agent_name(&self) -> Option<String> {
+        if !self.is_agent() {
+            return None;
+        }
+        self.agent_name
+            .as_deref()
+            .map(canonical_agent_identity)
+            .filter(|name| !name.is_empty())
+    }
+
+    fn binding_mismatch(&self) -> AppError {
+        AppError::forbidden_msg("agent_name does not match this credential's agent identity")
+    }
+
+    fn binding_missing_proven(&self) -> AppError {
+        AppError::forbidden_msg(
+            "this agent credential carries no agent identity; agent writes require a named agent credential",
+        )
+    }
+
+    /// Enforce the token binding on an identity the caller presented. Human
+    /// credentials always pass: a presented name under a human credential is
+    /// attribution by the account holder, still gated by the ownership
+    /// checks at each call site. An agent credential passes when it presents
+    /// nothing (the caller resolves the effective name separately and checks
+    /// it with `enforce_agent_name`) or when the presented name matches the
+    /// identity its token was minted for.
+    pub fn enforce_presented_agent_name(&self, presented: Option<&str>) -> AppResult<()> {
+        if !self.is_agent() {
+            return Ok(());
+        }
+        match presented.map(str::trim).filter(|name| !name.is_empty()) {
+            // Nothing presented asserts nothing. The caller checks the
+            // resolved effective name with `enforce_agent_name` where the
+            // write acts under one, and that check is what fails closed for
+            // a credential with no bound identity.
+            None => Ok(()),
+            Some(name) => {
+                let proven =
+                    self.proven_agent_name().ok_or_else(|| self.binding_missing_proven())?;
+                if canonical_agent_identity(name) == proven {
+                    Ok(())
+                } else {
+                    Err(self.binding_mismatch())
+                }
+            }
+        }
+    }
+
+    /// Enforce the token binding on the effective agent name a write will act
+    /// under, whether that name was presented in the request or resolved by
+    /// the server from a claim, a path parameter or a session. Human
+    /// credentials always pass, for the reason above.
+    pub fn enforce_agent_name(&self, effective: &str) -> AppResult<()> {
+        if !self.is_agent() {
+            return Ok(());
+        }
+        let proven = self.proven_agent_name().ok_or_else(|| self.binding_missing_proven())?;
+        if canonical_agent_identity(effective) == proven {
+            Ok(())
+        } else {
+            Err(self.binding_mismatch())
+        }
+    }
+
+    /// Enforce the token binding where the write itself is the identity
+    /// assertion, so omitting the name is not a way around it. A bound agent
+    /// credential (one whose token row carries an identity) must present
+    /// that name here. An agent credential with no bound identity may omit
+    /// the name and act under the account identity exactly as a pre-BB-277
+    /// legacy token could, but presenting any name still fails, because
+    /// there is no binding it could match. Human credentials may present any
+    /// name (or none, where the route allows speaking as the human) exactly
+    /// as before.
+    pub fn require_presented_agent_name(&self, presented: Option<&str>) -> AppResult<()> {
+        if !self.is_agent() {
+            return Ok(());
+        }
+        match presented.map(str::trim).filter(|name| !name.is_empty()) {
+            None => match self.proven_agent_name() {
+                Some(_) => Err(AppError::forbidden_msg(
+                    "agent_name is required and must match this credential's agent identity",
+                )),
+                None => Ok(()),
+            },
+            Some(name) => {
+                let proven =
+                    self.proven_agent_name().ok_or_else(|| self.binding_missing_proven())?;
+                if canonical_agent_identity(name) == proven {
+                    Ok(())
+                } else {
+                    Err(self.binding_mismatch())
+                }
+            }
         }
     }
 }
@@ -164,15 +280,24 @@ pub async fn authenticate_context(app: &AppState, headers: &HeaderMap) -> AppRes
     if let Some(value) = headers.get(header::AUTHORIZATION) {
         if let Some(token) = value.to_str().ok().and_then(|v| v.strip_prefix("Bearer ")) {
             let hash = sha256_hex(token.trim());
-            let row: Option<(i64, i64, String)> = sqlx::query_as(
-                "SELECT id, user_id, principal_kind FROM api_tokens WHERE token_hash = ?1",
+            let row: Option<(i64, i64, String, Option<String>)> = sqlx::query_as(
+                "SELECT id, user_id, principal_kind, principal_agent_name FROM api_tokens WHERE token_hash = ?1",
             )
             .bind(&hash)
             .fetch_optional(&app.db)
             .await?;
-            if let Some((token_id, uid, kind)) = row {
+            if let Some((token_id, uid, kind, bound_agent_name)) = row {
                 let Some(principal) = PrincipalKind::parse(&kind) else {
                     return Err(AppError::Unauthorized);
+                };
+                // Only an agent principal carries a bound identity. A name
+                // stored on a human token row (never written by the mint
+                // paths) proves nothing and is ignored.
+                let agent_name = match principal {
+                    PrincipalKind::Agent => bound_agent_name
+                        .map(|name| name.trim().to_string())
+                        .filter(|name| !name.is_empty()),
+                    PrincipalKind::Human => None,
                 };
                 sqlx::query("UPDATE api_tokens SET last_used = ?2 WHERE token_hash = ?1")
                     .bind(&hash)
@@ -184,6 +309,7 @@ pub async fn authenticate_context(app: &AppState, headers: &HeaderMap) -> AppRes
                     user: store::get_user(&app.db, uid).await?,
                     principal,
                     token_id: Some(token_id),
+                    agent_name,
                 });
             }
             return Err(AppError::Unauthorized);
@@ -208,6 +334,7 @@ pub async fn authenticate_context(app: &AppState, headers: &HeaderMap) -> AppRes
                     user: store::get_user(&app.db, uid).await?,
                     principal: PrincipalKind::Human,
                     token_id: None,
+                    agent_name: None,
                 });
             }
             sqlx::query("DELETE FROM sessions WHERE token_hash = ?1")
@@ -230,15 +357,26 @@ pub async fn authenticate(app: &AppState, headers: &HeaderMap) -> AppResult<User
 /// The instance owner is the oldest account. Agents, chat, usage and operator
 /// approvals are not project-scoped, so they are restricted to that account
 /// until per-user agent ownership exists.
-/// The agent identity an agent credential was minted for (BB-155), read back
-/// from the token row. This is what the token proves; a name presented in a
-/// request body under a human bearer token is attribution only and never
-/// resolves through here. Session cookies and human tokens return None.
+/// The agent identity an agent credential was minted for (BB-155), carried on
+/// the authenticated context since BB-277. This is what the token proves; a
+/// name presented in a request body under a human bearer token is attribution
+/// only and never resolves through here. Session cookies and human tokens
+/// return None. The token row is consulted only when a context was built
+/// without the bound name, so dispatch keeps its pre-BB-277 readback for any
+/// such caller.
 pub async fn principal_agent_name(app: &AppState, auth: &AuthContext) -> Option<String> {
-    let token_id = auth.token_id?;
     if !matches!(auth.principal, PrincipalKind::Agent) {
         return None;
     }
+    if let Some(name) = auth
+        .agent_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+    {
+        return Some(name.to_string());
+    }
+    let token_id = auth.token_id?;
     let stored: Option<Option<String>> =
         sqlx::query_scalar("SELECT principal_agent_name FROM api_tokens WHERE id = ?1")
             .bind(token_id)
