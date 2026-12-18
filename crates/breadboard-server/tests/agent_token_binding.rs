@@ -51,10 +51,16 @@ async fn register(c: &reqwest::Client, base: &str, auth: &str, name: &str, sessi
     assert!(resp.status().is_success(), "register {name} failed");
 }
 
-/// Install an agent-principal token. `agent` is the bound identity, or None
-/// for a token minted without one.
-async fn install_agent_token(app: &tu::TestApp, token: &str, agent: Option<&str>) -> String {
-    let id: i64 = sqlx::query_scalar("SELECT id FROM users WHERE login = 'tester'")
+/// Install an agent-principal token for one user. `agent` is the bound
+/// identity, or None for a token minted without one.
+async fn install_agent_token_for(
+    app: &tu::TestApp,
+    login: &str,
+    token: &str,
+    agent: Option<&str>,
+) -> String {
+    let id: i64 = sqlx::query_scalar("SELECT id FROM users WHERE login = ?1")
+        .bind(login)
         .fetch_one(&app.db)
         .await
         .unwrap();
@@ -70,6 +76,18 @@ async fn install_agent_token(app: &tu::TestApp, token: &str, agent: Option<&str>
     .await
     .unwrap();
     format!("Bearer {token}")
+}
+
+async fn install_agent_token(app: &tu::TestApp, token: &str, agent: Option<&str>) -> String {
+    install_agent_token_for(app, "tester", token, agent).await
+}
+
+async fn bound_name(app: &tu::TestApp, token: &str) -> Option<String> {
+    sqlx::query_scalar("SELECT principal_agent_name FROM api_tokens WHERE token_hash = ?1")
+        .bind(sha256_hex(token))
+        .fetch_one(&app.db)
+        .await
+        .unwrap()
 }
 
 async fn claim(
@@ -446,6 +464,236 @@ async fn bound_agent_token_mismatched_name_still_rejected() {
     .await
     .unwrap();
     assert_eq!(bound.as_deref(), Some("bound-agent"));
+}
+
+/// BB-296 takeover guard: bootstrap cannot bind to an existing live identity
+/// owned by the same user, with or without a session_id. The refusal must
+/// leave the victim row untouched and the caller token unbound.
+#[tokio::test]
+async fn unbound_bootstrap_cannot_take_over_existing_live_identity() {
+    let app = tu::spawn().await;
+    let c = reqwest::Client::new();
+    let base = format!("http://{}", app.addr);
+    let human = format!("Bearer {}", app.token);
+    register(&c, &base, &human, "victim-agent", "ses_victim").await;
+    let before: (Option<String>, i64, String) = sqlx::query_as(
+        "SELECT session_id, user_id, last_seen FROM agent_sessions WHERE agent_name = 'victim-agent'",
+    )
+    .fetch_one(&app.db)
+    .await
+    .unwrap();
+    let agent = install_agent_token(&app, "takeover-token-value", None).await;
+
+    // Exact exploit shape: no session_id, existing live name.
+    let res = c
+        .post(format!("{base}/api/agents/register"))
+        .header("authorization", &agent)
+        .json(&json!({ "agent_name": "victim-agent" }))
+        .send()
+        .await
+        .unwrap();
+    let status = res.status().as_u16();
+    let body: Value = res.json().await.unwrap();
+    assert_eq!(status, 409, "omitted session_id takeover refused: {body}");
+    assert_eq!(bound_name(&app, "takeover-token-value").await, None);
+    let after: (Option<String>, i64, String) = sqlx::query_as(
+        "SELECT session_id, user_id, last_seen FROM agent_sessions WHERE agent_name = 'victim-agent'",
+    )
+    .fetch_one(&app.db)
+    .await
+    .unwrap();
+    assert_eq!(after, before, "victim row must not refresh or change");
+
+    // Even with a fresh caller session_id, the existing live name is refused
+    // and no attacker session row is inserted.
+    let res = c
+        .post(format!("{base}/api/agents/register"))
+        .header("authorization", &agent)
+        .json(&json!({ "agent_name": "victim-agent", "session_id": "ses_attacker" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 409, "explicit session takeover refused");
+    let attacker_rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM agent_sessions WHERE session_id = 'ses_attacker'",
+    )
+    .fetch_one(&app.db)
+    .await
+    .unwrap();
+    assert_eq!(attacker_rows, 0, "no attacker session row");
+    assert_eq!(bound_name(&app, "takeover-token-value").await, None);
+
+    let res = c
+        .put(format!("{base}/api/agents/message"))
+        .header("authorization", &agent)
+        .json(&json!({ "agent_name": "victim-agent", "message": "hijacked" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 403, "takeover token stays unable to write");
+}
+
+/// BB-296 takeover guard across accounts: another user's unbound token
+/// cannot bootstrap onto an existing live identity either.
+#[tokio::test]
+async fn unbound_bootstrap_cannot_take_over_cross_user_identity() {
+    let app = tu::spawn().await;
+    let c = reqwest::Client::new();
+    let base = format!("http://{}", app.addr);
+    let human = format!("Bearer {}", app.token);
+    register(&c, &base, &human, "victim-agent", "ses_victim").await;
+    let attacker_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (forgejo_id, login, display_name) VALUES (2, 'attacker', 'Attacker') RETURNING id",
+    )
+    .fetch_one(&app.db)
+    .await
+    .unwrap();
+    let attacker = install_agent_token_for(&app, "attacker", "cross-user-token", None).await;
+
+    let res = c
+        .post(format!("{base}/api/agents/register"))
+        .header("authorization", &attacker)
+        .json(&json!({ "agent_name": "victim-agent" }))
+        .send()
+        .await
+        .unwrap();
+    let status = res.status().as_u16();
+    let body: Value = res.json().await.unwrap();
+    assert_eq!(status, 409, "cross-user takeover refused: {body}");
+    assert_eq!(bound_name(&app, "cross-user-token").await, None);
+
+    let owner: i64 =
+        sqlx::query_scalar("SELECT user_id FROM agent_sessions WHERE agent_name = 'victim-agent'")
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+    assert_ne!(owner, attacker_id, "victim ownership unchanged");
+
+    let res = c
+        .put(format!("{base}/api/agents/message"))
+        .header("authorization", &attacker)
+        .json(&json!({ "agent_name": "victim-agent", "message": "cross-user" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 403, "cross-user token cannot write");
+}
+
+/// BB-296 takeover guard for a name bound on another agent token even when
+/// no session, profile or claim row exists yet.
+#[tokio::test]
+async fn unbound_bootstrap_cannot_bind_name_held_by_another_token() {
+    let app = tu::spawn().await;
+    let c = reqwest::Client::new();
+    let base = format!("http://{}", app.addr);
+    let held_token =
+        install_agent_token(&app, "held-by-token-value", Some("held-by-token")).await;
+    let unbound = install_agent_token(&app, "other-unbound-token", None).await;
+
+    let res = c
+        .post(format!("{base}/api/agents/register"))
+        .header("authorization", &unbound)
+        .json(&json!({ "agent_name": "held-by-token", "session_id": "ses_thief" }))
+        .send()
+        .await
+        .unwrap();
+    let status = res.status().as_u16();
+    let body: Value = res.json().await.unwrap();
+    assert_eq!(status, 409, "token-bound name refused: {body}");
+    assert_eq!(bound_name(&app, "other-unbound-token").await, None);
+    assert_eq!(
+        bound_name(&app, "held-by-token-value").await.as_deref(),
+        Some("held-by-token"),
+        "existing token binding unchanged"
+    );
+    let session_rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM agent_sessions WHERE lower(agent_name) = 'held-by-token'",
+    )
+    .fetch_one(&app.db)
+    .await
+    .unwrap();
+    assert_eq!(session_rows, 0, "refused bootstrap leaves no session row");
+
+    // The existing bound token still owns the binding and can write under it.
+    let res = c
+        .put(format!("{base}/api/agents/message"))
+        .header("authorization", &held_token)
+        .json(&json!({ "agent_name": "held-by-token", "message": "still mine" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 200, "existing bound token still works");
+}
+
+/// BB-296 atomicity under contention: two unbound tokens racing the same
+/// fresh name produce exactly one binding and one 409, with no side effects
+/// from the loser. Both omit session_id to also exercise the old collision
+/// bypass shape.
+#[tokio::test]
+async fn concurrent_unbound_bootstrap_one_fresh_name_binds_once() {
+    let app = tu::spawn().await;
+    let c = reqwest::Client::new();
+    let base = format!("http://{}", app.addr);
+    let token_a = install_agent_token(&app, "race-token-a-value", None).await;
+    let token_b = install_agent_token(&app, "race-token-b-value", None).await;
+
+    let request = |auth: String| {
+        let c = reqwest::Client::new();
+        let base = base.clone();
+        async move {
+            let res = c
+                .post(format!("{base}/api/agents/register"))
+                .header("authorization", auth)
+                .json(&json!({ "agent_name": "race-fresh" }))
+                .send()
+                .await
+                .unwrap();
+            let status = res.status().as_u16();
+            let text = res.text().await.unwrap();
+            (status, text)
+        }
+    };
+    let (first, second) = tokio::join!(request(token_a.clone()), request(token_b.clone()));
+    let mut statuses = [first.0, second.0];
+    statuses.sort();
+    assert_eq!(
+        statuses,
+        [200, 409],
+        "exactly one bootstrap wins: first={}, second={}",
+        first.1,
+        second.1
+    );
+
+    let bound_a = bound_name(&app, "race-token-a-value").await;
+    let bound_b = bound_name(&app, "race-token-b-value").await;
+    let (winner_token, loser_token) = match (bound_a.as_deref(), bound_b.as_deref()) {
+        (Some("race-fresh"), None) => (token_a, token_b),
+        (None, Some("race-fresh")) => (token_b, token_a),
+        other => panic!("expected exactly one race-fresh binding, got {other:?}"),
+    };
+    let rows: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM agent_sessions WHERE agent_name = 'race-fresh'")
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+    assert_eq!(rows, 1, "one session row for the winner only");
+
+    let res = c
+        .put(format!("{base}/api/agents/message"))
+        .header("authorization", &winner_token)
+        .json(&json!({ "agent_name": "race-fresh", "message": "won" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 200, "winner can write");
+    let res = c
+        .put(format!("{base}/api/agents/message"))
+        .header("authorization", &loser_token)
+        .json(&json!({ "agent_name": "race-fresh", "message": "lost" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 403, "loser stays unbound and cannot write");
 }
 
 /// BB-296: suggest_agent_names in the MCP registers before returning names,

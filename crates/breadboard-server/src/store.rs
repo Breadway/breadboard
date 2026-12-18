@@ -4391,18 +4391,291 @@ fn alternatives_suffix(alternatives: &[String]) -> String {
     }
 }
 
-/// Bind an unbound agent credential to the identity it registered (BB-296).
-/// Only a token row still owned by the user and still unbound is updated, so
-/// a racing request cannot overwrite an existing binding. A repeated bind to
-/// the same canonical identity is idempotent; a competing identity is refused.
-pub async fn bind_unbound_agent_token(
+fn canonical_agent_identity(name: &str) -> String {
+    names::normalize(name).replace(' ', "-")
+}
+
+async fn known_agent_names_conn(conn: &mut SqliteConnection) -> AppResult<HashSet<String>> {
+    let mut out = HashSet::new();
+    let sessions: Vec<String> = sqlx::query_scalar("SELECT lower(agent_name) FROM agent_sessions")
+        .fetch_all(&mut *conn)
+        .await?;
+    let profiles: Vec<String> = sqlx::query_scalar("SELECT lower(agent_name) FROM agent_profiles")
+        .fetch_all(&mut *conn)
+        .await?;
+    let claims: Vec<String> =
+        sqlx::query_scalar("SELECT DISTINCT lower(agent_name) FROM agent_claims")
+            .fetch_all(&mut *conn)
+            .await?;
+    out.extend(sessions);
+    out.extend(profiles);
+    out.extend(claims);
+    Ok(out)
+}
+
+async fn session_registered_names_conn(
+    conn: &mut SqliteConnection,
+    session_id: &str,
+) -> AppResult<Vec<String>> {
+    let names: Vec<String> = sqlx::query_scalar(
+        "SELECT s.agent_name
+           FROM agent_sessions s
+          WHERE s.session_id = ?1
+          ORDER BY EXISTS (SELECT 1 FROM agent_claims c
+                            WHERE lower(c.agent_name) = lower(s.agent_name)) DESC,
+                   julianday(s.last_seen) DESC,
+                   s.agent_name ASC",
+    )
+    .bind(session_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(names)
+}
+
+async fn bootstrap_name_conflict(
+    conn: &mut SqliteConnection,
+    name: &str,
+    known: &HashSet<String>,
+) -> AppError {
+    let canonical = canonical_agent_identity(name);
+    let holder: Option<(Option<String>, String)> = sqlx::query_as(
+        "SELECT session_id, last_seen FROM agent_sessions
+          WHERE replace(lower(trim(agent_name)), ' ', '-') = ?1",
+    )
+    .bind(&canonical)
+    .fetch_optional(&mut *conn)
+    .await
+    .ok()
+    .flatten();
+    let holder_session = holder.and_then(|(session_id, last_seen)| {
+        if (Utc::now() - parse_ts(&last_seen)).num_seconds() < AGENT_LIVE_SECS {
+            session_id
+        } else {
+            None
+        }
+    });
+    let alternatives = names::pick_names(known, 3);
+    let message = match holder_session.as_deref() {
+        Some(session) => format!(
+            "agent name '{name}' is already in use on session {session}; bootstrap registration requires a fresh unclaimed name{}",
+            alternatives_suffix(&alternatives)
+        ),
+        None => format!(
+            "agent name '{name}' is already in use or bound to an agent credential; bootstrap registration requires a fresh unclaimed name{}",
+            alternatives_suffix(&alternatives)
+        ),
+    };
+    AppError::AgentNameTaken {
+        message,
+        agent_name: name.to_string(),
+        session_id: holder_session,
+        alternatives,
+    }
+}
+
+async fn record_registration_event(
     db: &SqlitePool,
-    token_id: i64,
+    name: &str,
     user_id: i64,
-    raw_agent_name: &str,
-) -> AppResult<()> {
-    let name = names::normalize(raw_agent_name);
-    let updated = sqlx::query(
+    input: &AgentRegister,
+) {
+    let detail = match (
+        input.session_id.as_deref(),
+        input.host.as_deref(),
+        input.pid,
+    ) {
+        (Some(session), Some(host), Some(pid)) => {
+            Some(format!("session {session} on {host} (pid {pid})"))
+        }
+        (Some(session), Some(host), None) => Some(format!("session {session} on {host}")),
+        (Some(session), None, _) => Some(format!("session {session}")),
+        (None, Some(host), Some(pid)) => Some(format!("on {host} (pid {pid})")),
+        (None, Some(host), None) => Some(format!("on {host}")),
+        _ => None,
+    };
+    let mut event =
+        crate::agent_events::AgentEventInsert::new(name, breadboard_core::AgentEventKind::Registered)
+            .summary(match input.host.as_deref() {
+                Some(host) => format!("Registered on {host}"),
+                None => "Registered".to_string(),
+            })
+            .actor(Some(user_id));
+    if let Some(detail) = detail {
+        event = event.detail(detail);
+    }
+    crate::agent_events::record_best_effort(db, event).await;
+}
+
+/// Register and bind an unbound agent credential in one write transaction
+/// (BB-296). Bootstrap only accepts a fresh, unclaimed name: the resolved
+/// name may not already exist as a session/profile/claim identity or be bound
+/// on any agent token, regardless of user or whether session_id was omitted.
+/// The session row insert and conditional token bind commit together, so a
+/// refusal leaves neither behind.
+pub async fn register_bootstrap_agent(
+    db: &SqlitePool,
+    user_id: i64,
+    token_id: i64,
+    input: &AgentRegister,
+    limits: &ClaimLimits,
+) -> AppResult<AgentRegistration> {
+    let explicit = input
+        .agent_name
+        .as_deref()
+        .map(names::normalize)
+        .filter(|name| !name.is_empty());
+    if let Some(name) = explicit.as_deref() {
+        validate_agent_name(name)?;
+    }
+    let session_id = input
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty());
+    let session_title = input
+        .session_title
+        .as_deref()
+        .map(str::trim)
+        .filter(|title| !title.is_empty());
+    let raw_parent_session = input
+        .parent_session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty());
+
+    let mut tx = crate::db::begin_write(db).await?;
+
+    let token_row: Option<(String, Option<String>)> = sqlx::query_as(
+        "SELECT principal_kind, principal_agent_name FROM api_tokens
+          WHERE id = ?1 AND user_id = ?2",
+    )
+    .bind(token_id)
+    .bind(user_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    match token_row {
+        Some((kind, bound)) if kind.eq_ignore_ascii_case("agent") => {
+            if !bound.as_deref().map(str::trim).unwrap_or("").is_empty() {
+                return Err(AppError::forbidden_msg(
+                    "this agent credential is already bound to an agent identity",
+                ));
+            }
+        }
+        _ => return Err(AppError::Unauthorized),
+    }
+
+    let existing_names = match session_id {
+        Some(session) => session_registered_names_conn(&mut tx, session).await?,
+        None => Vec::new(),
+    };
+    let known = known_agent_names_conn(&mut tx).await?;
+    let bound_names: Vec<String> = sqlx::query_scalar(
+        "SELECT principal_agent_name FROM api_tokens
+          WHERE principal_kind = 'agent'
+            AND principal_agent_name IS NOT NULL
+            AND trim(principal_agent_name) <> ''",
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+
+    let (name, mut alternatives) = match explicit {
+        Some(name) => {
+            if let Some(session) = session_id {
+                if !existing_names.is_empty() && !existing_names.contains(&name) {
+                    return Err(agent_session_already_named(
+                        session,
+                        &existing_names[0],
+                        &name,
+                    ));
+                }
+            }
+            (name, Vec::new())
+        }
+        None => match existing_names.into_iter().next() {
+            Some(name) => (name, Vec::new()),
+            None => {
+                let picks = names::pick_names(&known, 4);
+                let mut picks = picks.into_iter();
+                let name = picks.next().ok_or_else(|| {
+                    AppError::Other(anyhow::anyhow!("no curated agent names are available"))
+                })?;
+                (name, picks.collect())
+            }
+        },
+    };
+    validate_agent_name(&name)?;
+    let canonical = canonical_agent_identity(&name);
+    let name_exists = known
+        .iter()
+        .any(|known_name| canonical_agent_identity(known_name) == canonical)
+        || bound_names
+            .iter()
+            .any(|bound| canonical_agent_identity(bound) == canonical);
+    if name_exists {
+        return Err(bootstrap_name_conflict(&mut tx, &name, &known).await);
+    }
+
+    let parent_agent_name = match input
+        .orchestrator
+        .as_deref()
+        .map(names::normalize)
+        .filter(|candidate| !candidate.is_empty() && candidate != &name)
+    {
+        Some(orchestrator) if known.contains(&orchestrator) => Some(orchestrator),
+        _ => None,
+    };
+    let parent_session_id = match raw_parent_session {
+        Some(id) => Some(id.to_string()),
+        None => match parent_agent_name.as_deref() {
+            Some(orchestrator) => sqlx::query_scalar(
+                "SELECT session_id FROM agent_sessions
+                  WHERE agent_name = ?1 AND session_id IS NOT NULL",
+            )
+            .bind(orchestrator)
+            .fetch_optional(&mut *tx)
+            .await?
+            .flatten(),
+            None => None,
+        },
+    };
+
+    let ts = now_rfc3339();
+    let insert = sqlx::query(
+        "INSERT INTO agent_sessions
+            (agent_name, session_id, session_title, parent_session_id, parent_agent_name,
+             host, pid, note, user_id, first_seen, last_seen)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)",
+    )
+    .bind(&name)
+    .bind(session_id)
+    .bind(session_title)
+    .bind(parent_session_id.as_deref())
+    .bind(parent_agent_name.as_deref())
+    .bind(input.host.as_deref())
+    .bind(input.pid)
+    .bind(input.note.as_deref())
+    .bind(user_id)
+    .bind(&ts)
+    .execute(&mut *tx)
+    .await;
+    match insert {
+        Ok(done) if done.rows_affected() == 1 => {}
+        Ok(_) => {
+            return Err(AppError::Conflict(
+                "agent name is already in use; bootstrap registration requires a fresh unclaimed name"
+                    .into(),
+            ));
+        }
+        Err(sqlx::Error::Database(error)) if error.is_unique_violation() => {
+            return Err(AppError::Conflict(
+                "agent name is already in use; bootstrap registration requires a fresh unclaimed name"
+                    .into(),
+            ));
+        }
+        Err(error) => return Err(AppError::Db(error)),
+    }
+
+    let bound = sqlx::query(
         "UPDATE api_tokens
             SET principal_agent_name = ?1
           WHERE id = ?2
@@ -4413,31 +4686,37 @@ pub async fn bind_unbound_agent_token(
     .bind(&name)
     .bind(token_id)
     .bind(user_id)
-    .execute(db)
+    .execute(&mut *tx)
     .await?
     .rows_affected();
-    if updated == 1 {
-        return Ok(());
+    if bound != 1 {
+        tx.rollback().await?;
+        return Err(AppError::forbidden_msg(
+            "this agent credential could not be bound to an identity",
+        ));
     }
-    let existing: Option<Option<String>> = sqlx::query_scalar(
-        "SELECT principal_agent_name FROM api_tokens
-          WHERE id = ?1 AND user_id = ?2 AND principal_kind = 'agent'",
-    )
-    .bind(token_id)
-    .bind(user_id)
-    .fetch_optional(db)
-    .await?;
-    match existing.flatten() {
-        Some(bound) if names::normalize(&bound).replace(' ', "-") == name.replace(' ', "-") => {
-            Ok(())
-        }
-        Some(_) => Err(AppError::forbidden_msg(
-            "agent_name does not match this credential's agent identity",
-        )),
-        None => Err(AppError::forbidden_msg(
-            "this agent credential cannot be bound to an identity",
-        )),
+    tx.commit().await?;
+
+    record_registration_event(db, &name, user_id, input).await;
+    if alternatives.is_empty() {
+        let known = known_agent_names(db).await?;
+        alternatives = names::pick_names(&known, 3);
     }
+    let entry = roster_entry(db, &name, limits)
+        .await?
+        .ok_or(AppError::NotFound)?;
+    Ok(AgentRegistration {
+        agent_name: name,
+        alternatives,
+        live: entry.live,
+        paused: entry.paused,
+        session_id: entry.session_id,
+        session_title: entry.session_title,
+        parent_session_id: entry.parent_session_id,
+        parent_agent_name: entry.parent_agent_name,
+        orchestrator: entry.orchestrator,
+        orchestrator_session_id: entry.orchestrator_session_id,
+    })
 }
 
 /// Register or refresh one session. No `agent_name` assigns a unique curated
@@ -4567,33 +4846,7 @@ pub async fn register_agent(
     }
 
     if first_registration {
-        let detail = match (
-            input.session_id.as_deref(),
-            input.host.as_deref(),
-            input.pid,
-        ) {
-            (Some(session), Some(host), Some(pid)) => {
-                Some(format!("session {session} on {host} (pid {pid})"))
-            }
-            (Some(session), Some(host), None) => Some(format!("session {session} on {host}")),
-            (Some(session), None, _) => Some(format!("session {session}")),
-            (None, Some(host), Some(pid)) => Some(format!("on {host} (pid {pid})")),
-            (None, Some(host), None) => Some(format!("on {host}")),
-            _ => None,
-        };
-        let mut event = crate::agent_events::AgentEventInsert::new(
-            &name,
-            breadboard_core::AgentEventKind::Registered,
-        )
-        .summary(match input.host.as_deref() {
-            Some(host) => format!("Registered on {host}"),
-            None => "Registered".to_string(),
-        })
-        .actor(Some(user_id));
-        if let Some(detail) = detail {
-            event = event.detail(detail);
-        }
-        crate::agent_events::record_best_effort(db, event).await;
+        record_registration_event(db, &name, user_id, input).await;
     }
 
     if alternatives.is_empty() {

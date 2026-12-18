@@ -2039,25 +2039,25 @@ pub async fn register_agent(
     // Registration under an explicit name asserts that identity (BB-277), so
     // a bound agent credential must present its bound name. Nameless
     // registration asks the server to pick a fresh name. An unbound agent
-    // credential may use either form to bootstrap its binding (BB-296), and
-    // the token row is bound to the resolved name once registration succeeds.
+    // credential may use either form to bootstrap a fresh unclaimed binding
+    // (BB-296); existing or token-bound names are refused and the session
+    // row plus token bind commit in one transaction.
     user.enforce_agent_registration_name(body.agent_name.as_deref())?;
-    let bootstrap = user.is_unbound_agent();
-    if bootstrap && user.token_id.is_none() {
-        return Err(AppError::Unauthorized);
-    }
-    let registration =
-        store::register_agent(&app.db, user.user.id, &body, &app.config.claim_limits()).await?;
-    if bootstrap {
-        store::bind_unbound_agent_token(
+    if user.is_unbound_agent() {
+        let token_id = user.token_id.ok_or(AppError::Unauthorized)?;
+        let registration = store::register_bootstrap_agent(
             &app.db,
-            user.token_id.ok_or(AppError::Unauthorized)?,
             user.user.id,
-            &registration.agent_name,
+            token_id,
+            &body,
+            &app.config.claim_limits(),
         )
         .await?;
+        return Ok(Json(registration));
     }
-    Ok(Json(registration))
+    Ok(Json(
+        store::register_agent(&app.db, user.user.id, &body, &app.config.claim_limits()).await?,
+    ))
 }
 
 /// Every agent the server knows about, deduplicated by lowercased name.
