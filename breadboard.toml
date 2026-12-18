@@ -119,6 +119,13 @@ prune_after_hours = 24                      # BREADBOARD_AGENTS_PRUNE_AFTER_HOUR
 # removal of sessionless rows.
 ephemeral_prune_after_hours = 2             # BREADBOARD_AGENTS_EPHEMERAL_PRUNE_AFTER_HOURS
 
+# A finished subagent is a row with a parent (parent_session_id or
+# parent_agent_name). The parent owns the conversation, so under the same
+# protections (claims, chat, reviews, pause and pin) the child row is removed
+# after this many hours instead of the normal session window. 0 disables the
+# fast path and lets subagent rows use the normal window.
+subagent_prune_after_hours = 2             # BREADBOARD_AGENTS_SUBAGENT_PRUNE_AFTER_HOURS
+
 # Stale claim reaping, run before each prune pass. A claim is released when its
 # own heartbeat is this many hours old, its session id is null or is not a live
 # session for that agent name, and the agent is not paused by hand. A live
@@ -126,6 +133,13 @@ ephemeral_prune_after_hours = 2             # BREADBOARD_AGENTS_EPHEMERAL_PRUNE_
 # keeps a handoff row, an agent event and an audit entry naming the previous
 # owner. 0 disables reaping.
 claim_reap_after_hours = 72                 # BREADBOARD_AGENTS_CLAIM_REAP_AFTER_HOURS
+
+[chat]
+# Minutes a session heartbeat counts as active for an @everyone ping. An idle
+# agent is not pinged (it still reads the message from history when it wakes),
+# and a pinned agent is always pinged. Humans are always pinged, and normal
+# room subscriptions are unchanged. 0 pings every known agent.
+everyone_active_minutes = 15               # BREADBOARD_CHAT_EVERYONE_ACTIVE_MINUTES
 
 [approvals]
 # Approval decisions are the operator's. An empty list means any authenticated

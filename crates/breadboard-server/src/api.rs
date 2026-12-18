@@ -1936,7 +1936,15 @@ pub async fn post_chat_message(
         user.0.id,
     )
     .await?;
-    if let Err(e) = store::create_chat_pushes(&app.db, &room, &message, &author).await {
+    if let Err(e) = store::create_chat_pushes(
+        &app.db,
+        &room,
+        &message,
+        &author,
+        app.config.chat.everyone_active_minutes,
+    )
+    .await
+    {
         tracing::warn!(error = %e, "chat push fan-out failed");
     }
     app.bus.publish(BoardEvent::ChatMessage {
@@ -2022,6 +2030,7 @@ pub async fn agent_roster(
         &app.config.claim_limits(),
         app.config.agents.prune_after_hours,
         app.config.agents.ephemeral_prune_after_hours,
+        app.config.agents.subagent_prune_after_hours,
     )
     .await?;
     if !auth::is_instance_owner(&app, user.0.id).await? {

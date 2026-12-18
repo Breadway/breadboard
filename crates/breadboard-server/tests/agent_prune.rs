@@ -108,22 +108,28 @@ fn prune_window_defaults_and_is_configurable() {
     assert_eq!(default.agents.maintenance_interval_mins, 60);
     assert_eq!(default.agents.prune_after_hours, 24);
     assert_eq!(default.agents.ephemeral_prune_after_hours, 2);
+    assert_eq!(default.agents.subagent_prune_after_hours, 2);
+    assert_eq!(default.chat.everyone_active_minutes, 15);
 
     let configured: Config = toml::from_str(
-        "[agents]\nmaintenance_interval_mins = 15\nprune_after_hours = 48\nephemeral_prune_after_hours = 4\n",
+        "[agents]\nmaintenance_interval_mins = 15\nprune_after_hours = 48\nephemeral_prune_after_hours = 4\nsubagent_prune_after_hours = 3\n[chat]\neveryone_active_minutes = 30\n",
     )
     .unwrap();
     assert_eq!(configured.agents.maintenance_interval_mins, 15);
     assert_eq!(configured.agents.prune_after_hours, 48);
     assert_eq!(configured.agents.ephemeral_prune_after_hours, 4);
+    assert_eq!(configured.agents.subagent_prune_after_hours, 3);
+    assert_eq!(configured.chat.everyone_active_minutes, 30);
 
     let disabled: Config = toml::from_str(
-        "[agents]\nmaintenance_interval_mins = 0\nprune_after_hours = 0\nephemeral_prune_after_hours = 0\n",
+        "[agents]\nmaintenance_interval_mins = 0\nprune_after_hours = 0\nephemeral_prune_after_hours = 0\nsubagent_prune_after_hours = 0\n[chat]\neveryone_active_minutes = 0\n",
     )
     .unwrap();
     assert_eq!(disabled.agents.maintenance_interval_mins, 0);
     assert_eq!(disabled.agents.prune_after_hours, 0);
     assert_eq!(disabled.agents.ephemeral_prune_after_hours, 0);
+    assert_eq!(disabled.agents.subagent_prune_after_hours, 0);
+    assert_eq!(disabled.chat.everyone_active_minutes, 0);
 }
 
 #[test]
@@ -209,7 +215,7 @@ async fn prunes_only_abandoned_rows_and_audits_each_removal() {
 
     // Empty set means every named session is gone from OpenCode.
     let opencode = HashSet::new();
-    let pruned = agent_prune::prune_abandoned_agents(&app.db, 24, 2, Some(&opencode))
+    let pruned = agent_prune::prune_abandoned_agents(&app.db, 24, 2, 2, Some(&opencode))
         .await
         .unwrap();
     let names: Vec<&str> = pruned.iter().map(|p| p.agent_name.as_str()).collect();
@@ -287,7 +293,7 @@ async fn a_reused_pruned_name_inherits_no_children() {
     .await
     .unwrap();
 
-    let pruned = agent_prune::prune_abandoned_agents(&app.db, 24, 0, None)
+    let pruned = agent_prune::prune_abandoned_agents(&app.db, 24, 0, 2, None)
         .await
         .unwrap();
     let names: Vec<&str> = pruned.iter().map(|p| p.agent_name.as_str()).collect();
@@ -420,7 +426,7 @@ async fn a_pinned_row_survives_both_prune_modes_past_its_window() {
     assert_eq!(row("unpinned-session")["abandoned"], true);
 
     let pruned =
-        agent_prune::prune_abandoned_agents(&app.db, 24, 2, Some(&HashSet::new()))
+        agent_prune::prune_abandoned_agents(&app.db, 24, 2, 2, Some(&HashSet::new()))
             .await
             .unwrap();
     let names: Vec<&str> = pruned.iter().map(|p| p.agent_name.as_str()).collect();
@@ -442,7 +448,7 @@ async fn a_pinned_row_survives_both_prune_modes_past_its_window() {
     .execute(&app.db)
     .await
     .unwrap();
-    let pruned = agent_prune::prune_abandoned_agents(&app.db, 24, 2, None)
+    let pruned = agent_prune::prune_abandoned_agents(&app.db, 24, 2, 2, None)
         .await
         .unwrap();
     let names: Vec<&str> = pruned.iter().map(|p| p.agent_name.as_str()).collect();
@@ -462,12 +468,12 @@ async fn a_shorter_window_prunes_a_row_a_longer_one_keeps() {
     )
     .await;
 
-    let kept = agent_prune::prune_abandoned_agents(&app.db, 24, 2, None)
+    let kept = agent_prune::prune_abandoned_agents(&app.db, 24, 2, 2, None)
         .await
         .unwrap();
     assert!(kept.is_empty());
 
-    let pruned = agent_prune::prune_abandoned_agents(&app.db, 2, 2, None)
+    let pruned = agent_prune::prune_abandoned_agents(&app.db, 2, 2, 2, None)
         .await
         .unwrap();
     assert_eq!(pruned.len(), 1);
@@ -497,7 +503,7 @@ async fn sessionless_rows_use_the_ephemeral_window() {
     )
     .await;
 
-    let pruned = agent_prune::prune_abandoned_agents(&app.db, 24, 2, None)
+    let pruned = agent_prune::prune_abandoned_agents(&app.db, 24, 2, 2, None)
         .await
         .unwrap();
     let names: Vec<&str> = pruned.iter().map(|p| p.agent_name.as_str()).collect();
@@ -525,7 +531,7 @@ async fn session_bound_rows_survive_ephemeral_and_use_the_long_window() {
     .await;
 
     // The short window never touches a row with a session id.
-    let kept = agent_prune::prune_abandoned_agents(&app.db, 24, 2, None)
+    let kept = agent_prune::prune_abandoned_agents(&app.db, 24, 2, 2, None)
         .await
         .unwrap();
     assert!(kept.is_empty());
@@ -537,7 +543,7 @@ async fn session_bound_rows_survive_ephemeral_and_use_the_long_window() {
         .await
         .unwrap();
 
-    let pruned = agent_prune::prune_abandoned_agents(&app.db, 24, 2, None)
+    let pruned = agent_prune::prune_abandoned_agents(&app.db, 24, 2, 2, None)
         .await
         .unwrap();
     assert_eq!(pruned.len(), 1);
@@ -566,7 +572,7 @@ async fn ephemeral_protections_keep_rows_that_are_still_in_use() {
     insert_open_review(&app.db, issue_id, "ephemeral-review").await;
     insert_session(&app.db, "ephemeral-paused", None, stale, true).await;
 
-    let pruned = agent_prune::prune_abandoned_agents(&app.db, 24, 2, None)
+    let pruned = agent_prune::prune_abandoned_agents(&app.db, 24, 2, 2, None)
         .await
         .unwrap();
     let names: Vec<&str> = pruned.iter().map(|p| p.agent_name.as_str()).collect();
@@ -618,7 +624,7 @@ async fn zero_windows_disable_their_pass() {
     .await;
 
     // Both 0 disables pruning entirely, even for the long-idle session row.
-    let kept = agent_prune::prune_abandoned_agents(&app.db, 0, 0, None)
+    let kept = agent_prune::prune_abandoned_agents(&app.db, 0, 0, 0, None)
         .await
         .unwrap();
     assert!(kept.is_empty());
@@ -626,7 +632,7 @@ async fn zero_windows_disable_their_pass() {
     // Ephemeral 0 disables removal of sessionless rows at any age, so both
     // ghosts stay. The 30h session-bound row is past the long window and is
     // still removed.
-    let pruned = agent_prune::prune_abandoned_agents(&app.db, 24, 0, None)
+    let pruned = agent_prune::prune_abandoned_agents(&app.db, 24, 0, 2, None)
         .await
         .unwrap();
     let names: Vec<&str> = pruned.iter().map(|p| p.agent_name.as_str()).collect();
@@ -642,7 +648,7 @@ async fn zero_windows_disable_their_pass() {
         false,
     )
     .await;
-    let pruned = agent_prune::prune_abandoned_agents(&app.db, 0, 2, None)
+    let pruned = agent_prune::prune_abandoned_agents(&app.db, 0, 2, 2, None)
         .await
         .unwrap();
     let mut names: Vec<&str> = pruned.iter().map(|p| p.agent_name.as_str()).collect();
@@ -670,7 +676,7 @@ async fn ephemeral_audit_row_names_the_rule_and_idle_hours() {
     )
     .await;
 
-    let pruned = agent_prune::prune_abandoned_agents(&app.db, 24, 2, None)
+    let pruned = agent_prune::prune_abandoned_agents(&app.db, 24, 2, 2, None)
         .await
         .unwrap();
     assert_eq!(pruned.len(), 1);
@@ -718,4 +724,235 @@ async fn startup_pass_runs_the_same_reap_and_prune_rules() {
     .await
     .unwrap();
     assert_eq!(audit, 1);
+}
+
+async fn set_parent(
+    db: &SqlitePool,
+    name: &str,
+    parent_session_id: Option<&str>,
+    parent_agent_name: Option<&str>,
+) {
+    sqlx::query(
+        "UPDATE agent_sessions SET parent_session_id = ?2, parent_agent_name = ?3
+          WHERE agent_name = ?1",
+    )
+    .bind(name)
+    .bind(parent_session_id)
+    .bind(parent_agent_name)
+    .execute(db)
+    .await
+    .unwrap();
+}
+
+/// A finished subagent is a row with a parent. Inside the fast window it stays;
+/// past it the row goes even though the long session window would keep it.
+#[tokio::test]
+async fn subagent_rows_use_the_fast_window() {
+    let app = tu::spawn().await;
+    let now = Utc::now();
+
+    insert_session(
+        &app.db,
+        "sub-one-hour",
+        Some("ses_sub_1h"),
+        now - Duration::hours(1),
+        false,
+    )
+    .await;
+    set_parent(&app.db, "sub-one-hour", Some("ses_parent"), None).await;
+    insert_session(
+        &app.db,
+        "sub-two-hour",
+        Some("ses_sub_2h"),
+        now - Duration::hours(2) - Duration::seconds(5),
+        false,
+    )
+    .await;
+    // The explicit parent name edge counts exactly like the session edge.
+    set_parent(&app.db, "sub-two-hour", None, Some("sub-one-hour")).await;
+    // Control: same age and session, no parent, so the 24h window keeps it.
+    insert_session(
+        &app.db,
+        "plain-two-hour",
+        Some("ses_plain_2h"),
+        now - Duration::hours(2),
+        false,
+    )
+    .await;
+
+    // The roster preview agrees and names the subagent window.
+    let roster: Value = reqwest::Client::new()
+        .get(format!("http://{}/api/agents/roster", app.addr))
+        .header("authorization", format!("Bearer {}", app.token))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let row = |name: &str| {
+        roster
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["agent_name"] == name)
+            .unwrap_or_else(|| panic!("roster row {name} missing: {roster}"))
+    };
+    assert_eq!(row("sub-one-hour")["abandoned"], false);
+    assert_eq!(row("plain-two-hour")["abandoned"], false);
+    assert_eq!(row("sub-two-hour")["abandoned"], true);
+    assert!(row("sub-two-hour")["abandoned_reason"]
+        .as_str()
+        .unwrap()
+        .contains("subagent 2h window"));
+
+    let pruned = agent_prune::prune_abandoned_agents(&app.db, 24, 2, 2, None)
+        .await
+        .unwrap();
+    let names: Vec<&str> = pruned.iter().map(|p| p.agent_name.as_str()).collect();
+    assert_eq!(names, vec!["sub-two-hour"]);
+    assert!(pruned[0].reason.contains("subagent fast-prune"));
+    assert!(pruned[0].reason.contains("2h window"));
+
+    let remaining: Vec<String> =
+        sqlx::query_scalar("SELECT agent_name FROM agent_sessions ORDER BY agent_name")
+            .fetch_all(&app.db)
+            .await
+            .unwrap();
+    assert_eq!(remaining, vec!["plain-two-hour", "sub-one-hour"]);
+}
+
+/// Every existing protection still wins over the fast subagent window.
+#[tokio::test]
+async fn subagent_protections_keep_rows() {
+    let app = tu::spawn().await;
+    let now = Utc::now();
+    let stale = now - Duration::hours(5);
+
+    let user_id: i64 = sqlx::query_scalar("SELECT id FROM users LIMIT 1")
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+    let issue_id = insert_issue(&app.db, user_id).await;
+
+    insert_session(&app.db, "sub-plain", Some("ses_sp"), stale, false).await;
+    set_parent(&app.db, "sub-plain", Some("ses_owner"), None).await;
+    insert_session(&app.db, "sub-claim", Some("ses_sc"), stale, false).await;
+    set_parent(&app.db, "sub-claim", Some("ses_owner"), None).await;
+    insert_claim(&app.db, issue_id, user_id, "sub-claim").await;
+    insert_session(&app.db, "sub-chat", Some("ses_sm"), stale, false).await;
+    set_parent(&app.db, "sub-chat", Some("ses_owner"), None).await;
+    insert_dm(&app.db, "sub-chat").await;
+    insert_session(&app.db, "sub-review", Some("ses_sr"), stale, false).await;
+    set_parent(&app.db, "sub-review", Some("ses_owner"), None).await;
+    insert_open_review(&app.db, issue_id, "sub-review").await;
+    insert_session(&app.db, "sub-paused", Some("ses_sz"), stale, true).await;
+    set_parent(&app.db, "sub-paused", Some("ses_owner"), None).await;
+    insert_session(&app.db, "sub-pinned", Some("ses_sn"), stale, false).await;
+    set_parent(&app.db, "sub-pinned", Some("ses_owner"), None).await;
+    sqlx::query("UPDATE agent_sessions SET pinned = 1 WHERE agent_name = 'sub-pinned'")
+        .execute(&app.db)
+        .await
+        .unwrap();
+
+    let pruned = agent_prune::prune_abandoned_agents(&app.db, 24, 2, 2, None)
+        .await
+        .unwrap();
+    let names: Vec<&str> = pruned.iter().map(|p| p.agent_name.as_str()).collect();
+    assert_eq!(names, vec!["sub-plain"]);
+
+    let remaining: Vec<String> =
+        sqlx::query_scalar("SELECT agent_name FROM agent_sessions ORDER BY agent_name")
+            .fetch_all(&app.db)
+            .await
+            .unwrap();
+    assert_eq!(
+        remaining,
+        vec!["sub-chat", "sub-claim", "sub-paused", "sub-pinned", "sub-review"]
+    );
+}
+
+/// The parent owns the conversation and keeps the normal session window; only
+/// the child row is fast-pruned.
+#[tokio::test]
+async fn a_parent_row_keeps_the_normal_session_window() {
+    let app = tu::spawn().await;
+    let now = Utc::now();
+    insert_session(
+        &app.db,
+        "parent-orch",
+        Some("ses_parent"),
+        now - Duration::hours(5),
+        false,
+    )
+    .await;
+    insert_session(
+        &app.db,
+        "parent-child",
+        Some("ses_child"),
+        now - Duration::hours(5),
+        false,
+    )
+    .await;
+    set_parent(&app.db, "parent-child", Some("ses_parent"), None).await;
+
+    let pruned = agent_prune::prune_abandoned_agents(&app.db, 24, 2, 2, None)
+        .await
+        .unwrap();
+    let names: Vec<&str> = pruned.iter().map(|p| p.agent_name.as_str()).collect();
+    assert_eq!(names, vec!["parent-child"]);
+
+    let remaining: Vec<String> =
+        sqlx::query_scalar("SELECT agent_name FROM agent_sessions ORDER BY agent_name")
+            .fetch_all(&app.db)
+            .await
+            .unwrap();
+    assert_eq!(remaining, vec!["parent-orch"]);
+}
+
+/// `0` disables the fast path: subagent rows fall back to the normal ephemeral
+/// or session window instead of being kept or removed early.
+#[tokio::test]
+async fn zero_subagent_window_uses_the_normal_window() {
+    let app = tu::spawn().await;
+    let now = Utc::now();
+
+    insert_session(
+        &app.db,
+        "zero-bound-child",
+        Some("ses_zb"),
+        now - Duration::hours(5),
+        false,
+    )
+    .await;
+    set_parent(&app.db, "zero-bound-child", Some("ses_owner"), None).await;
+    insert_session(
+        &app.db,
+        "zero-sessionless-child",
+        None,
+        now - Duration::hours(5),
+        false,
+    )
+    .await;
+    set_parent(&app.db, "zero-sessionless-child", Some("ses_owner"), None).await;
+
+    // Fast path off: the session-bound child keeps the 24h window, while the
+    // sessionless child falls back to the 2h ephemeral window.
+    let pruned = agent_prune::prune_abandoned_agents(&app.db, 24, 2, 0, None)
+        .await
+        .unwrap();
+    let names: Vec<&str> = pruned.iter().map(|p| p.agent_name.as_str()).collect();
+    assert_eq!(names, vec!["zero-sessionless-child"]);
+
+    // And the bound child is removed by the normal window once past 24h.
+    sqlx::query("UPDATE agent_sessions SET last_seen = ?1 WHERE agent_name = 'zero-bound-child'")
+        .bind((now - Duration::hours(25)).to_rfc3339())
+        .execute(&app.db)
+        .await
+        .unwrap();
+    let pruned = agent_prune::prune_abandoned_agents(&app.db, 24, 2, 0, None)
+        .await
+        .unwrap();
+    let names: Vec<&str> = pruned.iter().map(|p| p.agent_name.as_str()).collect();
+    assert_eq!(names, vec!["zero-bound-child"]);
 }

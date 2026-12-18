@@ -35,6 +35,7 @@ pub struct Config {
     pub usage: UsageConfig,
     pub claims: ClaimBudgetConfig,
     pub agents: AgentRosterConfig,
+    pub chat: ChatConfig,
     pub approvals: ApprovalConfig,
     pub launch: LaunchConfig,
 }
@@ -166,10 +167,11 @@ pub struct AgentRosterConfig {
     /// but keeps the pass that runs once at startup. Default 60.
     pub maintenance_interval_mins: u64,
     /// Hours without a heartbeat before a session-bound agent row is
-    /// considered abandoned. Rows that carry a `session_id` use this window so
-    /// subagent history and parent links survive a day. The row must also be
-    /// unpaused and unpinned; a pin only guards this automatic pass, so kill
-    /// still removes it. `0` disables pruning of session-bound rows. Default 24.
+    /// considered abandoned. Rows that carry a `session_id` use this window,
+    /// unless they are a finished subagent (a row with a parent) and
+    /// `subagent_prune_after_hours` is enabled. The row must also be unpaused
+    /// and unpinned; a pin only guards this automatic pass, so kill still
+    /// removes it. `0` disables pruning of session-bound rows. Default 24.
     pub prune_after_hours: u64,
     /// Hours without a heartbeat before a sessionless agent row is removed.
     /// A sessionless row is a one-shot identity with no history: it applies
@@ -177,6 +179,14 @@ pub struct AgentRosterConfig {
     /// review as reviewer, and is not paused or pinned. `0` disables removal of
     /// sessionless rows. Default 2.
     pub ephemeral_prune_after_hours: u64,
+    /// Hours without a heartbeat before a finished subagent row is removed.
+    /// A row with a parent (`parent_session_id` or `parent_agent_name`) is
+    /// owned by the parent conversation, so it goes after this short window
+    /// instead of the normal session window. Every other protection still
+    /// applies: no claims, no chat membership or DM, no open review, not
+    /// paused, not pinned. `0` disables the fast path and lets subagent rows
+    /// use the normal window (ephemeral or session). Default 2.
+    pub subagent_prune_after_hours: u64,
     /// Hours without a claim heartbeat before roster maintenance releases it,
     /// so a dead MCP process cannot pin its agent row forever. A claim survives
     /// only when its own `session_id` matches a live session for that agent
@@ -184,6 +194,26 @@ pub struct AgentRosterConfig {
     /// reused the name. Claims held by a paused agent are never reaped. `0`
     /// disables the pass. Default 72.
     pub claim_reap_after_hours: u64,
+}
+
+/// Chat delivery tuning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct ChatConfig {
+    /// Minutes a session heartbeat counts as active when `@everyone` fans out.
+    /// An idle agent is not pinged (it still reads the message from history
+    /// when it wakes), and a pinned agent is always pinged. Humans are always
+    /// pinged, and normal room subscriptions are unchanged. `0` restores the
+    /// old ping-every-known-agent behaviour. Default 15.
+    pub everyone_active_minutes: u64,
+}
+
+impl Default for ChatConfig {
+    fn default() -> Self {
+        Self {
+            everyone_active_minutes: 15,
+        }
+    }
 }
 
 /// Live exclusive claim budgets. Kept in config, not the database, so the
@@ -450,6 +480,7 @@ impl Default for Config {
             usage: UsageConfig::default(),
             claims: ClaimBudgetConfig::default(),
             agents: AgentRosterConfig::default(),
+            chat: ChatConfig::default(),
             approvals: ApprovalConfig::default(),
             launch: LaunchConfig::default(),
         }
@@ -557,6 +588,7 @@ impl Default for AgentRosterConfig {
             maintenance_interval_mins: 60,
             prune_after_hours: 24,
             ephemeral_prune_after_hours: 2,
+            subagent_prune_after_hours: 2,
             claim_reap_after_hours: 72,
         }
     }
@@ -733,6 +765,16 @@ impl Config {
         if let Ok(v) = std::env::var("BREADBOARD_AGENTS_EPHEMERAL_PRUNE_AFTER_HOURS") {
             if let Ok(n) = v.parse::<u64>() {
                 self.agents.ephemeral_prune_after_hours = n;
+            }
+        }
+        if let Ok(v) = std::env::var("BREADBOARD_AGENTS_SUBAGENT_PRUNE_AFTER_HOURS") {
+            if let Ok(n) = v.parse::<u64>() {
+                self.agents.subagent_prune_after_hours = n;
+            }
+        }
+        if let Ok(v) = std::env::var("BREADBOARD_CHAT_EVERYONE_ACTIVE_MINUTES") {
+            if let Ok(n) = v.parse::<u64>() {
+                self.chat.everyone_active_minutes = n;
             }
         }
         if let Ok(v) = std::env::var("BREADBOARD_AGENTS_CLAIM_REAP_AFTER_HOURS") {
