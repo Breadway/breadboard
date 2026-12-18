@@ -3,6 +3,7 @@
 
 pub mod access;
 pub mod agent_events;
+pub mod automation;
 pub mod agent_prune;
 pub mod api;
 pub mod approvals;

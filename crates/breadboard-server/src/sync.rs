@@ -144,7 +144,10 @@ fn parse_closes_key_refs(text: &str, project_key: &str) -> Vec<i64> {
 ///   the label `verify-before-done` (case-insensitive), in which case the
 ///   target goes to `review` instead. This override applies at the moment the
 ///   close is first observed (`just_closed`); a later, explicit move to `done`
-///   is not reverted by subsequent syncs.
+///   is not reverted by subsequent syncs. With the BB-164 `pr_merged_verify`
+///   trigger enabled, the merge first passes a verification gate (run slot
+///   under its cap and cooldown, no other linked PRs still open); a hold
+///   keeps the target in review. Disabled keeps this legacy cascade.
 /// - On closed-unmerged (`pr_closed && !pr_merged`): never move targets to
 ///   `done` and never change their status. Only a merged PR's closing
 ///   transition, or an explicit reopen of the target, may change it; an
@@ -193,24 +196,48 @@ async fn sync_pr_closes(
 
         // `desired` is only the cascade *change*: links are always ensured by
         // the same atomic write, whether or not the target moves.
+        //
+        // BB-164: with the pr_merged_verify trigger enabled, the merge first
+        // passes the verification gate (a run slot under the trigger's cap
+        // and cooldown, no other linked PRs still open). A hold keeps the
+        // target in review instead of inferring done. Disabled (the
+        // default) keeps the legacy cascade below exactly as it was.
+        let gate = if pr_merged && just_closed {
+            crate::automation::merge_gate(state, &target, pr_issue_id).await
+        } else {
+            crate::automation::MergeGate::Legacy
+        };
         let desired = if !pr_closed {
             // Open PR: just the links; no status effect on targets.
             None
         } else if pr_merged {
-            // A labelled target is held in review when the merge is first
-            // seen. Once it has been verified and moved to done, later syncs
-            // must not drag it back to review.
-            let desired = if has_verify {
-                Status::Review
-            } else {
-                Status::Done
-            };
-            if (has_verify && !just_closed && target.status == Status::Done)
-                || target.status == desired
-            {
-                None
-            } else {
-                Some(desired)
+            match gate {
+                crate::automation::MergeGate::Hold(ref _why) => {
+                    // Never drag an already-completed target back, and never
+                    // re-assert review on a target already there.
+                    if target.status == Status::Review || target.status == Status::Done {
+                        None
+                    } else {
+                        Some(Status::Review)
+                    }
+                }
+                crate::automation::MergeGate::Legacy | crate::automation::MergeGate::Complete => {
+                    // A labelled target is held in review when the merge is first
+                    // seen. Once it has been verified and moved to done, later syncs
+                    // must not drag it back to review.
+                    let desired = if has_verify {
+                        Status::Review
+                    } else {
+                        Status::Done
+                    };
+                    if (has_verify && !just_closed && target.status == Status::Done)
+                        || target.status == desired
+                    {
+                        None
+                    } else {
+                        Some(desired)
+                    }
+                }
             }
         } else {
             // closed-unmerged: never complete and never undo a completion.

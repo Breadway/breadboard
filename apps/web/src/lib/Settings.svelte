@@ -1,6 +1,8 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import type {
+    AutomationRunRecord,
+    AutomationSetting,
     Connections,
     GitHubRepo,
     GitProvider,
@@ -9,11 +11,17 @@
     Project,
     ProjectShare,
   } from "@breadboard/api-client";
-  import { api, store } from "./store.svelte";
+  import { ago, api, errMsg, store } from "./store.svelte";
 
   let loading = $state(true);
   let busy = $state(false);
   let prefs = $state<NotificationPrefs | null>(null);
+  // BB-164 automation triggers. All disabled by default server-side; this
+  // section only ever reflects and saves those settings rows.
+  let autoSettings = $state<AutomationSetting[]>([]);
+  let autoRuns = $state<AutomationRunRecord[]>([]);
+  let autoBusy = $state<string | null>(null);
+  let autoError = $state<string | null>(null);
   let connections = $state<Connections | null>(null);
   let ghRepos = $state<GitHubRepo[]>([]);
   let projectFilter = $state("");
@@ -99,9 +107,53 @@
     Promise.all([
       store.loadSettings(),
       api.getNotificationPrefs().then((p) => (prefs = p)),
+      loadAutomation(),
       refreshConnections(),
     ]).finally(() => (loading = false));
   });
+
+  async function loadAutomation() {
+    try {
+      const [settings, runs] = await Promise.all([
+        api.getAutomationSettings(),
+        api.getAutomationRuns(50),
+      ]);
+      autoSettings = settings;
+      autoRuns = runs;
+    } catch (e) {
+      autoError = errMsg(e);
+    }
+  }
+
+  async function saveAutoSetting(key: string) {
+    const row = autoSettings.find((s2) => s2.key === key);
+    if (!row) return;
+    autoBusy = key;
+    autoError = null;
+    try {
+      const updated = await api.setAutomationSetting(key, {
+        enabled: row.enabled,
+        owner: row.owner.trim(),
+        cooldown_mins: Math.max(0, Math.round(row.cooldown_mins) || 0),
+        max_runs_per_day: Math.max(0, Math.round(row.max_runs_per_day) || 0),
+      });
+      autoSettings = autoSettings.map((s2) => (s2.key === key ? { ...s2, ...updated } : s2));
+      autoRuns = await api.getAutomationRuns(50).catch(() => autoRuns);
+    } catch (e) {
+      autoError = errMsg(e);
+      await loadAutomation().catch(() => {});
+    } finally {
+      autoBusy = null;
+    }
+  }
+
+  function autoCapNote(s2: AutomationSetting): string {
+    if (!s2.enabled) return "off: nothing runs";
+    const cap = s2.max_runs_per_day > 0 ? `, cap ${s2.max_runs_per_day}/day` : ", no daily cap";
+    const last = s2.last_run_at ? `, last run ${ago(s2.last_run_at)}` : "";
+    const capped = s2.max_runs_per_day > 0 && s2.runs_today >= s2.max_runs_per_day;
+    return `on: ${s2.runs_today} run${s2.runs_today === 1 ? "" : "s"} today${cap}${last}${capped ? " (cap reached: stopped)" : ""}`;
+  }
 
   async function savePrefs() {
     if (!prefs) return;
@@ -785,6 +837,83 @@
       </section>
     {/if}
 
+    <section class="card">
+      <h2>Automation</h2>
+      <p class="hint">
+        Every trigger is <b>off by default</b>: nothing runs and no quota is spent until you
+        enable one here. When on, each run is accounted against its cooldown and daily cap;
+        reaching the cap stops the trigger and records the refusal below instead of retrying.
+        A cap of 0 means no daily limit (the cooldown still applies).
+      </p>
+      {#if autoError}
+        <p class="auto-error" role="alert">{autoError}</p>
+      {/if}
+      {#each autoSettings as s2 (s2.key)}
+        <div class="auto-row">
+          <div class="auto-main">
+            <label class="toggle">
+              <input
+                type="checkbox"
+                bind:checked={s2.enabled}
+                disabled={autoBusy === s2.key}
+                onchange={() => void saveAutoSetting(s2.key)}
+              />
+              <span class="track"><span class="thumb"></span></span>
+              <span class="auto-label">{s2.label}</span>
+            </label>
+            <p class="hint auto-desc">{s2.description}</p>
+            <p class="auto-status" role="status">{autoCapNote(s2)}</p>
+          </div>
+          <div class="auto-fields">
+            <label>
+              Owner agent
+              <input
+                class="auto-input"
+                bind:value={s2.owner}
+                maxlength="128"
+                placeholder="agent name"
+                onchange={() => void saveAutoSetting(s2.key)}
+              />
+            </label>
+            <label>
+              Cooldown (minutes)
+              <input
+                class="auto-input num"
+                type="number"
+                min="0"
+                max="10080"
+                bind:value={s2.cooldown_mins}
+                onchange={() => void saveAutoSetting(s2.key)}
+              />
+            </label>
+            <label>
+              Max runs/day
+              <input
+                class="auto-input num"
+                type="number"
+                min="0"
+                max="100000"
+                bind:value={s2.max_runs_per_day}
+                onchange={() => void saveAutoSetting(s2.key)}
+              />
+            </label>
+          </div>
+        </div>
+      {/each}
+      {#if autoRuns.length}
+        <h3 class="auto-runs-head">Recent runs</h3>
+        <ul class="auto-runs">
+          {#each autoRuns.slice(0, 8) as r (r.id)}
+            <li>
+              <code>{r.trigger_key}</code> {r.status}
+              {#if r.detail}<span class="auto-run-detail">{r.detail}</span>{/if}
+              <span class="auto-run-when">{ago(r.created_at)}</span>
+            </li>
+          {/each}
+        </ul>
+      {/if}
+    </section>
+
     {#if shareProject}
       <div class="share-scrim" onclick={closeShare} role="presentation"></div>
       <div class="share-modal" role="dialog" aria-modal="true" aria-labelledby="share-title">
@@ -1029,6 +1158,88 @@
     font-size: 12px;
     color: var(--ink-dim);
     margin-top: 8px;
+  }
+  /* BB-164 automation trigger rows. */
+  .auto-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px 18px;
+    align-items: flex-start;
+    justify-content: space-between;
+    padding: 12px 0;
+    border-top: 1px solid var(--line);
+  }
+  .auto-main {
+    flex: 1 1 300px;
+    min-width: 0;
+  }
+  .auto-label {
+    font-weight: 600;
+  }
+  .auto-desc {
+    margin-top: 6px;
+  }
+  .auto-status {
+    margin: 6px 0 0;
+    font-size: 11.5px;
+    color: var(--ink-dim);
+    font-family: var(--font-mono);
+  }
+  .auto-fields {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: flex-end;
+  }
+  .auto-fields label {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--ink-dim);
+  }
+  .auto-input {
+    padding: 6px 8px;
+    border: 1px solid var(--line);
+    border-radius: 7px;
+    background: var(--bg);
+    color: var(--ink);
+    font-size: 12px;
+  }
+  .auto-input.num {
+    width: 96px;
+  }
+  .auto-input:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+  }
+  .auto-error {
+    margin: 8px 0 0;
+    font-size: 12px;
+    color: #e05252;
+  }
+  .auto-runs-head {
+    margin: 14px 0 6px;
+    font-size: 12px;
+  }
+  .auto-runs {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    font-size: 12px;
+    color: var(--ink-dim);
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+  .auto-run-detail {
+    overflow-wrap: anywhere;
+  }
+  .auto-run-when {
+    color: var(--ink-3);
+    font-family: var(--font-mono);
+    font-size: 11px;
   }
   .err {
     font-size: 12px;
