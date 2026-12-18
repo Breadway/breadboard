@@ -367,3 +367,149 @@ fn limits_and_retention_are_explicit() {
     assert!(!artifacts::is_raster_mime("image/svg+xml"));
     assert!(!artifacts::is_raster_mime("text/html"));
 }
+
+/// BB-281 regression: download access must resolve through the owning issue,
+/// not by passing issue_id where a project id belongs. The fixture forces
+/// the ids to diverge the way production data does: the artifact's issue id
+/// equals a second, foreign-owned project's id, while its real project is
+/// the first one. The old code checked read access on that foreign project
+/// and refused the rightful reader with 403.
+#[tokio::test]
+async fn download_resolves_access_through_the_owning_issue_not_a_project_id() {
+    let app = tu::spawn().await;
+    let c = reqwest::Client::new();
+    let base = format!("http://{}", app.addr);
+    let auth = format!("Bearer {}", app.token);
+
+    // The tester's project is created first (smallest project id).
+    let bread: Value = c
+        .post(format!("{base}/api/projects"))
+        .header("authorization", &auth)
+        .json(&json!({ "key": "BREAD", "name": "bread" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let bread_id = bread["id"].as_i64().unwrap();
+
+    // A second user with a private project of their own, created second so
+    // its project id is the next integer up.
+    let outsider_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (forgejo_id, login, display_name) VALUES (99, 'outsider', 'outsider') RETURNING id",
+    )
+    .fetch_one(&app.db)
+    .await
+    .unwrap();
+    let outsider_token = "outsider-token-bb281";
+    sqlx::query(
+        "INSERT INTO api_tokens (user_id, name, token_hash, created_at, principal_kind)
+         VALUES (?1, 'test', ?2, '2026-01-01T00:00:00Z', 'human')",
+    )
+    .bind(outsider_id)
+    .bind(breadboard_server::auth::sha256_hex(outsider_token))
+    .execute(&app.db)
+    .await
+    .unwrap();
+    let outsider_auth = format!("Bearer {outsider_token}");
+    let other: Value = c
+        .post(format!("{base}/api/projects"))
+        .header("authorization", &outsider_auth)
+        .json(&json!({ "key": "OTHER", "name": "other" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let other_id = other["id"].as_i64().unwrap();
+    assert_ne!(bread_id, other_id);
+
+    // Two issues in BREAD. Fresh-database issue ids count up from 1 in
+    // creation order, so the second issue's id lands on the outsider
+    // project's id under the fixture's creation sequence. Assert the
+    // divergence from the database itself instead of assuming it, and push
+    // issue creation until it actually diverges if the sequence shifts.
+    let mut target: Option<Value> = None;
+    for n in 1..=8 {
+        let issue: Value = c
+            .post(format!("{base}/api/issues"))
+            .header("authorization", &auth)
+            .json(&json!({ "title": format!("issue {n}"), "project": "BREAD" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if issue["id"].as_i64() == Some(other_id) {
+            target = Some(issue);
+            break;
+        }
+    }
+    let target = target.expect("an issue id equal to the foreign project id");
+    let target_project: i64 = sqlx::query_scalar("SELECT project_id FROM issues WHERE id = ?1")
+        .bind(target["id"].as_i64().unwrap())
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+    assert_eq!(target_project, bread_id, "the issue really lives in BREAD");
+    let key = target["key"].as_str().unwrap().to_string();
+
+    let created: Value = c
+        .post(format!("{base}/api/issues/{key}/artifacts/base64"))
+        .header("authorization", &auth)
+        .json(&json!({
+            "filename": "shot.png",
+            "mime": "image/png",
+            "kind": "screenshot",
+            "data_base64": png_bytes(),
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let artifact_id = created["id"].as_i64().unwrap();
+
+    // The owning project's reader downloads fine, even though their issue
+    // id names someone else's private project in the old lookup.
+    let expected = base64::engine::general_purpose::STANDARD
+        .decode(png_bytes())
+        .unwrap();
+    let download = c
+        .get(format!("{base}/api/artifacts/{artifact_id}"))
+        .header("authorization", &auth)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(download.status(), 200, "issue project owner downloads");
+    assert_eq!(
+        download.bytes().await.unwrap().as_ref(),
+        expected.as_slice()
+    );
+
+    // The foreign project owner has no read on this issue and is refused.
+    let refused = c
+        .get(format!("{base}/api/artifacts/{artifact_id}"))
+        .header("authorization", &outsider_auth)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), 403, "unrelated principal refused");
+
+    // An artifact whose issue no longer exists fails closed the same way:
+    // a missing issue reads as no access, never as a pass.
+    let tester_id: i64 = sqlx::query_scalar("SELECT id FROM users WHERE login = 'tester'")
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+    assert!(
+        !breadboard_server::access::can_read_issue(&app.db, tester_id, 999_999)
+            .await
+            .unwrap(),
+        "missing issue reads as no access"
+    );
+}

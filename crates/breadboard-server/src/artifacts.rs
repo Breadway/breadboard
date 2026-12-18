@@ -617,7 +617,15 @@ pub async fn download(
     Path(id): Path<i64>,
 ) -> AppResult<Response> {
     let stored = get_artifact(&app.db, id).await?;
-    access::require_read_project(&app.db, user.0.id, stored.artifact.issue_id).await?;
+    // Access resolves through the owning issue (BB-281): can_read_issue loads
+    // the issue's project and applies the same visibility rules as issue
+    // reads, including reviewer grants. Passing issue_id to
+    // require_read_project checked the wrong id space and refused downloads
+    // whenever issue and project ids diverged. A missing issue reads as no
+    // access, so an orphaned artifact fails closed with the same 403.
+    if !access::can_read_issue(&app.db, user.0.id, stored.artifact.issue_id).await? {
+        return Err(AppError::Forbidden);
+    }
     if stored.artifact.expires_at <= Utc::now() {
         return Err(AppError::Expired);
     }
