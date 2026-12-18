@@ -15,7 +15,13 @@ import { chromium } from "playwright";
 //   node apps/web/tests/agents-hierarchy.browser.mjs
 //
 // The fixture creates its own project and agents, so it is safe on a scratch
-// database and does not depend on the production board.
+// database and does not depend on the production board. The tall card fixture
+// agent claims 95 issues and its tree holds more than 100 claims in total, so
+// the scratch server must run with
+// BREADBOARD_CLAIMS_MAX_EXCLUSIVE_PER_AGENT raised above 95 and
+// BREADBOARD_CLAIMS_MAX_EXCLUSIVE_PER_ORCHESTRATOR raised above the tree
+// total (the defaults are 10 and 100, and the fixture otherwise hits the
+// claim caps).
 
 const base = process.env.BREADBOARD_TEST_URL ?? "http://127.0.0.1:7290";
 const session = process.env.BREADBOARD_TEST_SESSION;

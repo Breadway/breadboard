@@ -12,6 +12,7 @@ use futures::stream::Stream;
 use serde_json::json;
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::StreamExt;
+use tower::ServiceExt;
 use tower_http::cors::CorsLayer;
 use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
@@ -228,12 +229,37 @@ pub fn router(state: AppState) -> Router {
         .nest("/auth", auth_routes);
 
     // Serve the built SPA at `/` when a web_dir is configured (production).
-    // SPA routing: unknown paths fall back to index.html.
+    // SPA routing: unknown paths fall back to index.html with 200, so client
+    // side deep links such as /settings work on a hard refresh. The fallback
+    // is scoped to non API paths (BB-261): an unknown /api or /auth path must
+    // stay a 404 instead of receiving the index page, which would mask
+    // client bugs as successful HTML responses.
     if let Some(dir) = &state.config.web_dir {
         if dir.is_dir() {
             let index = dir.join("index.html");
-            router = router
-                .fallback_service(ServeDir::new(dir).not_found_service(ServeFile::new(index)));
+            let spa = ServeDir::new(dir.clone()).fallback(ServeFile::new(index));
+            let spa_fallback =
+                tower::service_fn(move |req: axum::http::Request<axum::body::Body>| {
+                    let spa = spa.clone();
+                    async move {
+                        let path = req.uri().path();
+                        let api_or_auth = path == "/api"
+                            || path.starts_with("/api/")
+                            || path == "/auth"
+                            || path.starts_with("/auth/");
+                        if api_or_auth {
+                            Ok::<_, Infallible>(
+                                axum::http::StatusCode::NOT_FOUND.into_response(),
+                            )
+                        } else {
+                            match spa.oneshot(req).await {
+                                Ok(response) => Ok(response.map(axum::body::Body::new)),
+                                Err(err) => match err {},
+                            }
+                        }
+                    }
+                });
+            router = router.fallback_service(spa_fallback);
             tracing::info!(dir = %dir.display(), "serving web SPA");
         } else {
             tracing::warn!(dir = %dir.display(), "web_dir does not exist: not serving SPA");
