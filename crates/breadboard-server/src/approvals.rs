@@ -672,6 +672,17 @@ fn merged_window(
     )
 }
 
+/// A window-only changes decision still needs a note the agent can read from
+/// get_approval and the decision event. Spell out the revised slot there.
+fn revised_window_note(window: &MaintenanceWindow) -> String {
+    format!(
+        "Revised maintenance window: {} to {} ({}). Resubmit the ask with this window.",
+        window.starts_at.format("%Y-%m-%d %H:%M UTC"),
+        window.ends_at.format("%Y-%m-%d %H:%M UTC"),
+        window.timezone
+    )
+}
+
 fn validate_merged_window(
     starts_at: DateTime<Utc>,
     ends_at: DateTime<Utc>,
@@ -1809,12 +1820,27 @@ pub async fn decide(
 
     let status = input.decision.status();
     let now = now_rfc3339();
-    let note = input
+    let mut note = input
         .note_md
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
+    // A changes decision must give the owning agent something to act on.
+    // Moving the maintenance window is itself an actionable change, so spell
+    // it out as the decision note and event body instead of persisting an
+    // empty note the agent cannot interpret. Without a note or a window edit
+    // there is nothing to communicate, so refuse before writing anything.
+    if input.decision == ApprovalDecision::Changes && note.is_none() {
+        match (&input.window, &patched_window) {
+            (Some(_), Some(window)) => note = Some(revised_window_note(window)),
+            _ => {
+                return Err(AppError::bad_request(
+                    "a changes decision needs a note_md or a revised maintenance window",
+                ))
+            }
+        }
+    }
 
     let mut tx = crate::db::begin_write(&app.db).await?;
     // The conditional update is the one-shot guard even if two decisions race.
