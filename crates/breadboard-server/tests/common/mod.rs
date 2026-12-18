@@ -152,7 +152,7 @@ async fn spawn_full_with(
     .unwrap();
     let token = "test-token-abcdef".to_string();
     sqlx::query(
-        "INSERT INTO api_tokens (user_id, name, token_hash, created_at) VALUES (?1, 'test', ?2, ?3)",
+        "INSERT INTO api_tokens (user_id, name, token_hash, created_at, principal_kind) VALUES (?1, 'test', ?2, ?3, 'human')",
     )
     .bind(user_id)
     .bind(sha256_hex(&token))

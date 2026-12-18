@@ -22,6 +22,7 @@ use crate::{api, approvals, artifacts, auth, device, reviews, usage, webhook, Ap
 pub fn router(state: AppState) -> Router {
     let api_routes = Router::new()
         .route("/me", get(auth::me))
+        .route("/auth/agent-tokens", post(auth::mint_agent_token))
         .route("/connections", get(auth::connections))
         .route(
             "/projects",
