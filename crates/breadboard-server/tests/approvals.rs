@@ -1021,6 +1021,113 @@ async fn a_revised_window_must_still_be_valid() {
     assert_eq!(revised_start, start + Duration::hours(1));
 }
 
+#[tokio::test]
+async fn changes_without_a_note_or_window_is_refused() {
+    let app = tu::spawn().await;
+    let f = fixture(&app).await;
+    let c = reqwest::Client::new();
+    let start = Utc::now() + Duration::days(2);
+    let mut body = ask_body(&f, "Changes needs an actionable reason");
+    body["kind"] = json!("maintenance");
+    body["window"] = json!({
+        "starts_at": start.to_rfc3339(),
+        "ends_at": (start + Duration::hours(2)).to_rfc3339(),
+        "timezone": "Australia/Perth",
+        "services": ["caddy"],
+        "reason": "TLS reload"
+    });
+    let ask = create_ask(&c, &f, body).await;
+    let id = ask["id"].as_i64().unwrap();
+
+    let refused = decide(&c, &f, id, json!({ "decision": "changes" })).await;
+    assert_eq!(refused.status(), 400);
+    let text = refused.text().await.unwrap();
+    assert!(
+        text.contains("a changes decision needs a note_md or a revised maintenance window"),
+        "unexpected refusal: {text}"
+    );
+
+    // A refused decision writes nothing.
+    let still: Value = c
+        .get(format!("{}/api/approvals/{id}", f.base))
+        .header("authorization", &f.auth)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(still["status"], "pending");
+    assert_eq!(still["events"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_window_only_changes_decision_persists_an_actionable_note() {
+    let app = tu::spawn().await;
+    let f = fixture(&app).await;
+    let c = reqwest::Client::new();
+    let start = Utc::now() + Duration::days(2);
+    let end = start + Duration::hours(2);
+    let mut body = ask_body(&f, "Move the maintenance window");
+    body["kind"] = json!("maintenance");
+    body["window"] = json!({
+        "starts_at": start.to_rfc3339(),
+        "ends_at": end.to_rfc3339(),
+        "timezone": "Australia/Perth",
+        "services": ["caddy"],
+        "reason": "TLS reload"
+    });
+    let ask = create_ask(&c, &f, body).await;
+    let id = ask["id"].as_i64().unwrap();
+
+    let new_start = start + Duration::hours(1);
+    let new_end = end + Duration::hours(1);
+    let revised = decide(
+        &c,
+        &f,
+        id,
+        json!({
+            "decision": "changes",
+            "window": {
+                "starts_at": new_start.to_rfc3339(),
+                "ends_at": new_end.to_rfc3339()
+            }
+        }),
+    )
+    .await;
+    let revised_status = revised.status();
+    let revised_text = revised.text().await.unwrap();
+    assert!(
+        revised_status.is_success(),
+        "window-only changes decision: {revised_status} {revised_text}"
+    );
+    let revised: Value = serde_json::from_str(&revised_text).unwrap();
+    assert_eq!(revised["status"], "changes");
+    let note = revised["decision_note_md"].as_str().unwrap();
+    assert!(note.starts_with("Revised maintenance window: "), "{note}");
+    assert!(note.contains("Resubmit the ask with this window."), "{note}");
+    let event = revised["events"].as_array().unwrap().last().unwrap();
+    assert_eq!(event["kind"], "changes");
+    assert_eq!(event["body_md"], note);
+    assert_eq!(event["meta"]["window_starts_at"], new_start.to_rfc3339());
+    assert_eq!(event["meta"]["window_ends_at"], new_end.to_rfc3339());
+
+    // get_approval (GET /api/approvals/{id}?agent=) returns the same note and event.
+    let got: Value = c
+        .get(format!("{}/api/approvals/{id}", f.base))
+        .query(&[("agent", f.agent.as_str())])
+        .header("authorization", &f.auth)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(got["decision_note_md"], note);
+    let got_event = got["events"].as_array().unwrap().last().unwrap();
+    assert_eq!(got_event["kind"], "changes");
+    assert_eq!(got_event["body_md"], note);
+}
 
 #[tokio::test]
 async fn operator_counts_track_decisions_and_revisions() {
