@@ -710,6 +710,69 @@ pub struct AgentRosterEntry {
     /// Why the latest attempt failed. Shown on the agent card.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launch_error: Option<String>,
+    /// Active dispatches (BB-155) queueing work for this agent, oldest first.
+    /// Empty for agents nobody has dispatched to.
+    #[serde(default)]
+    pub dispatches: Vec<AgentDispatchQueueEntry>,
+}
+
+/// One active dispatch in an agent's queue (BB-155).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentDispatchQueueEntry {
+    pub dispatch_id: i64,
+    pub issue_key: String,
+    pub issue_title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub note: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispatched_by_login: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispatched_by_agent_name: Option<String>,
+}
+
+/// `POST /api/issues/{key}/dispatch` body (BB-155).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct IssueDispatchRequest {
+    /// The agent being assigned the issue. Must be a known roster name, not
+    /// paused, and below its claim budget; anything else is refused.
+    pub agent_name: String,
+    /// The dispatching agent's name, when an agent (orchestrator) dispatches.
+    /// For an agent credential this must match the token's proven principal
+    /// name; under a human bearer token it is attribution, recorded as such.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_agent_name: Option<String>,
+    #[serde(default)]
+    pub note: String,
+}
+
+/// `POST /api/issues/{key}/dispatch/clear` body (BB-155).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct IssueDispatchClearRequest {
+    /// The clearing agent's name, when an agent clears (the dispatcher or
+    /// the dispatched agent). Same trust rules as the dispatch body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_agent_name: Option<String>,
+}
+
+/// One `issue_dispatches` row.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IssueDispatchRecord {
+    pub dispatch_id: i64,
+    pub issue_id: i64,
+    pub issue_key: String,
+    pub agent_name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub note: String,
+    /// `active`, `claimed` or `cleared`.
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispatched_by_login: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispatched_by_agent_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleared_reason: Option<String>,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub updated_at: chrono::DateTime<chrono::Utc>,
 }
 
 /// `POST /api/agents/launch` body (BB-156). Operator only: the server sends a

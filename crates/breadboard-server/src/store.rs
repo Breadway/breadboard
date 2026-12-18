@@ -16,9 +16,9 @@ use sqlx::{FromRow, SqliteConnection, SqlitePool};
 
 use crate::config::ClaimLimits;
 use crate::dto::{
-    AgentLaunchRecord, AgentRegister, AgentRegistration, AgentRemoval, AgentRosterEntry,
-    ChatIdentityCounts, ChatIdentityRepair, IssueFilter, IssuePatch, NewCycle, NewEpic, NewIssue,
-    NewProject,
+    AgentDispatchQueueEntry, AgentLaunchRecord, AgentRegister, AgentRegistration, AgentRemoval,
+    AgentRosterEntry, ChatIdentityCounts, ChatIdentityRepair, IssueDispatchRecord, IssueFilter,
+    IssuePatch, NewCycle, NewEpic, NewIssue, NewProject,
 };
 use crate::error::{AppError, AppResult};
 use crate::names;
@@ -3195,6 +3195,193 @@ pub async fn find_user_claims(
     Ok(claims)
 }
 
+/// One `issue_dispatches` row joined with its issue key.
+#[derive(Debug, Clone, FromRow)]
+struct IssueDispatchRow {
+    id: i64,
+    issue_id: i64,
+    issue_key: String,
+    agent_name: String,
+    note: String,
+    status: String,
+    dispatched_by_login: Option<String>,
+    dispatched_by_agent_name: Option<String>,
+    cleared_reason: Option<String>,
+    created_at: String,
+    updated_at: String,
+}
+
+impl From<IssueDispatchRow> for IssueDispatchRecord {
+    fn from(row: IssueDispatchRow) -> Self {
+        Self {
+            dispatch_id: row.id,
+            issue_id: row.issue_id,
+            issue_key: row.issue_key,
+            agent_name: row.agent_name,
+            note: row.note,
+            status: row.status,
+            dispatched_by_login: row.dispatched_by_login,
+            dispatched_by_agent_name: row.dispatched_by_agent_name,
+            cleared_reason: row.cleared_reason,
+            created_at: parse_ts(&row.created_at),
+            updated_at: parse_ts(&row.updated_at),
+        }
+    }
+}
+
+const DISPATCH_SELECT: &str = "SELECT d.id, d.issue_id, i.key AS issue_key, d.agent_name, d.note,
+        d.status, d.dispatched_by_login, d.dispatched_by_agent_name, d.cleared_reason,
+        d.created_at, d.updated_at
+   FROM issue_dispatches d JOIN issues i ON i.id = d.issue_id";
+
+pub(crate) async fn dispatch_by_id(db: &SqlitePool, id: i64) -> AppResult<IssueDispatchRecord> {
+    let row: IssueDispatchRow =
+        sqlx::query_as(&format!("{DISPATCH_SELECT} WHERE d.id = ?1"))
+            .bind(id)
+            .fetch_one(db)
+            .await?;
+    Ok(row.into())
+}
+
+/// The newest dispatch row for an issue, whatever its status.
+pub async fn dispatch_for_issue(
+    db: &SqlitePool,
+    issue_id: i64,
+) -> AppResult<Option<IssueDispatchRecord>> {
+    let row: Option<IssueDispatchRow> =
+        sqlx::query_as(&format!("{DISPATCH_SELECT} WHERE d.issue_id = ?1 ORDER BY d.id DESC LIMIT 1"))
+            .bind(issue_id)
+            .fetch_optional(db)
+            .await?;
+    Ok(row.map(Into::into))
+}
+
+/// Active dispatches queueing work for one agent, oldest first.
+pub async fn dispatches_for_agent(
+    db: &SqlitePool,
+    agent_name: &str,
+) -> AppResult<Vec<IssueDispatchRecord>> {
+    let rows: Vec<IssueDispatchRow> = sqlx::query_as(&format!(
+        "{DISPATCH_SELECT} WHERE d.status = 'active' AND lower(d.agent_name) = lower(?1) ORDER BY d.id ASC"
+    ))
+    .bind(agent_name.trim())
+    .fetch_all(db)
+    .await?;
+    Ok(rows.into_iter().map(Into::into).collect())
+}
+
+/// Who dispatched: the authenticated user always, plus the dispatching
+/// agent's name when an agent dispatched (see `IssueDispatchRequest` for the
+/// trust rules per credential kind).
+#[derive(Debug, Clone)]
+pub struct DispatchActor {
+    pub user_id: i64,
+    pub login: String,
+    pub agent_name: Option<String>,
+}
+
+/// Create (or replace) the active dispatch for an issue. Fail-closed gates,
+/// in order: the target must be a known roster name, must not be paused,
+/// the issue must not already hold an exclusive claim, and the target must
+/// be below both live claim budgets (the same atomic budget check a claim
+/// runs, reused read-only here). Any refusal is a conflict naming the gate;
+/// no row is written. A successful dispatch replaces any active one (the old
+/// row is kept as `cleared`, reason `replaced by a newer dispatch`).
+pub async fn create_issue_dispatch(
+    db: &SqlitePool,
+    issue: &Issue,
+    target: &str,
+    actor: &DispatchActor,
+    note: &str,
+    limits: &ClaimLimits,
+) -> AppResult<IssueDispatchRecord> {
+    let agent_name = names::normalize(target);
+    validate_agent_name(&agent_name)?;
+    if !known_agent_names(db).await?.contains(&agent_name) {
+        return Err(AppError::Conflict(format!(
+            "'{agent_name}' is not a known roster name; launch or register that agent before dispatching to it"
+        )));
+    }
+
+    let mut tx = crate::db::begin_write(db).await?;
+    let paused: Option<i64> =
+        sqlx::query_scalar("SELECT paused FROM agent_sessions WHERE agent_name = ?1")
+            .bind(&agent_name)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if paused == Some(1) {
+        return Err(AppError::Conflict(format!(
+            "'{agent_name}' is paused and cannot receive dispatches; resume it first"
+        )));
+    }
+    let claimant: Option<String> = sqlx::query_scalar(
+        "SELECT agent_name FROM agent_claims
+          WHERE issue_id = ?1 AND mode = 'exclusive' LIMIT 1",
+    )
+    .bind(issue.id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some(claimant) = claimant {
+        return Err(AppError::Conflict(format!(
+            "issue is already claimed by '{claimant}'; release the claim before dispatching it"
+        )));
+    }
+    ensure_claim_budget_conn(&mut tx, &agent_name, limits).await?;
+
+    let ts = now_rfc3339();
+    sqlx::query(
+        "UPDATE issue_dispatches SET status = 'cleared', cleared_reason = ?2, updated_at = ?3
+          WHERE issue_id = ?1 AND status = 'active'",
+    )
+    .bind(issue.id)
+    .bind("replaced by a newer dispatch")
+    .bind(&ts)
+    .execute(&mut *tx)
+    .await?;
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO issue_dispatches
+            (issue_id, agent_name, note, status, dispatched_by, dispatched_by_login,
+             dispatched_by_agent_name, created_at, updated_at)
+         VALUES (?1, ?2, ?3, 'active', ?4, ?5, ?6, ?7, ?7)
+         RETURNING id",
+    )
+    .bind(issue.id)
+    .bind(&agent_name)
+    .bind(note.trim())
+    .bind(actor.user_id)
+    .bind(&actor.login)
+    .bind(actor.agent_name.as_deref())
+    .bind(&ts)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    dispatch_by_id(db, id).await
+}
+
+/// Clear the active dispatch for an issue (unassign). Returns the cleared
+/// record, or None when nothing was active.
+pub async fn clear_issue_dispatch(
+    db: &SqlitePool,
+    issue_id: i64,
+    reason: &str,
+) -> AppResult<Option<IssueDispatchRecord>> {
+    let mut tx = crate::db::begin_write(db).await?;
+    let id: Option<i64> = sqlx::query_scalar(
+        "UPDATE issue_dispatches SET status = 'cleared', cleared_reason = ?2, updated_at = ?3
+          WHERE issue_id = ?1 AND status = 'active' RETURNING id",
+    )
+    .bind(issue_id)
+    .bind(reason)
+    .bind(now_rfc3339())
+    .fetch_optional(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    match id {
+        Some(id) => Ok(Some(dispatch_by_id(db, id).await?)),
+        None => Ok(None),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn insert_claim(
     db: &SqlitePool,
@@ -3231,6 +3418,28 @@ pub async fn insert_claim(
 
     if mode == ClaimMode::Exclusive && has_exclusive_claim_conn(&mut tx, issue.id).await? {
         return Err(AppError::Conflict("issue is already claimed".into()));
+    }
+
+    // Dispatch gate (BB-155): while a dispatch is active, only the named
+    // agent may take the exclusive claim. The check runs inside this same
+    // BEGIN IMMEDIATE transaction as the exclusivity and budget checks, so a
+    // dispatched issue cannot be won by a rival claimant racing the named
+    // agent. Intents are not gated: they reserve interest, they do not claim.
+    if mode == ClaimMode::Exclusive {
+        let dispatched_to: Option<String> = sqlx::query_scalar(
+            "SELECT agent_name FROM issue_dispatches
+              WHERE issue_id = ?1 AND status = 'active'",
+        )
+        .bind(issue.id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(target) = dispatched_to {
+            if names::normalize(&input.agent_name) != target {
+                return Err(AppError::Conflict(format!(
+                    "issue is dispatched to '{target}'; only that agent can claim it while the dispatch stands. Unassign it to return the issue to the claim pool"
+                )));
+            }
+        }
     }
 
     // Budgets cover new exclusive work and promoting a queued intent into an
@@ -3325,6 +3534,18 @@ pub async fn insert_claim(
     .await;
     match res {
         Ok(done) => {
+            // The dispatched agent taking the work completes its dispatch in
+            // the same transaction, so the queue never shows claimed work.
+            if mode == ClaimMode::Exclusive {
+                sqlx::query(
+                    "UPDATE issue_dispatches SET status = 'claimed', updated_at = ?2
+                      WHERE issue_id = ?1 AND status = 'active'",
+                )
+                .bind(issue.id)
+                .bind(&ts)
+                .execute(&mut *tx)
+                .await?;
+            }
             tx.commit().await?;
             // The claim row is already written. The message and session
             // links below are auxiliary refreshes, so a lock-contention
@@ -3914,6 +4135,7 @@ fn empty_roster_entry(name: &str) -> AgentRosterEntry {
         parent_agent_name: None,
         orchestrator: None,
         orchestrator_session_id: None,
+        dispatches: Vec::new(),
         launch_id: None,
         launch_machine: None,
         launch_area: None,
@@ -5518,6 +5740,43 @@ pub async fn agent_roster_with_window(
         if entry.user_id.is_none() {
             entry.user_id = session.user_id;
             entry.login = session.login.clone();
+        }
+    }
+
+    // Active dispatches (BB-155) queue on the named agent's card. A known
+    // agent always has a session, profile or claim row to attach to; the
+    // entry creation here is only a safety net for a dispatch whose agent
+    // rows were removed after dispatching.
+    {
+        #[derive(FromRow)]
+        struct DispatchQueueRow {
+            agent_name: String,
+            id: i64,
+            issue_key: String,
+            issue_title: String,
+            note: String,
+            dispatched_by_login: Option<String>,
+            dispatched_by_agent_name: Option<String>,
+        }
+        let queued: Vec<DispatchQueueRow> = sqlx::query_as(
+            "SELECT d.agent_name, d.id, i.key AS issue_key, i.title AS issue_title, d.note,
+                    d.dispatched_by_login, d.dispatched_by_agent_name
+               FROM issue_dispatches d JOIN issues i ON i.id = d.issue_id
+              WHERE d.status = 'active' ORDER BY d.id ASC",
+        )
+        .fetch_all(db)
+        .await?;
+        for row in queued {
+            let key = row.agent_name.to_lowercase();
+            let entry = map.entry(key.clone()).or_insert_with(|| empty_roster_entry(&key));
+            entry.dispatches.push(AgentDispatchQueueEntry {
+                dispatch_id: row.id,
+                issue_key: row.issue_key,
+                issue_title: row.issue_title,
+                note: row.note,
+                dispatched_by_login: row.dispatched_by_login,
+                dispatched_by_agent_name: row.dispatched_by_agent_name,
+            });
         }
     }
 

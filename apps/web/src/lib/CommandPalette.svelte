@@ -1,7 +1,7 @@
 <script lang="ts">
   import { fade, fly } from "svelte/transition";
   import { PRIORITIES, type NewIssue, type Priority } from "@breadboard/api-client";
-  import { store, statusName, type View } from "./store.svelte";
+  import { api, errMsg, store, statusName, type View } from "./store.svelte";
   import StatusGlyph from "./ui/StatusGlyph.svelte";
 
   let query = $state("");
@@ -50,7 +50,13 @@
   type Item =
     | { kind: "create"; quick: Quick }
     | { kind: "issue"; key: string }
+    | { kind: "dispatch"; key: string }
+    | { kind: "agent"; key: string; agent: string }
     | { kind: "view"; label: string; hint?: string; go: () => void };
+
+  // BB-155 dispatch second step: when set, the list is agent names for this
+  // issue instead of search results. Esc steps back to search, then closes.
+  let dispatchKey = $state<string | null>(null);
 
   const quick = $derived(parse(query.trim()));
   const hasQuick = $derived(!!(quick.priority || quick.labels.length || quick.mine || quick.project || quick.estimate != null));
@@ -58,6 +64,16 @@
   const groups = $derived.by(() => {
     const q = query.trim().toLowerCase();
     const g: { name: string; items: Item[] }[] = [];
+    if (dispatchKey) {
+      const agents = store.roster
+        .map((r) => r.agent_name)
+        .filter((name) => !q || name.toLowerCase().includes(q))
+        .sort((a, b) => a.localeCompare(b))
+        .slice(0, 8)
+        .map<Item>((name) => ({ kind: "agent", key: dispatchKey as string, agent: name }));
+      if (agents.length) g.push({ name: `Dispatch ${dispatchKey} to`, items: agents });
+      return g;
+    }
     if (q) {
       const t = quick.title.toLowerCase();
       const exact = store.issues.some((i) => i.key.toLowerCase() === q);
@@ -69,6 +85,14 @@
         .slice(0, 8)
         .map<Item>((i) => ({ kind: "issue", key: i.key }));
       if (matches.length) g.push({ name: "Issues", items: matches });
+      // BB-155: an exact issue key (or "dispatch" with an issue open behind
+      // the palette) offers the dispatch step for that issue.
+      const exactIssue = store.issues.find((i) => i.key.toLowerCase() === q);
+      const sel = store.selectedKey;
+      const dispatchTarget = exactIssue?.key ?? (sel && q.includes("dispatch") ? sel : null);
+      if (dispatchTarget) {
+        g.push({ name: "Dispatch", items: [{ kind: "dispatch", key: dispatchTarget }] });
+      }
       const views = goItems().filter((v) => v.kind === "view" && v.label.toLowerCase().includes(q));
       if (views.length) g.push({ name: "Go to", items: views });
     } else {
@@ -99,6 +123,7 @@
 
   $effect(() => {
     if (store.paletteOpen) {
+      dispatchKey = null;
       query = "";
       cursor = 0;
       showOptions = false;
@@ -157,6 +182,25 @@
       if (issue) store.selectedKey = issue.key;
       return;
     }
+    if (item.kind === "dispatch") {
+      dispatchKey = item.key;
+      void store.loadAgents();
+      query = "";
+      cursor = 0;
+      queueMicrotask(() => inputEl?.focus());
+      return;
+    }
+    if (item.kind === "agent") {
+      try {
+        await api.dispatchIssue(item.key, { agent_name: item.agent });
+        store.flash(`Dispatched ${item.key} to ${item.agent}`);
+        void store.loadAgents();
+      } catch (e) {
+        store.flash(`Dispatch failed: ${errMsg(e)}`, "error");
+      }
+      close();
+      return;
+    }
     close();
     if (item.kind === "issue") store.selectedKey = item.key;
     else item.go();
@@ -167,7 +211,13 @@
       // Handled here so the open issue behind the palette stays open.
       e.preventDefault();
       e.stopPropagation();
-      close();
+      if (dispatchKey) {
+        dispatchKey = null;
+        query = "";
+        cursor = 0;
+      } else {
+        close();
+      }
     } else if (e.key === "ArrowDown") {
       e.preventDefault();
       cursor = (cursor + 1) % Math.max(flat.length, 1);
@@ -278,13 +328,21 @@
       <div class="list" bind:this={listEl}>
         {#each groups as g (g.name)}
           <div class="gh">{g.name}</div>
-          {#each g.items as item (item.kind + (item.kind === "issue" ? item.key : item.kind === "view" ? item.label : "c"))}
+          {#each g.items as item (item.kind + (item.kind === "issue" || item.kind === "dispatch" ? item.key : item.kind === "agent" ? item.key + item.agent : item.kind === "view" ? item.label : "c"))}
             {@const idx = flat.indexOf(item)}
             <button class="it" class:active={idx === cursor} onmouseenter={() => (cursor = idx)} onclick={() => run(item)}>
               {#if item.kind === "create"}
                 <span class="plus">+</span>
                 <span class="t">New issue: <b>{item.quick.title}</b>{#if quickDesc}<span class="qd">{quickDesc}</span>{/if}</span>
                 <span class="go">↵ create</span>
+              {:else if item.kind === "dispatch"}
+                <span class="arrow">→</span>
+                <span class="t">Dispatch <b>{item.key}</b> to an agent…</span>
+                <span class="go">↵ agents</span>
+              {:else if item.kind === "agent"}
+                <span class="arrow">→</span>
+                <span class="t">{item.agent}</span>
+                <span class="go">↵ dispatch</span>
               {:else if item.kind === "issue"}
                 {@const i = store.issueByKey(item.key)}
                 {#if i}<StatusGlyph status={i.status} />{/if}
