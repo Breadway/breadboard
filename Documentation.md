@@ -1069,13 +1069,31 @@ See `apps/android/README.md` for wireless debugging and limitations.
 
 ## MCP server
 
-`apps/mcp/`: a stdio MCP server (`@modelcontextprotocol/sdk`) that wraps
-`@breadboard/api-client`, so an MCP client (Claude, …) can read and drive the
-board. Auth from `~/.config/breadboard/cli.toml` or `BREADBOARD_SERVER` /
-`BREADBOARD_TOKEN`. The agent name is `BREADBOARD_AGENT`, then `agent` in
-`cli.toml`, else a random playful name per process; the chosen name is written
-to `~/.config/breadboard/agent.json` at startup so local tooling (the OpenCode
-chat-inject plugin) can follow it. Tools: `whoami`, `list_issues` / `get_issue` / `board`
+`apps/mcp/`: an MCP server (`@modelcontextprotocol/sdk`) that wraps
+`@breadboard/api-client`, so an MCP client (Claude, OpenCode, Codex, Cursor, a
+custom agent, ...) can read and drive the board. Two transports, one tool set:
+
+- **stdio** (default): one local client. Auth from `~/.config/breadboard/cli.toml`
+  or `BREADBOARD_SERVER` / `BREADBOARD_TOKEN`.
+- **Streamable HTTP** (`--http`, or `BREADBOARD_MCP_TRANSPORT=http`): a hosted,
+  multi-user endpoint on `POST /mcp` plus `GET /healthz`. Every request must send
+  `Authorization: Bearer <breadboard API token>`; the token is checked against
+  `GET /api/me` and the caller acts as that user, with the server (not the MCP)
+  enforcing project visibility and agent ownership. Missing or invalid tokens
+  are `401` with `WWW-Authenticate: Bearer`, and the process token is never a
+  fallback. Requests are stateless (`sessionIdGenerator: undefined`, JSON
+  responses), each gets its own server instance and API client, and identities
+  are keyed by user plus session id. Per-token rate limit, body cap and a
+  concurrency cap bound abuse. Operator-only tools (approvals, maintenance) are
+  registered only for callers whose `/api/me` has `is_owner`.
+
+The agent name is `BREADBOARD_AGENT`, then `agent` in `cli.toml`, else a random
+playful name per process; in stdio the chosen name is written to
+`~/.config/breadboard/agent.json` so local tooling (the OpenCode chat-inject
+plugin) can follow it (never in HTTP mode). The session id comes from the
+request's `_meta` (`ai.opencode/sessionID`, then generic `sessionId` /
+`session_id`), else `BREADBOARD_SESSION_ID`, else a generated `ses_<uuid>` stable
+for the process, so a non-OpenCode harness still has a working identity. Tools: `whoami`, `list_issues` / `get_issue` / `board`
 (filters: project, status, cycle, epic, assignee_id, mine),
 `create_issue` / `update_issue` / `move_issue` / `delete_issue` /
 `move_issue_project` / `comment`, `activity`,
