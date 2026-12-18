@@ -64,7 +64,27 @@
     const agents = knownAgents.map((name) => ({ value: name, label: name, kind: "agent" }));
     return [...humans, ...agents];
   });
-  const mentionItems = $derived.by(() => {
+  function mentionSlug(value: string): string {
+    return value.replace(/\s+/g, "-").toLowerCase();
+  }
+
+  /** How well a slug matches the typed query: a prefix match first, then a
+   *  match at a hyphen segment boundary (so "@scribe" finds
+   *  "sourdough-scribe"), then any substring. Null means no match. */
+  function mentionMatchTier(slug: string, query: string): number | null {
+    if (!query || slug.startsWith(query)) return 0;
+    if (slug.split("-").some((segment) => segment.startsWith(query))) return 1;
+    if (slug.includes(query)) return 2;
+    return null;
+  }
+
+  /** Ranked mention candidates (BB-207). Ranking signals, strongest first:
+   *  who has actually spoken in this room most recently, who was mentioned
+   *  here recently, then roster involvement (live, holding claims, acting
+   *  as an orchestrator). Paused, hidden and abandoned rows sink. Shorter
+   *  slugs win ties, which is what puts an orchestrator ahead of its
+   *  numbered children instead of after the first ten of them. */
+  const mentionMatches = $derived.by((): ChatMention[] => {
     const current = mentionState;
     if (!current || !selected) return [];
     const list: ChatMention[] = [];
@@ -72,8 +92,54 @@
       list.push({ name: "everyone", slug: "everyone", kind: "room" });
     }
     list.push(...mentions);
-    return list.filter((m) => m.slug.startsWith(current.query)).slice(0, 10);
+
+    const latestAuthorAt = new Map<string, number>();
+    const latestMentionAt = new Map<string, number>();
+    messages.forEach((message, index) => {
+      latestAuthorAt.set(mentionSlug(memberDisplay(message.author_member)), index);
+      for (const match of message.body.matchAll(/@([A-Za-z0-9_-]+)/g)) {
+        latestMentionAt.set(match[1].toLowerCase(), index);
+      }
+    });
+    const rosterBySlug = new Map(store.roster.map((entry) => [mentionSlug(entry.agent_name), entry]));
+    const orchestrators = new Set<string>();
+    for (const entry of store.roster) {
+      const parent = entry.orchestrator ?? entry.parent_agent_name;
+      if (parent) orchestrators.add(mentionSlug(parent));
+    }
+    const recency = (at: number | undefined, weight: number) =>
+      at === undefined || messages.length === 0 ? 0 : ((at + 1) / messages.length) * weight;
+
+    return list
+      .map((item) => {
+        const tier = mentionMatchTier(item.slug, current.query);
+        if (tier === null) return null;
+        let score = recency(latestAuthorAt.get(item.slug), 100) + recency(latestMentionAt.get(item.slug), 60);
+        const roster = rosterBySlug.get(item.slug);
+        if (roster) {
+          if (roster.live) score += 15;
+          if (roster.exclusive_count > 0) score += 10 + Math.min(roster.exclusive_count, 10);
+          if (orchestrators.has(item.slug)) score += 20;
+          if (roster.paused) score -= 15;
+          if (roster.hidden) score -= 10;
+          if (roster.abandoned) score -= 10;
+        }
+        // "@everyone" stays pinned to the top for prefix queries in a room.
+        if (item.kind === "room" && tier === 0) score += 1000;
+        return { item, tier, score };
+      })
+      .filter((ranked) => ranked !== null)
+      .sort(
+        (a, b) =>
+          a.tier - b.tier ||
+          b.score - a.score ||
+          a.item.slug.length - b.item.slug.length ||
+          a.item.slug.localeCompare(b.item.slug),
+      )
+      .map((ranked) => ranked.item);
   });
+  const mentionItems = $derived(mentionMatches.slice(0, 10));
+  const mentionTotal = $derived(mentionMatches.length);
 
   function memberDisplay(member: string): string {
     const i = member.indexOf(":");
@@ -800,12 +866,18 @@
                 <button
                   type="button"
                   class:on={i === mentionIndex}
+                  title="@{item.slug}"
                   onmousedown={(e) => { e.preventDefault(); chooseMention(item); }}
                 >
                   <span class="mat">@{item.slug}</span>
                   <span class="mkind">{item.kind}</span>
                 </button>
               {/each}
+              {#if mentionTotal > mentionItems.length}
+                <div class="mention-more">
+                  {mentionTotal} matches: showing {mentionItems.length}, keep typing to narrow
+                </div>
+              {/if}
             </div>
           {/if}
         </div>
@@ -1063,6 +1135,7 @@
   .atts {
     display: flex;
     flex-wrap: wrap;
+    align-items: flex-start;
     gap: 7px;
   }
   .img {
@@ -1335,7 +1408,7 @@
   .mentions {
     position: absolute;
     left: 0;
-    right: 0;
+    width: min(360px, 100%);
     bottom: calc(100% + 6px);
     z-index: 20;
     padding: 4px;
@@ -1350,8 +1423,8 @@
     display: flex;
     width: 100%;
     align-items: baseline;
-    justify-content: space-between;
-    gap: 8px;
+    justify-content: flex-start;
+    gap: 10px;
     padding: 6px 8px;
     border: 0;
     border-radius: 5px;
@@ -1368,6 +1441,15 @@
   .mat {
     font-family: var(--font-mono);
     color: var(--accent);
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .mention-more {
+    padding: 5px 8px 3px;
+    font: 400 10px/1.4 var(--font-mono);
+    color: var(--ink-3);
   }
   .mkind {
     font-size: 9px;

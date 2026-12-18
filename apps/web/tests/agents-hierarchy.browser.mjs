@@ -15,7 +15,13 @@ import { chromium } from "playwright";
 //   node apps/web/tests/agents-hierarchy.browser.mjs
 //
 // The fixture creates its own project and agents, so it is safe on a scratch
-// database and does not depend on the production board.
+// database and does not depend on the production board. The tall card fixture
+// agent claims 95 issues and its tree holds more than 100 claims in total, so
+// the scratch server must run with
+// BREADBOARD_CLAIMS_MAX_EXCLUSIVE_PER_AGENT raised above 95 and
+// BREADBOARD_CLAIMS_MAX_EXCLUSIVE_PER_ORCHESTRATOR raised above the tree
+// total (the defaults are 10 and 100, and the fixture otherwise hits the
+// claim caps).
 
 const base = process.env.BREADBOARD_TEST_URL ?? "http://127.0.0.1:7290";
 const session = process.env.BREADBOARD_TEST_SESSION;
@@ -298,15 +304,16 @@ try {
 
     for (const card of cards) {
       assert.equal(card.relChips, 0, `${width}: ${card.name} keeps no legacy rel-chip`);
-      if (card.parent) {
-        assert.equal(card.relation, "orchestrator", `${width}: ${card.name} has a jump-to-orchestrator link`);
-      }
+      // BB-212: no per-card orchestrator jump line. The role badge, the
+      // section header and the nested layout already state the parent;
+      // focusing a tree is the section header Focus button's job.
+      assert.equal(card.relation, null, `${width}: ${card.name} keeps no redundant orchestrator jump link`);
     }
 
     assert.ok((await statValue("orchestrators")) >= 5, `${width}: header counts orchestrators`);
     assert.ok((await statValue("subagents")) >= 33, `${width}: header counts subagents`);
     assert.ok((await statValue("unlinked")) >= 2, `${width}: header counts unlinked agents`);
-    assert.ok((await statValue("live sessions")) >= 2, `${width}: header keeps the live-session count`);
+    assert.ok((await statValue("live")) >= 2, `${width}: header keeps the live-session count`);
     assert.ok((await statValue("claim holders")) >= 2, `${width}: header keeps the claim-holder count`);
 
     const rootChildren = cards.filter((c) => c.section === rootSection.key);
@@ -314,8 +321,9 @@ try {
     assert.ok(columns >= (width === 640 ? 1 : 2), `${width}: subagents use ${columns} columns inside the section`);
 
     if (width === 1680) {
-      // Focus jumps to the whole tree and leaves the other root out.
-      await page.locator(`[data-agent="${names.tall}"] .rel-link`).click();
+      // Focus jumps to the whole tree and leaves the other root out. The
+      // section header Focus button replaces the per-card jump link (BB-212).
+      await page.locator(`[data-section="${rootSection.key}"] .group-head`).getByRole("button", { name: "Focus" }).click();
       await page.waitForTimeout(250);
       const focusText = await page.locator(".wrap").innerText();
       assert.match(focusText, new RegExp(`Focused on\\s+${names.root}`, "i"), `${width}: jump focuses the orchestrator`);

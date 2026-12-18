@@ -206,8 +206,10 @@ try {
     const columns = new Set(siblings.map((c) => c.x)).size;
     assert.ok(columns >= (width === 640 ? 1 : 2), `${width}: subagents tile in ${columns} columns inside the section`);
 
-    // The jump link focuses the orchestrator and its whole tree.
-    await page.locator(`[data-agent="${names.child}"] .rel-link`).click();
+    // BB-212: subagent cards carry no redundant jump link line. The
+    // section header Focus button focuses the orchestrator and its tree.
+    assert.equal(byName[names.child].relation, null, `${width}: subagent card has no redundant orchestrator jump link`);
+    await page.locator(`[data-section="${tall.section}"] .group-head`).getByRole("button", { name: "Focus" }).click();
     await page.waitForTimeout(200);
     const focusedText = await page.locator(".wrap").innerText();
     const focused = await cardInfo();

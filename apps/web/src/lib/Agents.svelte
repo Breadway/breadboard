@@ -31,6 +31,8 @@
   let dragReason = $state<string | null>(null);
   let menuFor = $state<string | null>(null);
   let menuChoice = $state<string>("");
+  let menuFilter = $state<string>("");
+  let menuFilterEl: HTMLInputElement | undefined = $state();
 
   onMount(() => {
     void store.loadAgents();
@@ -558,17 +560,6 @@
     closeAgent();
   }
 
-  function jumpTo(g: Group) {
-    focusOn(g.name);
-    queueMicrotask(() => {
-      requestAnimationFrame(() => {
-        document
-          .querySelector<HTMLElement>(`[data-section="orch:${g.id}"]`)
-          ?.scrollIntoView({ block: "start", behavior: "smooth" });
-      });
-    });
-  }
-
   function clearFocus() {
     focus = null;
   }
@@ -656,18 +647,73 @@
       .sort((a, b) => a.name.localeCompare(b.name));
   }
 
+  /** Menu choices split so the agents someone most likely wants come first:
+   *  available targets (not hidden, not paused) in the first group, the rest
+   *  still listed under a labelled group instead of silently vanishing. The
+   *  filter narrows by name, but the current parent always stays listed so
+   *  applying an unfiltered-looking menu can never drop it by accident. */
+  function orchestratorOptionGroups(g: Group): Array<{ label: string; options: Group[] }> {
+    const query = menuFilter.trim().toLowerCase();
+    const currentId = parentById.get(g.id) ?? "";
+    const candidates = orchestratorOptions(g).filter(
+      (o) => !query || o.name.includes(query) || o.id === currentId,
+    );
+    const groups: Array<{ label: string; options: Group[] }> = [
+      { label: "Available", options: candidates.filter((o) => !o.hidden && !o.paused) },
+      { label: "Hidden or paused", options: candidates.filter((o) => o.hidden || o.paused) },
+    ];
+    return groups.filter((group) => group.options.length > 0);
+  }
+
+  function orchestratorOptionLabel(option: Group, currentId: string): string {
+    const suffixes: string[] = [];
+    if (option.id === currentId) suffixes.push("current");
+    if (option.hidden) suffixes.push("hidden");
+    if (option.paused) suffixes.push("paused");
+    return suffixes.length ? `${option.name} (${suffixes.join(", ")})` : option.name;
+  }
+
+  function focusMenuButton(g: Group) {
+    document
+      .querySelector<HTMLElement>(`[data-agent="${g.id}"] .card-menu-btn`)
+      ?.focus();
+  }
+
+  /** Close the card menu and give focus back to the button that opened it.
+   *  Used by Escape, Cancel, Apply and Clear alike, so keyboard focus never
+   *  falls to the page body when the popover unmounts under it. */
+  function closeMenu(g: Group, returnFocus = true) {
+    menuFor = null;
+    menuFilter = "";
+    if (returnFocus) {
+      void tick().then(() => focusMenuButton(g));
+    }
+  }
+
+  function onMenuKeydown(e: KeyboardEvent, g: Group) {
+    e.stopPropagation();
+    if (e.key === "Escape") {
+      e.preventDefault();
+      closeMenu(g);
+    }
+  }
+
   function openMenu(g: Group) {
     if (menuFor === g.id) {
-      menuFor = null;
+      closeMenu(g, false);
       return;
     }
     menuFor = g.id;
     menuChoice = parentById.get(g.id) ?? "";
+    menuFilter = "";
+    // Move focus into the popover: the filter first, so a keyboard user can
+    // type to narrow a long roster before needing the select at all.
+    void tick().then(() => menuFilterEl?.focus());
   }
 
   function applyMenu(g: Group) {
     const target = menuChoice || null;
-    menuFor = null;
+    closeMenu(g);
     void moveAgent(g.id, target);
   }
 
@@ -675,7 +721,7 @@
    *  page-top target: make this card top level. Works with mouse, keyboard and
    *  touch because it is a menu button, not a drag. */
   function clearMenuParent(g: Group) {
-    menuFor = null;
+    closeMenu(g);
     void moveAgent(g.id, null);
   }
 
@@ -967,7 +1013,7 @@
         {:else if unlinkedParent}
           <span class="role-badge unlinked">unlinked</span>
         {/if}
-        <span class="aname">{g.name}</span>
+        <span class="aname" title={g.name}>{g.name}</span>
         {#if g.sessionTitle}
           <span class="asession" title={g.sessionId ? `${g.sessionTitle} · ${g.sessionId}` : g.sessionTitle}>
             {g.sessionTitle}
@@ -1009,20 +1055,7 @@
       </span>
     </header>
 
-    {#if parent}
-      <button
-        class="rel-link"
-        title="Jump to orchestrator {parent.name}"
-        onclick={(e) => {
-          e.stopPropagation();
-          jumpTo(parent);
-        }}
-        onkeydown={(e) => e.stopPropagation()}
-      >
-        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 12V6a2 2 0 0 1 2-2h6m-2-2 2 2-2 2" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" /></svg>
-        orchestrator
-      </button>
-    {:else if unlinkedParent}
+    {#if unlinkedParent}
       <span class="rel-raw" title="Parent session {unlinkedParent} is not a registered roster entry">
         parent <code>{unlinkedParent}</code>
       </span>
@@ -1101,37 +1134,54 @@
           class="btn ghost sm card-menu-btn"
           aria-label="Actions for {g.name}"
           aria-expanded={menuFor === g.id}
+          aria-haspopup="dialog"
+          aria-controls="card-menu-{g.id}"
           title="Card actions"
           onclick={(e) => {
             e.stopPropagation();
             openMenu(g);
           }}
-          onkeydown={(e) => e.stopPropagation()}
+          onkeydown={(e) => onMenuKeydown(e, g)}
         >⋮</button>
         {#if menuFor === g.id}
           <div
             class="card-menu"
-            role="menu"
+            id="card-menu-{g.id}"
+            role="dialog"
             tabindex="-1"
-            aria-label="Actions for {g.name}"
+            aria-label="Actions for {g.name}: set orchestrator"
             onclick={(e) => e.stopPropagation()}
-            onkeydown={(e) => e.stopPropagation()}
+            onkeydown={(e) => onMenuKeydown(e, g)}
           >
             <label class="menu-label" for="card-orchestrator-{g.id}">Set orchestrator</label>
+            <p class="menu-current">
+              Current: {parent ? parent.name : "top level"}
+            </p>
+            <input
+              class="menu-filter"
+              type="search"
+              placeholder="Filter agents"
+              aria-label="Filter agents by name"
+              bind:value={menuFilter}
+              bind:this={menuFilterEl}
+            />
             <select id="card-orchestrator-{g.id}" class="menu-select" bind:value={menuChoice}>
               <option value="">Top level</option>
-              {#each orchestratorOptions(g) as option (option.id)}
-                <option value={option.id}>{option.name}</option>
+              {#each orchestratorOptionGroups(g) as group (group.label)}
+                <optgroup label={group.label}>
+                  {#each group.options as option (option.id)}
+                    <option value={option.id}>{orchestratorOptionLabel(option, parentId ?? "")}</option>
+                  {/each}
+                </optgroup>
               {/each}
             </select>
             <span class="menu-actions">
-              <button class="btn sm" role="menuitem" onclick={() => applyMenu(g)}>Apply</button>
-              <button class="btn ghost sm" role="menuitem" onclick={() => (menuFor = null)}>Cancel</button>
+              <button class="btn sm" onclick={() => applyMenu(g)}>Apply</button>
+              <button class="btn ghost sm" onclick={() => closeMenu(g)}>Cancel</button>
             </span>
             {#if parentId}
               <button
                 class="btn ghost sm menu-clear"
-                role="menuitem"
                 title="Clear the orchestrator and make {g.name} top level"
                 onclick={() => clearMenuParent(g)}
               >Clear orchestrator</button>
@@ -1200,22 +1250,26 @@
       <span class="widget-line" title="Server roll-up, same shape as the opencode bb-status widget">{store.agentLine || "No active agent claims"}</span>
     </div>
 
-    <div class="stats">
-      <div class="stat"><b>{shownCount}</b><span>shown</span></div>
-      <div class="stat" class:live={liveSessions > 0}><b>{liveSessions}</b><span>live</span></div>
-      <div class="stat" class:warn={staleAgentCount > 0}><b>{staleAgentCount}</b><span>stale</span></div>
-      <div class="stat" class:warn={abandonedCount > 0}><b>{abandonedCount}</b><span>abandoned</span></div>
-      <div class="stat" class:warn={hiddenCount > 0}><b>{hiddenCount}</b><span>hidden</span></div>
-      <div class="stat" class:live={pinnedCount > 0}><b>{pinnedCount}</b><span>pinned</span></div>
-      <div class="stat"><b>{orchestratorCount}</b><span>orchestrators</span></div>
-      <div class="stat"><b>{subagentCount}</b><span>subagents</span></div>
-      <div class="stat" class:warn={unlinkedCount > 0}><b>{unlinkedCount}</b><span>unlinked</span></div>
-      <div class="stat"><b>{claimHolders}</b><span>claim holders</span></div>
-      <div class="stat"><b>{tallies.active}</b><span>active</span></div>
-      <div class="stat"><b>{tallies.review}</b><span>review</span></div>
-      <div class="stat" class:bad={tallies.blocked > 0}><b>{tallies.blocked}</b><span>blocked</span></div>
-      <div class="stat" class:warn={pausedCount > 0}><b>{pausedCount}</b><span>paused</span></div>
-    </div>
+    <!-- Zero-agent roster: no stat tiles at all. A dashboard of zeros above
+         the empty message is noise; the empty state below says it plainly. -->
+    {#if allGroups.length}
+      <div class="stats">
+        <div class="stat"><b>{shownCount}</b><span>shown</span></div>
+        <div class="stat" class:live={liveSessions > 0}><b>{liveSessions}</b><span>live</span></div>
+        <div class="stat" class:warn={staleAgentCount > 0}><b>{staleAgentCount}</b><span>stale</span></div>
+        <div class="stat" class:warn={abandonedCount > 0}><b>{abandonedCount}</b><span>abandoned</span></div>
+        <div class="stat" class:warn={hiddenCount > 0}><b>{hiddenCount}</b><span>hidden</span></div>
+        <div class="stat" class:live={pinnedCount > 0}><b>{pinnedCount}</b><span>pinned</span></div>
+        <div class="stat"><b>{orchestratorCount}</b><span>orchestrators</span></div>
+        <div class="stat"><b>{subagentCount}</b><span>subagents</span></div>
+        <div class="stat" class:warn={unlinkedCount > 0}><b>{unlinkedCount}</b><span>unlinked</span></div>
+        <div class="stat"><b>{claimHolders}</b><span>claim holders</span></div>
+        <div class="stat"><b>{tallies.active}</b><span>active</span></div>
+        <div class="stat"><b>{tallies.review}</b><span>review</span></div>
+        <div class="stat" class:bad={tallies.blocked > 0}><b>{tallies.blocked}</b><span>blocked</span></div>
+        <div class="stat" class:warn={pausedCount > 0}><b>{pausedCount}</b><span>paused</span></div>
+      </div>
+    {/if}
     {#if dragReason}
       <p class="drag-reason" role="status" aria-live="polite">{dragReason}</p>
     {/if}
@@ -1295,26 +1349,30 @@
     <button class="btn ghost sm" onclick={() => void store.loadAgents()}>Refresh</button>
   </div>
 
-  <div
-    class="root-drop"
-    class:active={!!draggingId}
-    class:over={rootDropOver}
-    data-drop-root="true"
-    role="button"
-    tabindex="-1"
-    aria-label="Drop here to make a card top level, or use the card menu's Clear orchestrator entry"
-    ondragover={(e) => {
-      e.preventDefault();
-      rootDropOver = true;
-      if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
-    }}
-    ondragleave={() => (rootDropOver = false)}
-    ondrop={dropOnRoot}
-  >
-    <b>Top level</b>
-    <span class="drop-hint">drop a card here to clear its orchestrator</span>
-    <span class="touch-hint">no drag on touch: open a card's ⋮ menu and choose Clear orchestrator</span>
-  </div>
+  <!-- The drop target only makes sense while cards are on screen to drag;
+       above an empty state it is one more zone saying nothing. -->
+  {#if sections.length}
+    <div
+      class="root-drop"
+      class:active={!!draggingId}
+      class:over={rootDropOver}
+      data-drop-root="true"
+      role="button"
+      tabindex="-1"
+      aria-label="Drop here to make a card top level, or use the card menu's Clear orchestrator entry"
+      ondragover={(e) => {
+        e.preventDefault();
+        rootDropOver = true;
+        if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
+      }}
+      ondragleave={() => (rootDropOver = false)}
+      ondrop={dropOnRoot}
+    >
+      <b>Top level</b>
+      <span class="drop-hint">drop a card here to clear its orchestrator</span>
+      <span class="touch-hint">no drag on touch: open a card's ⋮ menu and choose Clear orchestrator</span>
+    </div>
+  {/if}
 
   {#if !sections.length}
     <div class="empty">
@@ -1945,10 +2003,14 @@
     overflow-wrap: anywhere;
     word-break: break-all;
   }
+  /* Row-wise grid, not CSS columns: cards flow left to right, top to
+     bottom in roster order, so the busiest-first sort is the order the eye
+     reads and a height change never rebalances a card into another column. */
   .cardgrid {
-    columns: 240px;
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(min(240px, 100%), 1fr));
     column-gap: 10px;
-    column-fill: balance;
+    align-items: start;
   }
   .node {
     break-inside: avoid;
@@ -2143,29 +2205,6 @@
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
-  }
-  .rel-link {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    align-self: flex-start;
-    max-width: 100%;
-    padding: 3px 6px;
-    border: 1px solid color-mix(in srgb, var(--status-review) 30%, var(--line));
-    border-radius: 5px;
-    background: color-mix(in srgb, var(--status-review) 8%, transparent);
-    font: 400 9.5px/1.2 var(--font-mono);
-    color: var(--status-review);
-    cursor: pointer;
-  }
-  .rel-link:hover {
-    border-color: color-mix(in srgb, var(--accent) 45%, var(--line));
-    color: var(--ink);
-  }
-  .rel-link svg {
-    width: 10px;
-    height: 10px;
-    flex: none;
   }
   .rel-raw {
     display: block;
@@ -2829,6 +2868,23 @@
   .menu-label {
     font: 600 11px/1.2 var(--font-body);
     color: var(--ink-2);
+  }
+  .menu-current {
+    margin: 0;
+    font: 400 10.5px/1.3 var(--font-mono);
+    color: var(--ink-3);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .menu-filter {
+    width: 100%;
+    padding: 5px 6px;
+    border: 1px solid var(--line);
+    border-radius: 7px;
+    background: var(--surface);
+    color: var(--ink);
+    font: inherit;
   }
   .menu-select {
     width: 100%;

@@ -69,9 +69,6 @@
     <h3>Commits</h3>
     {#if commits.length}<span class="count">{commits.length}</span>{/if}
     <span class="grow"></span>
-    {#if commits.some((c) => !c.model)}
-      <span class="warnchip" title="At least one commit has no known model">models unknown</span>
-    {/if}
   </header>
 
   {#if error}
@@ -89,7 +86,7 @@
             {#if commit.model}
               <span class="model" title={sourceTitle(commit.model_source)}>{modelLabel(commit)}</span>
             {:else}
-              <span class="model unknown" title={sourceTitle("unknown")}>model unknown</span>
+              <span class="model unknown" title={sourceTitle("unknown")}>unknown</span>
             {/if}
           </div>
           <div class="meta">
@@ -157,13 +154,6 @@
   }
   .grow {
     flex: 1;
-  }
-  .warnchip {
-    padding: 3px 7px;
-    border: 1px solid color-mix(in srgb, var(--warn, #b7791f) 40%, transparent);
-    border-radius: 99px;
-    color: color-mix(in srgb, var(--warn, #b7791f) 80%, var(--ink));
-    font: 500 9.5px/1 var(--font-mono);
   }
   .list {
     display: flex;

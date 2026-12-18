@@ -129,6 +129,18 @@ try {
     );
     assert.ok(besideTall.length > 0, `${width}: cards tile beside the tall card`);
 
+    // BB-212: the grid flows row-wise, so document order is reading order:
+    // each next card sits right of the previous one on the same row, or on
+    // a row below it. CSS columns could not promise that.
+    for (let i = 1; i < shown.length; i++) {
+      const prev = shown[i - 1];
+      const next = shown[i];
+      assert.ok(
+        next.y > prev.y || (next.y === prev.y && next.x > prev.x),
+        `${width}: cards read row-wise (${prev.name} at ${prev.x},${prev.y} then ${next.name} at ${next.x},${next.y})`,
+      );
+    }
+
     const text = await page.locator(".wrap").innerText();
     assert.match(text, /shown/i, `${width}: header names the shown count`);
     assert.match(text, /hidden/i, `${width}: header names the hidden count`);
