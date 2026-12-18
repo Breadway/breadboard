@@ -652,6 +652,19 @@ Server-side consumers today:
   refusal is recorded in the run log and as a failed launch row with the
   reason on the agent card, and the runner is never called. When disabled,
   launching behaves exactly as before.
+- `nightly_sweep` (BB-283): an in-server timer loop (one tick per
+  `automation.sweep_interval_mins`, default 60, 0 disables the loop)
+  schedules the sweep. Each tick considers the owning agent's distinct
+  launch areas (`all areas` when it has none), dedupes by a deterministic
+  per-area-per-day card title, acquires a slot per area under the trigger
+  cap and cooldown, creates the sweep card in `automation.sweep_project`
+  (or the single unarchived project when unset and unambiguous), and
+  dispatches it to the owner through the normal dispatch path. An enabled
+  trigger with no owner schedules nothing and acquires nothing; an
+  unresolvable sweep project records one failed run naming the fix. When
+  disabled, ticks write no runs and create nothing. The scheduler only
+  schedules: the sweep agent does the auditing work itself.
+
 - `ci_failure` (BB-282): the existing HMAC-authenticated Forgejo and GitHub
   webhook endpoints also accept `workflow_run` and `check_run` events (no
   new credentials; the endpoint signature check runs before any decoding).
@@ -664,14 +677,13 @@ Server-side consumers today:
   non-failure or unresolvable-repo events create nothing. When disabled,
   events are accepted and ignored with no rows written.
 
-One trigger remains an unwired follow-up and must not be read as enforced:
-`nightly_sweep` scheduling is filed separately as BB-283 (the server does
-not schedule agent sweeps itself; the external scheduler claims slots
-through acquire/finish). By contrast, `ci_failure`, `dispatch_rate`,
-`launch_rate`, `pr_merged_verify` and `stale_claim` are enforced by their
-paths as described above. The CI payload field names follow the
-Forgejo/GitHub `workflow_run` and `check_run` shapes; verify against one
-live delivery on your host before enabling `ci_failure` in production.
+All six triggers are now enforced by their paths as described above,
+with two recorded caveats: the `ci_failure` payload field names follow
+the Forgejo/GitHub `workflow_run` and `check_run` shapes and need
+verification against one live delivery on the host before enabling in
+production (the BB-282 operator step), and `nightly_sweep` scheduling is
+the in-server timer described above (BB-283), not an external scheduler.
+No trigger remains unwired.
 
 ### Review requests
 
