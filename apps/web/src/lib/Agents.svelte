@@ -363,7 +363,10 @@
   const pinnedCount = $derived(pinnedGroups.length);
   const hiddenGroups = $derived(allGroups.filter((g) => g.hidden));
   const hiddenCount = $derived(hiddenGroups.length);
-  const hiddenWithClaims = $derived(hiddenGroups.filter((g) => g.work.length > 0).length);
+  // All claim modes count here, matching the roster claim_count the hide
+  // toast reports (BB-148): an intent-only hidden agent is still holding a
+  // claim, and the header and the toast must agree about that.
+  const hiddenWithClaims = $derived(hiddenGroups.filter((g) => g.claims.length > 0).length);
   const abandonedCount = $derived(allGroups.filter((g) => g.abandoned).length);
   // Roster presence, not claim heartbeat: a stale card has no live session
   // heartbeat at all, while a live claim can still sit on a stale name.
@@ -1083,6 +1086,13 @@
   {@const parent = parentId ? byId.get(parentId) : null}
   {@const unlinkedParent = !parent ? (g.parentAgentName ?? g.parentSessionId) : null}
   {@const directLive = direct.filter((c) => c.presence === "live" && !c.paused).length}
+  <!-- The card is a group, not a button (BB-148): it contains real nested
+       controls (dispatch chips, Unhide, Pin, the card menu), and some
+       assistive tech flattens descendants of a button role so those
+       controls disappear. Click and Enter/Space still open the agent via
+       the handlers below, with the existing focus-visible style. -->
+  <!-- svelte-ignore a11y_no_noninteractive_tabindex a11y_no_noninteractive_element_interactions -->
+  <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
   <div
     class="agent-card"
     class:stale={g.stale > 0}
@@ -1102,7 +1112,7 @@
     data-parent={parent?.name ?? ""}
     data-direct-subagents={direct.length}
     data-session={g.sessionId ?? ""}
-    role="button"
+    role="group"
     tabindex="0"
     draggable={true}
     ondragstart={(e) => startDrag(e, g)}
@@ -1490,7 +1500,7 @@
     </span>
     <span class="grow"></span>
     <span class="live-note">
-      {shownCount} shown · {staleAgentCount} stale · {hiddenCount} hidden{#if hiddenWithClaims} ({hiddenWithClaims} still hold{hiddenWithClaims === 1 ? "s" : ""} claims){/if}
+      {shownCount} shown · {staleAgentCount} stale · {hiddenCount} hidden{#if hiddenWithClaims}{' '}({hiddenWithClaims} still hold{hiddenWithClaims === 1 ? "s" : ""} claims){/if}
       · {pinnedCount} pinned · {liveSessions} live · {liveCount} claims heartbeating · {idleSessions} idle
     </span>
     <button class="btn ghost sm" onclick={() => void store.loadAgents()}>Refresh</button>
