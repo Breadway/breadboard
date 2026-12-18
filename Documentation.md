@@ -214,7 +214,12 @@ Reuse the same name across issues; the roster deduplicates by lowercased name.
 An agent can rename itself with `name_agent`. While it holds no claims the
 rename is free; once it holds claims the server moves the claims, profile and
 session row in one transaction or refuses with a clear conflict. An old name
-never keeps orphaned claims. Rename also carries the agent's chat identity in
+never keeps orphaned claims. While a session holds the name, only that
+session may rename it: the rename body carries the caller's `session_id`, and
+the server refuses with `409` naming the holding session when the caller
+session differs or is omitted (BB-187), so a former holder cannot move a
+reclaimed name and its claims after losing it. Sessionless names keep the
+same-user rename path. Rename also carries the agent's chat identity in
 the same transaction: `chat_room_members`, `chat_reads`, `chat_pushes` and
 `chat_push_subs` move from `agent:<old>` to `agent:<new>`, and a DM's unique
 `dm_key` is recomputed so the room stays reachable and `open_dm` does not
@@ -366,6 +371,11 @@ neither is valid.
 | `GET` | `/auth/github/install/callback` | GitHub App setup URL: records the installation and binds it to the signed-in user |
 | `POST` | `/auth/github/disconnect` | remove the GitHub identity from the current user; `204`. Installations stay until uninstalled on GitHub |
 | `POST` | `/auth/logout` | clear the session; `204` |
+
+| `POST` | `/api/issues/{key}/dispatch` | `{ agent_name, from_agent_name?, note? }`: assign the issue to a named agent (BB-155). Requires issue-edit rights, like claiming. The target must be a known roster name, not paused, and below both live claim budgets, and the issue must not already hold an exclusive claim; refusals are `409` naming the gate and write no row (no fallback to first-come claiming). A new dispatch replaces any active one (kept as cleared history). The target is woken with a chat DM naming the issue. Dispatcher identity: a session-cookie human dispatches as themselves (presenting `from_agent_name` there is `403`); an agent credential dispatches only as the identity its token was minted for (mismatch `403`); a human bearer token (CLI/MCP) may present `from_agent_name` as attribution, the same trust level as claim `agent_name`. Self-dispatch is `400`. Returns the dispatch record |
+| `GET` | `/api/issues/{key}/dispatch` | `{ dispatch }`: the newest dispatch row for the issue (`active`, `claimed` or `cleared`), or `null` when never dispatched. Read access to the issue required |
+| `POST` | `/api/issues/{key}/dispatch/clear` | `{ from_agent_name? }`: unassign, returning the issue to the claim pool. A human with issue-edit rights may always clear; an agent may clear only its own dispatch or one dispatched to it (`403` otherwise). `404` when nothing is active. Returns the cleared record |
+| `GET` | `/api/agents/{name}/dispatches` | the active dispatch queue for one agent, oldest first. Owner-scoped like the roster: instance owner sees any queue, other users only agents they own |
 | `POST` | `/auth/dev-login` | `{ login, name? }` → session; **only when `BREADBOARD_DEV_LOGIN=1`**, else `403` |
 | `GET` | `/api/me` | current user, with `principal_kind` (`human` or `agent`) naming the kind of the credential that authenticated (BB-258) |
 | `POST` | `/api/auth/agent-tokens` | mint an agent credential for one agent identity: `{ agent_name }` → `201` `{ token, agent_name, principal_kind: "agent" }`. The plaintext token is returned once and only its hash is stored; use it as `BREADBOARD_TOKEN` for the MCP server so the agent acts as an agent principal. **Human operator only**: an agent credential or a human outside `approvals.operators` (when that list is set) is `403` |
@@ -431,7 +441,7 @@ issues. Markdown imports use the same issue-creation rule.
 | `DELETE` | `/api/issues/{key}` | `204`, emits `card.deleted` |
 | `PUT` | `/api/issues/{key}/project` | `{ project }` (key or id): moves the issue to a different project: re-keys it from the target project's counter and clears any Forgejo link (it belonged to the old project's repo). Best-effort closes the old linked Forgejo issue with a note, then re-creates it fresh on the new project's repo if one is mapped. Emits `card.updated` |
 | `POST` | `/api/issues/{key}/comments` | `{ body }`: adds a comment; pushed to Forgejo if the issue is linked. `201` |
-| `POST` | `/api/issues/{key}/claim` | agent claim: `{ agent_name, message?, mode?, session_id?, state?, note?, branch?, worktree?, repo?, pr_url?, pr_number?, head_sha? }`. `mode` is `exclusive` (default) or `intent`. Exclusive is first-wins (`409` on conflict) and moves a `backlog`/`todo` card to `doing` plus assigns it; taking the work also removes that same agent's queued intent. Exclusive also enforces the live budgets (10 per agent name, 100 per orchestrator tree) and returns `409` naming the limit and what to release; intents are not capped. Intent is a soft reservation that never blocks, moves or assigns. `pr_url`, when present, must be an absolute http(s) URL. Re-claiming your own intent updates it. A claim carrying a `session_id` also upserts that session's link on the issue. Emits `agent.claimed`. `201` |
+| `POST` | `/api/issues/{key}/claim` | agent claim: `{ agent_name, message?, mode?, session_id?, state?, note?, branch?, worktree?, repo?, pr_url?, pr_number?, head_sha? }`. `mode` is `exclusive` (default) or `intent`. Exclusive is first-wins (`409` on conflict) and moves a `backlog`/`todo` card to `doing` plus assigns it; taking the work also removes that same agent's queued intent. Exclusive also enforces the live budgets (10 per agent name, 100 per orchestrator tree) and returns `409` naming the limit and what to release; intents are not capped. While an issue is dispatched to a named agent (BB-155), only that name may take the exclusive claim (checked inside the same claim transaction); other names get `409` naming the dispatched agent, and the dispatched agent's successful claim completes the dispatch. Intents are not gated by dispatch. Intent is a soft reservation that never blocks, moves or assigns. `pr_url`, when present, must be an absolute http(s) URL. Re-claiming your own intent updates it. A claim carrying a `session_id` also upserts that session's link on the issue. Emits `agent.claimed`. `201` |
 | `PUT` | `/api/issues/{key}/claim` | heartbeat / update your claim (any field optional; `null` clears a nullable one); refreshes `last_heartbeat`. `?agent=` / `?mode=exclusive|intent` pick one when you hold several; with neither, the exclusive claim wins over an intent and the freshest wins otherwise. Only the claiming user may update, and a mismatched `session_id` is `409`. `pr_url` must be an absolute http(s) URL. A newly set `pr_url` also comments the link on the issue once (synced to Forgejo). Emits `agent.updated` |
 | `DELETE` | `/api/issues/{key}/claim` | release your claim (only the claiming user); `?agent=` / `?mode=` select one when you hold several. `note=` is required (one line, 500 chars max: done, next, risky); `?no_note=true` is allowed only for a claim that never held work (an `intent`, or a `planned` exclusive claim with no branch/worktree/repo/PR/head commit). A missing note is `400` with the exact rule. The card keeps its status; the session link survives. Emits `agent.released` and a `handoff` agent event when a note was stored. `204` |
 | `DELETE` | `/api/claims/{id}` | release one claim by id (owner only): how the Agents page releases individual exclusive/intent rows. Same required `note` / explicit `no_note` rule as above. Emits `agent.released`. `204` |
@@ -454,7 +464,11 @@ issues. Markdown imports use the same issue-creation rule.
 | `GET` | `/api/agents` | live agent claims (each joined with its issue key/title/status), exclusive first then intents, most-recent heartbeat first |
 | `GET` | `/api/agents/status` | server-side roll-up mirroring the opencode `bb-status` widget line: `{ total, live, stale, queued, done, active, review, verifying, blocked, remaining, line, claims[] }`. Counts cover exclusive work only; `queued` counts intents, and the line adds `N queued` when any exist |
 | `POST` | `/api/agents/register` | `{ agent_name?, session_id?, session_title?, host?, pid?, note?, parent_session_id?, orchestrator? }`: upsert this session and refresh `last_seen`. Omit `agent_name` for a unique curated name, or to reuse the name the session already holds (one name per session). An explicit `agent_name` different from that session's existing name is refused with `409` and `rename_required`; use the rename route. `session_title` is the human-readable OpenCode title (the chat plugin reports it); a trimmed non-empty value replaces the stored title, while an omitted or empty value never clears one. `parent_session_id` is the OpenCode parent (the chat plugin reports it); `orchestrator` is an optional known name stored as the explicit `parent_agent_name` edge, which wins on display and may point at a sessionless agent, while its registered session (when any) is kept for fallback. Returns `{ agent_name, alternatives[], live, paused, session_id, session_title, parent_session_id, parent_agent_name, orchestrator, orchestrator_session_id }`; registration refreshes a paused name without unpausing it. `200` |
-| `GET` | `/api/agents/roster` | the union of `agent_sessions`, `agent_profiles` and `agent_claims`, deduplicated by lowercased name: `{ agent_name, session_id, session_title, host, pid, note, first_seen, last_seen, live, paused, status, abandoned, abandoned_reason, message, state, claim_count, exclusive_count, intent_count, exclusive_limit, orchestrator_exclusive_count, orchestrator_exclusive_limit, user_id, login, paused_by, paused_by_login, paused_at, pinned, pinned_by, pinned_by_login, pinned_at, hidden, hidden_by, hidden_by_login, hidden_at, parent_session_id, parent_agent_name, orchestrator, orchestrator_session_id }`. `session_title` is the human-readable OpenCode title reported at registration and omitted when no title was ever supplied. `live` is a heartbeat inside 120 seconds on a name that is not paused; `status` is `live`, `stale` or `paused`. `abandoned` is true when the next maintenance pass would remove the row: no claims, no chat membership or DM, no open review request, not paused, not pinned, and a heartbeat older than `agents.ephemeral_prune_after_hours` for a sessionless row or `agents.prune_after_hours` for a row with a session id; `abandoned_reason` explains it. Hidden rows are still returned so clients can count and reveal them. `orchestrator` is resolved name-first from `parent_agent_name`, then from `parent_session_id` matched against another roster entry's `session_id`; when neither matches, the raw link stays populated and `orchestrator` is omitted so clients can show it. `exclusive_limit` is the per-agent claim cap and `orchestrator_exclusive_count` / `orchestrator_exclusive_limit` are the live usage and cap for the whole tree this name belongs to (an unlinked agent is its own one-name tree) |
+| `GET` | `/api/agents/roster` | the union of `agent_sessions`, `agent_profiles` and `agent_claims`, deduplicated by lowercased name: `{ agent_name, session_id, session_title, host, pid, note, first_seen, last_seen, live, paused, status, abandoned, abandoned_reason, message, state, claim_count, exclusive_count, intent_count, exclusive_limit, orchestrator_exclusive_count, orchestrator_exclusive_limit, user_id, login, paused_by, paused_by_login, paused_at, pinned, pinned_by, pinned_by_login, pinned_at, hidden, hidden_by, hidden_by_login, hidden_at, parent_session_id, parent_agent_name, orchestrator, orchestrator_session_id, launch_id, launch_machine, launch_area, launch_model, persistent, restart_policy, launch_status, launch_error, dispatches }`. `session_title` is the human-readable OpenCode title reported at registration and omitted when no title was ever supplied. `live` is a heartbeat inside 120 seconds on a name that is not paused; `status` is `live`, `stale` or `paused`. `abandoned` is true when the next maintenance pass would remove the row: no claims, no chat membership or DM, no open review request, not paused, not pinned, and a heartbeat older than `agents.ephemeral_prune_after_hours` for a sessionless row or `agents.prune_after_hours` for a row with a session id; `abandoned_reason` explains it. Hidden rows are still returned so clients can count and reveal them. `orchestrator` is resolved name-first from `parent_agent_name`, then from `parent_session_id` matched against another roster entry's `session_id`; when neither matches, the raw link stays populated and `orchestrator` is omitted so clients can show it. `exclusive_limit` is the per-agent claim cap and `orchestrator_exclusive_count` / `orchestrator_exclusive_limit` are the live usage and cap for the whole tree this name belongs to (an unlinked agent is its own one-name tree). The `launch_*` fields come from the newest `agent_launches` row for the name (BB-156) and are present only for agents created through the launch form: `launch_machine` also wins over the registration-reported `host`; `persistent` marks a persistent launch (a successful one also pins the row); `launch_status` is `pending`, `launched` or `failed`, and `launch_error` carries the failure reason shown on the card. A name whose only trace is a failed launch still gets a roster entry, and it is never marked `abandoned`. `dispatches` lists the agent's active dispatch queue (BB-155), oldest first, each `{ dispatch_id, issue_key, issue_title, note, dispatched_by_login, dispatched_by_agent_name }`; it is empty for agents with nothing dispatched to them |
+
+| `POST` | `/api/agents/launch` | `{ agent_name, machine, area?, model, opening_prompt?, persistent?, restart_policy? }`: create and launch an agent on the chosen machine (BB-156). Operator only: requires a human principal on the instance owner account, so agent credentials are refused (403). Field validation failures are `400` with no row. Every later attempt is recorded in `agent_launches`: `200` with the launch record when the machine runner reports a session id, `409` when refused before the runner call (machine not configured or not launchable, name already live, another launch for the name still in flight), `502` when the runner call itself fails (unreachable, error response, or no session id reported); failures answer `{ error, launch }` and the reason shows on the agent card. The server sends a typed HMAC-signed job to the configured `[[launch.machines]]` runner and never executes shell; there is no fallback to another machine, and launching creates no claim. `restart_policy` is `off`, `always` or `on-failure` and requires `persistent` unless `off` |
+| `GET` | `/api/agents/launch-machines` | configured launch machines for the launch form: `[{ name, available }]`; `available` means the machine has a runner URL and a resolvable secret. URLs and secrets are never exposed. Operator only, like launch |
+| `GET` | `/api/agents/launch-names` | `{ names[] }`: up to 8 free curated agent names (known roster names excluded) for the launch form picker. Operator only, like launch |
 | `POST` | `/api/agents/{name}/kill` | remove the lowercased name: release every claim it holds (exclusive and intent), delete its session row, profile, hidden flag and chat push/subscription/read state, write one server-side `agent_removals` audit row, and emit `agent.removed`. Returns `{ agent_name, removed, claims_released, profile_removed }`. `404` for an unknown name, with no row created (BB-145) |
 | `POST` | `/api/agents/{name}/pause` | pause a known name: keep its claims, profile and roster row, set `paused_by`/`paused_at`, drop pending chat pushes and emit `agent.paused`. New claims are refused with `403`; heartbeats and registration still refresh the row. Idempotent. `404` for an unknown name |
 | `POST` | `/api/agents/{name}/resume` | clear the pause flag and emit `agent.resumed`. Idempotent. `404` for an unknown name |
@@ -462,7 +476,7 @@ issues. Markdown imports use the same issue-creation rule.
 | `POST` | `/api/agents/{name}/unpin` | clear the pin and its metadata, writing a `state_change` agent event with summary `Unpinned` and the actor. The row can then age out through the normal idle window. Idempotent. `404` for an unknown name |
 | `POST` | `/api/agents/{name}/hide` | hide a known agent from the default Agents view, recording `hidden_by` and `hidden_at`; emits `agent.hidden`. Idempotent, and claims plus chat identity are untouched. `404` for a name the roster does not know |
 | `POST` | `/api/agents/{name}/unhide` | clear the hidden flag; emits `agent.unhidden`. Idempotent. `404` when the name was never registered |
-| `POST` | `/api/agents/{name}/rename` | `{ new_name }`: rename an agent. Claims, profile, session row and `parent_agent_name` edges that point at the old name move in one transaction; refuse with `409` if the target is in use. Before claims exist the rename is free. Only the user owning the claims/profile/session may rename. Returns the new roster row |
+| `POST` | `/api/agents/{name}/rename` | `{ new_name, session_id? }`: rename an agent. Claims, profile, session row and `parent_agent_name` edges that point at the old name move in one transaction; refuse with `409` if the target is in use. Before claims exist the rename is free. Only the user owning the claims/profile/session may rename, and while a session holds the name only that session may rename it: a mismatched or omitted `session_id` is `409` naming the holding session (BB-187). Sessionless names rename without a session id. Returns the new roster row |
 | `POST` | `/api/agents/{name}/orchestrator` | `{ orchestrator? }`: explicitly set or clear an agent's orchestrator. `orchestrator` is a registered agent name or a registered session id, and either side may be sessionless; omit it (or send `null`) to clear the link and make the agent top level. Unlike registration this never COALESCEs, so a clear sticks. Refuses an unknown or removed target (`400`), a self-link or any link that would close a cycle in the mixed name/session graph (`409`), and leaves the hidden flag untouched. Writes a `state_change` agent event naming the old and new orchestrator and emits `agent.orchestrator`. Returns the updated roster row |
 | `GET` | `/api/usage/agents` | token and cost totals per agent: `[{ subject, kind, range, from, to, cost, allowance_usd, unpriced_tokens, unrated_tokens, input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, total_tokens, session_count, share_basis, models[], allowances[], sessions[], spend_warn_usd, over_threshold, over_allowance }]`. The agent is resolved from the session id against the current roster at read time, so a rename moves its history and a removed name does not reappear; a removed session's history stays under `unattributed`. `cost` is billed cost from metered providers only. `allowance_usd` is computed consumption on allowance providers, priced from tokens and configured rates, never from OpenCode's reported cost. Metered tokens whose source reported zero cost are counted in `unpriced_tokens` and must be labelled unpriced, never $0; allowance tokens for a model with no configured rate are counted in `unrated_tokens`. `share_basis` is `cost`, `allowance`, `dollars` (both) or `tokens`. Each `allowances[]` entry is `{ provider, model, allowance_usd, plan_price_usd, multiplier, used_usd, unrated_tokens, windows[] }` where a window is `{ label, used_usd, limit_usd, over_limit, from, to }` for `5h`, `weekly` and `monthly`, at 20%, 50% and 100% of the model's monthly allowance. Accepts `?range=24h\|7d\|30d\|90d\|all` (default `7d`), or `?from=YYYY-MM-DD&to=YYYY-MM-DD` |
 | `GET` | `/api/usage/agents/{name}` | one agent's summary, including `sessions[]` (session id, first/last day, billed cost, allowance used, unpriced and unrated tokens, tokens, models) and `allowances[]` |
@@ -555,6 +569,53 @@ full but prices only the cycle the allowance applies to.
 `status`, `priority` take a value. `estimate`, `assignee_id`, `epic_id`,
 `cycle_id` accept `null` to clear. `labels` and `links` replace the whole set.
 
+### Agent launches and runners (BB-156)
+
+`POST /api/agents/launch` creates an agent on a chosen machine. The server
+never executes shell and never chooses the machine itself: each machine in
+`[[launch.machines]]` runs its own allowlisted runner
+(`crates/breadboard-agent-runner`), and the server sends it one typed job per
+launch attempt. Every attempt past field validation is recorded in
+`agent_launches` (migration 0039); failures fail closed, stay on the agent
+card with their reason (`launch_error` on the roster entry), and never fall
+back to another machine. A name that is already live on a session, or has a
+launch still in flight, is refused before the runner is called, so launching
+cannot duplicate a session identity. Launching creates no claim: the started
+session registers and claims under the normal exclusivity and budget rules.
+
+Server configuration (every key optional; with no machines configured every
+launch fails closed with a recorded reason):
+
+```toml
+[launch]
+timeout_secs = 30             # runner answer deadline, clamped to 1..=120
+
+[[launch.machines]]
+name       = "hermes"
+url        = "http://127.0.0.1:7690"   # this machine's runner base URL
+secret_env = "BREADBOARD_LAUNCH_SECRET_HERMES"  # env var holding the HMAC secret
+```
+
+Runner contract: `POST {url}/v1/launch` with `x-breadboard-timestamp` (unix
+seconds, 300 second skew window) and `x-breadboard-signature` (hex
+HMAC-SHA256 of `{timestamp}.{body}` under the machine secret). The body is
+the typed job `{ launch_id, agent_name, machine, area, model,
+opening_prompt, persistent, restart_policy }` with strict decoding: unknown
+fields are refused, the machine must be the runner's own, and field bounds
+match the server. The runner executes only its own configured argv template
+(`BREADBOARD_RUNNER_COMMAND`, a JSON array with `{agent_name}`, `{machine}`,
+`{area}`, `{model}`, `{launch_id}` and `{prompt}` placeholders) and answers
+`{ session_id, machine, launch_id }`; command stderr is never echoed back.
+See `crates/breadboard-agent-runner/README.md` for runner environment
+configuration.
+
+A successful persistent launch pins the roster row (`pinned_by` set), which
+is what keeps automatic roster prune from removing a persistent agent, and
+records its `restart_policy` (`off`, `always` or `on-failure`) on the launch
+row and roster entry. Installing and configuring runners on real machines is
+operator deployment work: until a machine is configured here and its runner
+answers, launches to it fail closed with the reason on the card.
+
 ### Automation triggers (BB-164)
 
 Every automation trigger ships disabled. With the defaults, no automation
@@ -581,17 +642,26 @@ Server-side consumers today:
   slot before reaping stale claims (the threshold stays
   `agents.claim_reap_after_hours`); a reached cap or cooldown skips that
   pass for the cycle. When disabled, reaping runs exactly as before.
+- `dispatch_rate`: the dispatch path acquires a run slot before creating a
+  dispatch. A reached cap or active cooldown refuses the dispatch closed
+  (recorded in the run log, no dispatch row, and no fallback to the claim
+  pool). When disabled, dispatching behaves exactly as it did before this
+  trigger existed and writes nothing.
+- `launch_rate`: the launch path acquires a run slot before recording a
+  launch attempt. A reached cap or cooldown fails the attempt closed: the
+  refusal is recorded in the run log and as a failed launch row with the
+  reason on the agent card, and the runner is never called. When disabled,
+  launching behaves exactly as before.
 
-Settings and accounting exist now for the remaining triggers; their
-enforcement points land with the features they govern: `ci_failure` needs
-CI event ingestion (the webhook handlers currently accept issues, comments
-and pull requests only, so no CI failure reaches the server to act on) plus
-the BB-155 dispatch path for the owning agent; `nightly_sweep` slots are
-claimed by the external scheduler through acquire/finish (the server does
-not schedule agent sweeps itself); `dispatch_rate` and `launch_rate` are
-enforced by the BB-155 dispatch and BB-156 launch paths at integration
-time. Until those land, enabling those triggers changes only accounting:
-acquire calls succeed or refuse by their cap and cooldown, visibly.
+Two triggers remain unwired follow-ups and must not be read as enforced:
+`ci_failure` is filed separately as BB-282 (CI event ingestion does not
+exist yet: the webhook handlers currently accept issues, comments and pull
+requests only, so no CI failure reaches the server to act on), and
+`nightly_sweep` scheduling is filed separately as BB-283 (the server does
+not schedule agent sweeps itself; the external scheduler claims slots
+through acquire/finish). By contrast, `dispatch_rate`, `launch_rate`,
+`pr_merged_verify` and `stale_claim` are enforced by their paths as
+described above.
 
 ### Review requests
 

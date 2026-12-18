@@ -132,7 +132,7 @@ async fn rename_moves_all_four_chat_tables_and_keeps_the_dm_single() {
     let renamed = c
         .post(format!("{base}/api/agents/old-chat/rename"))
         .header("authorization", &auth)
-        .json(&json!({ "new_name": "new-chat" }))
+        .json(&json!({ "new_name": "new-chat", "session_id": "ses_chat_rename" }))
         .send()
         .await
         .unwrap();

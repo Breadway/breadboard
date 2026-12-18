@@ -94,7 +94,7 @@ pub const TRIGGERS: &[TriggerDef] = &[
         key: "dispatch_rate",
         label: "Dispatch rate limit",
         description:
-            "Caps dispatches per day (and optionally spaces them by the cooldown) so a loop cannot enqueue endless work. Enforced by the dispatch path once it lands.",
+            "Caps dispatches per day (and optionally spaces them by the cooldown) so a loop cannot enqueue endless work. Enforced by the dispatch path: a refused acquire fails the dispatch closed with the refusal recorded.",
         cooldown_mins: 0,
         max_runs_per_day: 0,
     },
@@ -102,7 +102,7 @@ pub const TRIGGERS: &[TriggerDef] = &[
         key: "launch_rate",
         label: "Launch rate limit",
         description:
-            "Caps agent launches per day (and optionally spaces them by the cooldown) so a loop cannot spawn endless sessions. Enforced by the launch path once it lands.",
+            "Caps agent launches per day (and optionally spaces them by the cooldown) so a loop cannot spawn endless sessions. Enforced by the launch path: a refused acquire fails the launch closed with the reason on the launch record.",
         cooldown_mins: 0,
         max_runs_per_day: 0,
     },

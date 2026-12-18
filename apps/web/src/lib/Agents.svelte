@@ -5,9 +5,10 @@
     STATUSES,
     safeHttpUrl,
     type AgentClaim,
+    type AgentDispatchQueueEntry,
     type AgentState,
   } from "@breadboard/api-client";
-  import { ago, claimStale, store, statusName } from "./store.svelte";
+  import { ago, api, claimStale, errMsg, store, statusName } from "./store.svelte";
   import StatusGlyph from "./ui/StatusGlyph.svelte";
   import Ring from "./ui/Ring.svelte";
   import UsageStats from "./UsageStats.svelte";
@@ -33,6 +34,96 @@
   let menuChoice = $state<string>("");
   let menuFilter = $state<string>("");
   let menuFilterEl: HTMLInputElement | undefined = $state();
+  // BB-155 dispatch from the agent panel: issue key + note -> that agent.
+  let panelDispatchKey = $state("");
+  let panelDispatchNote = $state("");
+  let panelDispatchBusy = $state(false);
+  let panelDispatchMsg = $state<string | null>(null);
+
+  async function submitPanelDispatch(event: SubmitEvent) {
+    event.preventDefault();
+    const target = allGroups.find((g) => g.id === openAgentId);
+    const key = panelDispatchKey.trim().toUpperCase();
+    if (!target || !key) return;
+    panelDispatchBusy = true;
+    panelDispatchMsg = null;
+    try {
+      await api.dispatchIssue(key, {
+        agent_name: target.name,
+        note: panelDispatchNote.trim() || undefined,
+      });
+      panelDispatchMsg = `Dispatched ${key} to ${target.name}.`;
+      panelDispatchKey = "";
+      panelDispatchNote = "";
+      void store.loadAgents();
+    } catch (e) {
+      panelDispatchMsg = errMsg(e);
+    } finally {
+      panelDispatchBusy = false;
+    }
+  }
+
+  // BB-156 launch form state. Machines and name suggestions load lazily on
+  // first open so a plain roster visit never pays for the operator endpoints.
+  let showLaunchForm = $state(false);
+  let launchBusy = $state(false);
+  let launchError = $state<string | null>(null);
+  let launchDone = $state<string | null>(null);
+  let launchMachines = $state<{ name: string; available: boolean }[]>([]);
+  let nameSuggestions = $state<string[]>([]);
+  let launchName = $state("");
+  let launchMachine = $state("");
+  let launchArea = $state("");
+  let launchModel = $state("");
+  let launchPrompt = $state("");
+  let launchPersistent = $state(false);
+  let launchRestart = $state("off");
+
+  async function toggleLaunchForm() {
+    showLaunchForm = !showLaunchForm;
+    launchError = null;
+    if (!showLaunchForm || (launchMachines.length && nameSuggestions.length)) return;
+    try {
+      const [machines, suggestions] = await Promise.all([
+        api.listLaunchMachines(),
+        api.launchNameSuggestions(),
+      ]);
+      launchMachines = machines;
+      if (!launchMachine && machines.length) {
+        launchMachine = machines.find((m) => m.available)?.name ?? machines[0].name;
+      }
+      nameSuggestions = suggestions.names;
+    } catch (e) {
+      launchError = e instanceof Error ? e.message : String(e);
+    }
+  }
+
+  async function submitLaunch(event: SubmitEvent) {
+    event.preventDefault();
+    launchBusy = true;
+    launchError = null;
+    launchDone = null;
+    try {
+      const record = await api.launchAgent({
+        agent_name: launchName.trim(),
+        machine: launchMachine,
+        area: launchArea.trim(),
+        model: launchModel.trim(),
+        opening_prompt: launchPrompt.trim(),
+        persistent: launchPersistent,
+        restart_policy: launchPersistent ? launchRestart : "off",
+      });
+      launchDone = `Launched ${record.agent_name} on ${record.machine} (session ${record.session_id ?? "pending"}).`;
+      showLaunchForm = false;
+    } catch (e) {
+      // A recorded failure is already on the roster card; the form error is
+      // the same reason so the operator does not have to hunt for it.
+      launchError = e instanceof Error ? e.message : String(e);
+    } finally {
+      launchBusy = false;
+      void store.loadAgents();
+    }
+  }
 
   onMount(() => {
     void store.loadAgents();
@@ -109,6 +200,17 @@
     treeExclusive: number;
     /** Live exclusive claim budget for one orchestrator tree. */
     treeLimit: number;
+    /** Latest launch (BB-156): chosen machine, area and model, when launched from the form. */
+    launchMachine: string | null;
+    launchArea: string | null;
+    launchModel: string | null;
+    persistent: boolean;
+    restartPolicy: string | null;
+    launchStatus: string | null;
+    /** Latest launch failure reason, when the last attempt failed. */
+    launchError: string | null;
+    /** Active dispatches queueing work for this agent (BB-155), oldest first. */
+    dispatches: AgentDispatchQueueEntry[];
   }
 
   // The roster is the union of sessions, profiles and claims, so a name with
@@ -158,6 +260,14 @@
           exclusiveLimit: 10,
           treeExclusive: 0,
           treeLimit: 100,
+          launchMachine: null,
+          launchArea: null,
+          launchModel: null,
+          persistent: false,
+          restartPolicy: null,
+          launchStatus: null,
+          launchError: null,
+          dispatches: [],
         };
         map.set(id, g);
       }
@@ -213,6 +323,14 @@
       g.exclusiveLimit = r.exclusive_limit;
       g.treeExclusive = r.orchestrator_exclusive_count;
       g.treeLimit = r.orchestrator_exclusive_limit;
+      g.launchMachine = r.launch_machine ?? g.launchMachine;
+      g.launchArea = r.launch_area ?? g.launchArea;
+      g.launchModel = r.launch_model ?? g.launchModel;
+      g.persistent = r.persistent;
+      g.restartPolicy = r.restart_policy ?? null;
+      g.launchStatus = r.launch_status ?? null;
+      g.launchError = r.launch_error ?? null;
+      g.dispatches = r.dispatches ?? [];
       if (r.last_seen && (!g.lastHeartbeat || r.last_seen > g.lastHeartbeat)) {
         g.lastHeartbeat = r.last_seen;
       }
@@ -254,9 +372,11 @@
   // Pinned cards always render, so the toggles count only the rows they can
   // still reveal. Otherwise "Show stale (N)" would advertise cards already on
   // screen and never change the count.
-  const staleToggleCount = $derived(staleGroups.filter((g) => !g.pinned).length);
+  const staleToggleCount = $derived(
+    staleGroups.filter((g) => !g.pinned && !g.launchError && g.dispatches.length === 0).length,
+  );
   const abandonedToggleCount = $derived(
-    allGroups.filter((g) => g.abandoned && !g.pinned).length,
+    allGroups.filter((g) => g.abandoned && !g.pinned && !g.launchError && g.dispatches.length === 0).length,
   );
   // Choosing the Stale segment is an explicit request to see stale cards, so
   // it implies the Show stale toggle. Without this the hide-stale default
@@ -379,8 +499,8 @@
       // its own toggle, but let "Show stale" reveal it too so neither toggle
       // is dead when every abandoned row is also stale. Pin overrides both
       // hide rules: a pinned row must stay on the roster and stay visible.
-      if (g.abandoned && !showAbandoned && !staleVisible && !g.pinned && g.name !== focus) continue;
-      if (g.presence === "stale" && !g.abandoned && !staleVisible && !g.pinned && g.name !== focus) continue;
+      if (g.abandoned && !showAbandoned && !staleVisible && !g.pinned && !g.launchError && g.dispatches.length === 0 && g.name !== focus) continue;
+      if (g.presence === "stale" && !g.abandoned && !staleVisible && !g.pinned && !g.launchError && g.dispatches.length === 0 && g.name !== focus) continue;
       if (focus && !focusTreeIds.has(g.id)) continue;
       if (staleOnly && g.stale === 0 && g.name !== focus) continue;
       ids.add(g.id);
@@ -407,8 +527,8 @@
   function canRenderCard(g: Group): boolean {
     if (!keptIds.has(g.id)) return false;
     if (g.hidden && !showHidden && g.name !== focus) return false;
-    if (g.abandoned && !showAbandoned && !staleVisible && !g.pinned && g.name !== focus) return false;
-    if (g.presence === "stale" && !g.abandoned && !staleVisible && !g.pinned && g.name !== focus) return false;
+    if (g.abandoned && !showAbandoned && !staleVisible && !g.pinned && !g.launchError && g.dispatches.length === 0 && g.name !== focus) return false;
+    if (g.presence === "stale" && !g.abandoned && !staleVisible && !g.pinned && !g.launchError && g.dispatches.length === 0 && g.name !== focus) return false;
     return true;
   }
 
@@ -1055,6 +1175,33 @@
       </span>
     </header>
 
+    {#if g.dispatches.length}
+      <div class="dispatch-queue" aria-label="Dispatched work queue">
+        <span class="dq-label">queued dispatch</span>
+        {#each g.dispatches as d (d.dispatch_id)}
+          <button
+            type="button"
+            class="dq-chip"
+            title="{d.issue_key}: {d.issue_title}{d.note ? ` · ${d.note}` : ''} (dispatched by {d.dispatched_by_agent_name ?? d.dispatched_by_login ?? 'someone'})"
+            onclick={(e) => { e.stopPropagation(); openIssue(d.issue_key); }}
+          >{d.issue_key}</button>
+        {/each}
+      </div>
+    {/if}
+
+    {#if g.launchStatus === "failed" && g.launchError}
+      <p class="launch-failed" role="alert" title="Latest launch attempt failed">
+        Launch failed on {g.launchMachine ?? "the chosen machine"}: {g.launchError}
+      </p>
+    {:else if g.launchMachine || g.launchModel || g.launchArea || g.persistent}
+      <p class="launch-meta">
+        {#if g.launchMachine}<span class="launch-chip" title="Launched on machine">{g.launchMachine}</span>{/if}
+        {#if g.launchModel}<span class="launch-chip" title="Model">{g.launchModel}</span>{/if}
+        {#if g.launchArea}<span class="launch-chip" title="Area">{g.launchArea}</span>{/if}
+        {#if g.persistent}<span class="launch-chip persistent" title="Persistent agent{g.restartPolicy && g.restartPolicy !== 'off' ? `, restart policy ${g.restartPolicy}` : ''}">persistent{g.restartPolicy && g.restartPolicy !== "off" ? ` · restart ${g.restartPolicy}` : ""}</span>{/if}
+      </p>
+    {/if}
+
     {#if unlinkedParent}
       <span class="rel-raw" title="Parent session {unlinkedParent} is not a registered roster entry">
         parent <code>{unlinkedParent}</code>
@@ -1347,7 +1494,98 @@
       · {pinnedCount} pinned · {liveSessions} live · {liveCount} claims heartbeating · {idleSessions} idle
     </span>
     <button class="btn ghost sm" onclick={() => void store.loadAgents()}>Refresh</button>
+    <button
+      class="btn ghost sm"
+      aria-expanded={showLaunchForm}
+      onclick={() => void toggleLaunchForm()}
+    >New agent</button>
   </div>
+
+  {#if launchDone}
+    <p class="launch-done" role="status">
+      {launchDone}
+      <button class="btn ghost sm" onclick={() => (launchDone = null)}>Dismiss</button>
+    </p>
+  {/if}
+
+  {#if showLaunchForm}
+    <form class="launch-form" onsubmit={submitLaunch}>
+      <div class="launch-form-head">
+        <b>Launch a new agent</b>
+        <span>Starts an OpenCode session on the chosen machine through its runner. The server never runs shell, and a failed launch stays on the new card with its reason.</span>
+      </div>
+      {#if launchMachines.length === 0}
+        <p class="launch-note" role="status">
+          No launch machines are configured on this server yet. Add a
+          <code>[[launch.machines]]</code> entry with a runner URL and secret env var, then reopen this form.
+        </p>
+      {/if}
+      <div class="launch-grid">
+        <label>
+          Agent name
+          <input
+            class="launch-input"
+            bind:value={launchName}
+            required
+            maxlength="64"
+            placeholder="curated name or your own"
+            autocomplete="off"
+          />
+        </label>
+        <label>
+          Machine
+          <select class="launch-input" bind:value={launchMachine} required disabled={launchMachines.length === 0}>
+            {#each launchMachines as m (m.name)}
+              <option value={m.name} disabled={!m.available}>{m.name}{m.available ? "" : " (unavailable)"}</option>
+            {/each}
+          </select>
+        </label>
+        <label>
+          Area or repos
+          <input class="launch-input" bind:value={launchArea} maxlength="256" placeholder="e.g. breadboard web" autocomplete="off" />
+        </label>
+        <label>
+          Model
+          <input class="launch-input" bind:value={launchModel} required maxlength="128" placeholder="model id" autocomplete="off" />
+        </label>
+        <label class="launch-wide">
+          Opening prompt (optional)
+          <textarea class="launch-input" bind:value={launchPrompt} maxlength="8000" rows="3" placeholder="First instruction the new session sees"></textarea>
+        </label>
+        <label class="launch-check">
+          <input type="checkbox" bind:checked={launchPersistent} />
+          Persistent agent (kept on the roster; never auto-pruned)
+        </label>
+        <label>
+          Restart policy
+          <select class="launch-input" bind:value={launchRestart} disabled={!launchPersistent}>
+            <option value="off">off</option>
+            <option value="always">always</option>
+            <option value="on-failure">on-failure</option>
+          </select>
+        </label>
+      </div>
+      {#if nameSuggestions.length}
+        <div class="launch-suggest">
+          <span>Free curated names:</span>
+          {#each nameSuggestions as suggestion (suggestion)}
+            <button type="button" class="btn ghost sm" onclick={() => (launchName = suggestion)}>{suggestion}</button>
+          {/each}
+        </div>
+      {/if}
+      {#if launchError}
+        <p class="launch-failed" role="alert">Launch failed: {launchError}</p>
+      {/if}
+      <div class="launch-actions">
+        <button
+          type="submit"
+          class="btn sm"
+          disabled={launchBusy || launchMachines.length === 0}
+        >{launchBusy ? "Launching..." : "Launch agent"}</button>
+        <button type="button" class="btn ghost sm" onclick={() => (showLaunchForm = false)}>Cancel</button>
+      </div>
+    </form>
+  {/if}
 
   <!-- The drop target only makes sense while cards are on screen to drag;
        above an empty state it is one more zone saying nothing. -->
@@ -1629,6 +1867,45 @@
             Claims are kept; new claims are blocked until resumed.
           </div>
         {/if}
+        <div class="dispatch-panel">
+          <span class="slabel">dispatch work</span>
+          {#if selected.dispatches.length}
+            <div class="dispatch-queue" aria-label="Dispatched work queue">
+              {#each selected.dispatches as d (d.dispatch_id)}
+                <button
+                  type="button"
+                  class="dq-chip"
+                  title="{d.issue_key}: {d.issue_title}{d.note ? ` · ${d.note}` : ''}"
+                  onclick={() => openIssue(d.issue_key)}
+                >{d.issue_key}</button>
+              {/each}
+            </div>
+          {/if}
+          <form class="dispatch-form" onsubmit={submitPanelDispatch}>
+            <input
+              class="dispatch-input"
+              bind:value={panelDispatchKey}
+              required
+              maxlength="32"
+              placeholder="Issue key, e.g. BB-155"
+              aria-label="Issue key to dispatch to {selected.name}"
+            />
+            <input
+              class="dispatch-input"
+              bind:value={panelDispatchNote}
+              maxlength="2000"
+              placeholder="Note (optional)"
+              aria-label="Dispatch note to {selected.name}"
+            />
+            <button type="submit" class="btn ghost sm" disabled={panelDispatchBusy}>
+              {panelDispatchBusy ? "Dispatching…" : "Dispatch"}
+            </button>
+          </form>
+          {#if panelDispatchMsg}
+            <p class="dispatch-msg" role="status">{panelDispatchMsg}</p>
+          {/if}
+          <p class="dispatch-hint">Only {selected.name} can claim a dispatched issue while it stands; they get a chat wake-up naming it.</p>
+        </div>
         {#if selected.pinned}
           <div class="pinned-note">
             Pinned{selected.pinnedBy ? ` by ${selected.pinnedBy}` : ""}{selected.pinnedAt ? ` ${ago(selected.pinnedAt, now)}` : ""}.
@@ -1745,6 +2022,123 @@
   .roster-error span {
     flex: 1;
     min-width: 0;
+  }
+  /* BB-156 launch form and card launch state. */
+  .launch-failed {
+    margin: 6px 0 0;
+    padding: 7px 10px;
+    border: 1px solid color-mix(in oklab, var(--bad, #c0392b) 45%, transparent);
+    border-radius: 8px;
+    background: color-mix(in oklab, var(--bad, #c0392b) 10%, transparent);
+    color: var(--ink);
+    font-size: 12px;
+    overflow-wrap: anywhere;
+  }
+  .launch-meta {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    margin: 6px 0 0;
+  }
+  .launch-chip {
+    padding: 2px 7px;
+    border: 1px solid var(--line);
+    border-radius: 99px;
+    background: var(--accent-soft);
+    color: var(--ink-dim);
+    font: 500 10.5px var(--font-mono);
+    overflow-wrap: anywhere;
+  }
+  .launch-chip.persistent {
+    border-color: color-mix(in oklab, var(--ok) 45%, var(--line));
+    color: var(--ok);
+  }
+  .launch-done {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin: 0 0 10px;
+    padding: 9px 12px;
+    border: 1px solid color-mix(in oklab, var(--ok) 45%, transparent);
+    border-radius: 8px;
+    background: color-mix(in oklab, var(--ok) 10%, transparent);
+    font-size: 12.5px;
+  }
+  .launch-form {
+    margin: 0 0 12px;
+    padding: 14px;
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    background: var(--raise);
+    box-shadow: var(--shadow-pop);
+  }
+  .launch-form-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 8px 12px;
+    margin-bottom: 10px;
+    font-size: 12.5px;
+    color: var(--ink-dim);
+  }
+  .launch-form-head b {
+    color: var(--ink);
+    font-size: 13.5px;
+  }
+  .launch-note {
+    margin: 0 0 10px;
+    font-size: 12px;
+    color: var(--ink-dim);
+  }
+  .launch-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+    gap: 10px;
+  }
+  .launch-grid label {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--ink-dim);
+  }
+  .launch-grid .launch-wide {
+    grid-column: 1 / -1;
+  }
+  .launch-grid .launch-check {
+    flex-direction: row;
+    align-items: center;
+    font-weight: 400;
+  }
+  .launch-input {
+    padding: 7px 9px;
+    border: 1px solid var(--line);
+    border-radius: 7px;
+    background: var(--bg);
+    color: var(--ink);
+    font: 400 12.5px var(--font-ui);
+  }
+  .launch-input:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+  }
+  .launch-suggest {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    margin-top: 10px;
+    font-size: 11.5px;
+    color: var(--ink-dim);
+  }
+  .launch-form .launch-failed {
+    margin-top: 10px;
+  }
+  .launch-actions {
+    display: flex;
+    gap: 8px;
+    margin-top: 12px;
   }
   @keyframes pulse {
     50% { box-shadow: 0 0 0 5px transparent; }
@@ -2579,6 +2973,77 @@
   .pinned-note {
     color: var(--accent);
     font-size: 11px;
+  }
+  /* BB-155 dispatch queue chips and the panel dispatch form. */
+  .dispatch-queue {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px;
+    margin-top: 7px;
+  }
+  .dq-label {
+    font: 500 9.5px var(--font-mono);
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+    color: var(--ink-3);
+  }
+  .dq-chip {
+    padding: 2px 8px;
+    border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--line));
+    border-radius: 99px;
+    background: var(--accent-soft);
+    color: var(--accent);
+    font: 600 10.5px var(--font-mono);
+    cursor: pointer;
+  }
+  .dq-chip:hover {
+    border-color: var(--accent);
+  }
+  .dq-chip:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+  }
+  .dispatch-panel {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin-top: 10px;
+    padding-top: 10px;
+    border-top: 1px solid var(--line);
+  }
+  .dispatch-panel .dispatch-queue {
+    margin-top: 0;
+  }
+  .dispatch-form {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    align-items: center;
+  }
+  .dispatch-input {
+    padding: 6px 8px;
+    border: 1px solid var(--line);
+    border-radius: 7px;
+    background: var(--bg);
+    color: var(--ink);
+    font: 400 12px var(--font-ui);
+    min-width: 0;
+  }
+  .dispatch-input:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+  }
+  .dispatch-msg {
+    margin: 0;
+    font-size: 11.5px;
+    color: var(--ink-dim);
+    overflow-wrap: anywhere;
+  }
+  .dispatch-hint {
+    margin: 0;
+    font-size: 11px;
+    color: var(--ink-3);
   }
   .no-claims {
     padding: 22px 16px;

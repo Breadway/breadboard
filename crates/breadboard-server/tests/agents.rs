@@ -981,7 +981,7 @@ async fn blank_session_title_never_clears_stored_title() {
     // Rename moves the row; the title moves with it.
     c.post(format!("{base}/api/agents/title-keeper/rename"))
         .header("authorization", &auth)
-        .json(&json!({ "new_name": "title-keeper-renamed" }))
+        .json(&json!({ "new_name": "title-keeper-renamed", "session_id": "ses_keeper" }))
         .send()
         .await
         .unwrap();
@@ -1472,7 +1472,7 @@ async fn pin_survives_registration_and_rename_but_kill_removes_it() {
     let renamed: Value = c
         .post(format!("{base}/api/agents/keeper/rename"))
         .header("authorization", &auth)
-        .json(&json!({ "new_name": "keeper-renamed" }))
+        .json(&json!({ "new_name": "keeper-renamed", "session_id": "ses_keeper_new" }))
         .send()
         .await
         .unwrap()
@@ -1597,7 +1597,7 @@ async fn rename_moves_claims_and_profile_or_refuses() {
     let freed: Value = c
         .post(format!("{base}/api/agents/free-name/rename"))
         .header("authorization", &auth)
-        .json(&json!({ "new_name": "freed-name" }))
+        .json(&json!({ "new_name": "freed-name", "session_id": "ses_free" }))
         .send()
         .await
         .unwrap()
@@ -1623,7 +1623,7 @@ async fn rename_moves_claims_and_profile_or_refuses() {
     let renamed: Value = c
         .post(format!("{base}/api/agents/old-name/rename"))
         .header("authorization", &auth)
-        .json(&json!({ "new_name": "new-name" }))
+        .json(&json!({ "new_name": "new-name", "session_id": "ses_old" }))
         .send()
         .await
         .unwrap()
@@ -1676,7 +1676,7 @@ async fn rename_moves_claims_and_profile_or_refuses() {
     let conflict = c
         .post(format!("{base}/api/agents/new-name/rename"))
         .header("authorization", &auth)
-        .json(&json!({ "new_name": "taken-name" }))
+        .json(&json!({ "new_name": "taken-name", "session_id": "ses_old" }))
         .send()
         .await
         .unwrap();
@@ -1800,7 +1800,7 @@ async fn hide_and_unhide_persist_and_keep_claims() {
     let renamed: Value = c
         .post(format!("{base}/api/agents/noisy-probe/rename"))
         .header("authorization", &auth)
-        .json(&json!({ "new_name": "renamed-probe" }))
+        .json(&json!({ "new_name": "renamed-probe", "session_id": "ses_noisy" }))
         .send()
         .await
         .unwrap()

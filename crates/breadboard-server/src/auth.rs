@@ -230,6 +230,27 @@ pub async fn authenticate(app: &AppState, headers: &HeaderMap) -> AppResult<User
 /// The instance owner is the oldest account. Agents, chat, usage and operator
 /// approvals are not project-scoped, so they are restricted to that account
 /// until per-user agent ownership exists.
+/// The agent identity an agent credential was minted for (BB-155), read back
+/// from the token row. This is what the token proves; a name presented in a
+/// request body under a human bearer token is attribution only and never
+/// resolves through here. Session cookies and human tokens return None.
+pub async fn principal_agent_name(app: &AppState, auth: &AuthContext) -> Option<String> {
+    let token_id = auth.token_id?;
+    if !matches!(auth.principal, PrincipalKind::Agent) {
+        return None;
+    }
+    let stored: Option<Option<String>> =
+        sqlx::query_scalar("SELECT principal_agent_name FROM api_tokens WHERE id = ?1")
+            .bind(token_id)
+            .fetch_optional(&app.db)
+            .await
+            .ok()?;
+    stored
+        .flatten()
+        .map(|name| name.trim().to_string())
+        .filter(|name| !name.is_empty())
+}
+
 pub async fn is_instance_owner(app: &AppState, user_id: i64) -> AppResult<bool> {
     let oldest: Option<i64> = sqlx::query_scalar("SELECT MIN(id) FROM users")
         .fetch_one(&app.db)

@@ -473,3 +473,246 @@ async fn reap_gate_skip_at_cap_then_legacy_when_disabled() {
         "legacy reaping released the stale claim"
     );
 }
+
+async fn register_agent(c: &reqwest::Client, app: &tu::TestApp, name: &str, session: &str) {
+    let resp = c
+        .post(format!("{}/api/agents/register", base(app)))
+        .header("authorization", auth(app))
+        .json(&json!({ "agent_name": name, "session_id": session, "host": "hermes" }))
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success(), "register {name} failed");
+}
+
+async fn dispatch_issue(
+    c: &reqwest::Client,
+    app: &tu::TestApp,
+    key: &str,
+    target: &str,
+) -> (u16, Value) {
+    let res = c
+        .post(format!("{}/api/issues/{key}/dispatch", base(app)))
+        .header("authorization", auth(app))
+        .json(&json!({ "agent_name": target, "note": "wiring test" }))
+        .send()
+        .await
+        .unwrap();
+    let status = res.status().as_u16();
+    (status, res.json().await.unwrap_or(Value::Null))
+}
+
+async fn run_statuses(app: &tu::TestApp, trigger: &str) -> Vec<String> {
+    sqlx::query_scalar("SELECT status FROM automation_runs WHERE trigger_key = ?1 ORDER BY id ASC")
+        .bind(trigger)
+        .fetch_all(&app.db)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn dispatch_rate_gate_refuses_at_cap_and_cooldown_defaults_write_nothing() {
+    let app = tu::spawn().await;
+    let c = reqwest::Client::new();
+    ensure_project(&c, &base(&app), &auth(&app)).await;
+    register_agent(&c, &app, "crumb-target", "ses_target").await;
+
+    // Defaults off: dispatching behaves exactly as before this trigger
+    // existed, and the gate writes no run rows at all.
+    let first = create_issue(&c, &base(&app), &auth(&app), "first").await;
+    let (status, _) =
+        dispatch_issue(&c, &app, first["key"].as_str().unwrap(), "crumb-target").await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        run_statuses(&app, "dispatch_rate").await.len(),
+        0,
+        "defaults off: no run rows written"
+    );
+
+    // Cap of 1 per day: the next dispatch runs, the one after is refused
+    // closed with the refusal recorded and no dispatch row created.
+    let (status, _) = put_setting(
+        &c,
+        &app,
+        "dispatch_rate",
+        json!({ "enabled": true, "owner": "", "cooldown_mins": 0, "max_runs_per_day": 1 }),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let second = create_issue(&c, &base(&app), &auth(&app), "second").await;
+    let (status, _) =
+        dispatch_issue(&c, &app, second["key"].as_str().unwrap(), "crumb-target").await;
+    assert_eq!(status, 200, "first gated dispatch allowed");
+
+    let third = create_issue(&c, &base(&app), &auth(&app), "third").await;
+    let (status, refused) =
+        dispatch_issue(&c, &app, third["key"].as_str().unwrap(), "crumb-target").await;
+    assert_eq!(status, 409, "cap refusal: {refused}");
+    assert!(
+        refused["error"].as_str().unwrap().contains("rate limit"),
+        "refusal names the gate: {refused}"
+    );
+    let third_dispatch = c
+        .get(format!(
+            "{}/api/issues/{}/dispatch",
+            base(&app),
+            third["key"].as_str().unwrap()
+        ))
+        .header("authorization", auth(&app))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(
+        third_dispatch["dispatch"],
+        Value::Null,
+        "no dispatch row was created for the refused attempt"
+    );
+    let statuses = run_statuses(&app, "dispatch_rate").await;
+    assert!(
+        statuses.iter().any(|s| s == "skipped_cap"),
+        "cap refusal recorded visibly: {statuses:?}"
+    );
+    assert!(
+        statuses.iter().any(|s| s == "ran"),
+        "allowed dispatch recorded: {statuses:?}"
+    );
+
+    // Cooldown: with the cap lifted, the cooldown from the last run still
+    // refuses the next dispatch closed.
+    let (status, _) = put_setting(
+        &c,
+        &app,
+        "dispatch_rate",
+        json!({ "enabled": true, "owner": "", "cooldown_mins": 60, "max_runs_per_day": 0 }),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let fourth = create_issue(&c, &base(&app), &auth(&app), "fourth").await;
+    let (status, refused) =
+        dispatch_issue(&c, &app, fourth["key"].as_str().unwrap(), "crumb-target").await;
+    assert_eq!(status, 409, "cooldown refusal: {refused}");
+    assert!(
+        refused["error"].as_str().unwrap().contains("cooldown"),
+        "refusal names the cooldown: {refused}"
+    );
+    let statuses = run_statuses(&app, "dispatch_rate").await;
+    assert!(
+        statuses.iter().any(|s| s == "skipped_cooldown"),
+        "cooldown refusal recorded: {statuses:?}"
+    );
+}
+
+#[tokio::test]
+async fn launch_rate_gate_refuses_at_cap_and_cooldown_defaults_write_nothing() {
+    // A configured machine whose runner port is closed: every allowed
+    // attempt fails at the runner call (502) exactly as before the gate,
+    // while still consuming its run slot.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed = listener.local_addr().unwrap();
+    drop(listener);
+    std::env::set_var("BREADBOARD_TEST_LAUNCH_SECRET_AUTO", "launch-secret-auto");
+    let url = format!("http://{closed}");
+    let app = tu::spawn_with_config(move |cfg| {
+        cfg.launch.machines = vec![breadboard_server::config::LaunchMachineConfig {
+            name: "hermes-test".to_string(),
+            url,
+            secret_env: "BREADBOARD_TEST_LAUNCH_SECRET_AUTO".to_string(),
+        }];
+    })
+    .await;
+    let c = reqwest::Client::new();
+
+    let launch = |name: &'static str| {
+        let c = c.clone();
+        let app_base = base(&app);
+        let app_auth = auth(&app);
+        async move {
+            let res = c
+                .post(format!("{app_base}/api/agents/launch"))
+                .header("authorization", &app_auth)
+                .json(&json!({
+                    "agent_name": name,
+                    "machine": "hermes-test",
+                    "area": "wiring test",
+                    "model": "test-model-1",
+                }))
+                .send()
+                .await
+                .unwrap();
+            let status = res.status().as_u16();
+            (status, res.json().await.unwrap_or(Value::Null))
+        }
+    };
+
+    // Defaults off: the attempt reaches the runner call and fails there
+    // exactly as before the gate, with no launch_rate rows written.
+    let (status, body) = launch("crumb-one").await;
+    assert_eq!(status, 502, "unreachable runner as today: {body}");
+    assert_eq!(
+        run_statuses(&app, "launch_rate").await.len(),
+        0,
+        "defaults off: no run rows written"
+    );
+
+    // Cap of 1: one attempt allowed (and recorded failed at the runner),
+    // the next is refused before any runner call, surfaced on its launch
+    // record and in the run log.
+    let (status, _) = put_setting(
+        &c,
+        &app,
+        "launch_rate",
+        json!({ "enabled": true, "owner": "", "cooldown_mins": 0, "max_runs_per_day": 1 }),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let (status, _) = launch("crumb-two").await;
+    assert_eq!(status, 502, "first gated attempt still reaches the runner");
+
+    let (status, refused) = launch("crumb-three").await;
+    assert_eq!(status, 409, "cap refusal: {refused}");
+    assert_eq!(refused["launch"]["status"], "failed");
+    assert!(
+        refused["launch"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("rate limit"),
+        "refusal surfaced on the launch record: {refused}"
+    );
+    let statuses = run_statuses(&app, "launch_rate").await;
+    assert!(
+        statuses.contains(&"skipped_cap".to_string()),
+        "cap refusal recorded: {statuses:?}"
+    );
+    assert!(
+        statuses.contains(&"failed".to_string()),
+        "the allowed attempt was finished as failed at the runner: {statuses:?}"
+    );
+
+    // Cooldown: with the cap lifted, the cooldown from the last attempt
+    // refuses the next launch closed.
+    let (status, _) = put_setting(
+        &c,
+        &app,
+        "launch_rate",
+        json!({ "enabled": true, "owner": "", "cooldown_mins": 60, "max_runs_per_day": 0 }),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let (status, refused) = launch("crumb-four").await;
+    assert_eq!(status, 409, "cooldown refusal: {refused}");
+    assert!(
+        refused["launch"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("cooldown"),
+        "refusal names the cooldown: {refused}"
+    );
+    let statuses = run_statuses(&app, "launch_rate").await;
+    assert!(
+        statuses.contains(&"skipped_cooldown".to_string()),
+        "cooldown refusal recorded: {statuses:?}"
+    );
+}

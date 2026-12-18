@@ -16,8 +16,9 @@ use sqlx::{FromRow, SqliteConnection, SqlitePool};
 
 use crate::config::ClaimLimits;
 use crate::dto::{
-    AgentRegister, AgentRegistration, AgentRemoval, AgentRosterEntry, ChatIdentityCounts,
-    ChatIdentityRepair, IssueFilter, IssuePatch, NewCycle, NewEpic, NewIssue, NewProject,
+    AgentDispatchQueueEntry, AgentLaunchRecord, AgentRegister, AgentRegistration, AgentRemoval,
+    AgentRosterEntry, ChatIdentityCounts, ChatIdentityRepair, IssueDispatchRecord, IssueFilter,
+    IssuePatch, NewCycle, NewEpic, NewIssue, NewProject,
 };
 use crate::error::{AppError, AppResult};
 use crate::names;
@@ -3194,6 +3195,250 @@ pub async fn find_user_claims(
     Ok(claims)
 }
 
+/// One `issue_dispatches` row joined with its issue key.
+#[derive(Debug, Clone, FromRow)]
+struct IssueDispatchRow {
+    id: i64,
+    issue_id: i64,
+    issue_key: String,
+    agent_name: String,
+    note: String,
+    status: String,
+    dispatched_by_login: Option<String>,
+    dispatched_by_agent_name: Option<String>,
+    cleared_reason: Option<String>,
+    created_at: String,
+    updated_at: String,
+}
+
+impl From<IssueDispatchRow> for IssueDispatchRecord {
+    fn from(row: IssueDispatchRow) -> Self {
+        Self {
+            dispatch_id: row.id,
+            issue_id: row.issue_id,
+            issue_key: row.issue_key,
+            agent_name: row.agent_name,
+            note: row.note,
+            status: row.status,
+            dispatched_by_login: row.dispatched_by_login,
+            dispatched_by_agent_name: row.dispatched_by_agent_name,
+            cleared_reason: row.cleared_reason,
+            created_at: parse_ts(&row.created_at),
+            updated_at: parse_ts(&row.updated_at),
+        }
+    }
+}
+
+const DISPATCH_SELECT: &str = "SELECT d.id, d.issue_id, i.key AS issue_key, d.agent_name, d.note,
+        d.status, d.dispatched_by_login, d.dispatched_by_agent_name, d.cleared_reason,
+        d.created_at, d.updated_at
+   FROM issue_dispatches d JOIN issues i ON i.id = d.issue_id";
+
+pub(crate) async fn dispatch_by_id(db: &SqlitePool, id: i64) -> AppResult<IssueDispatchRecord> {
+    let row: IssueDispatchRow =
+        sqlx::query_as(&format!("{DISPATCH_SELECT} WHERE d.id = ?1"))
+            .bind(id)
+            .fetch_one(db)
+            .await?;
+    Ok(row.into())
+}
+
+/// The newest dispatch row for an issue, whatever its status.
+pub async fn dispatch_for_issue(
+    db: &SqlitePool,
+    issue_id: i64,
+) -> AppResult<Option<IssueDispatchRecord>> {
+    let row: Option<IssueDispatchRow> =
+        sqlx::query_as(&format!("{DISPATCH_SELECT} WHERE d.issue_id = ?1 ORDER BY d.id DESC LIMIT 1"))
+            .bind(issue_id)
+            .fetch_optional(db)
+            .await?;
+    Ok(row.map(Into::into))
+}
+
+/// Active dispatches queueing work for one agent, oldest first.
+pub async fn dispatches_for_agent(
+    db: &SqlitePool,
+    agent_name: &str,
+) -> AppResult<Vec<IssueDispatchRecord>> {
+    let rows: Vec<IssueDispatchRow> = sqlx::query_as(&format!(
+        "{DISPATCH_SELECT} WHERE d.status = 'active' AND lower(d.agent_name) = lower(?1) ORDER BY d.id ASC"
+    ))
+    .bind(agent_name.trim())
+    .fetch_all(db)
+    .await?;
+    Ok(rows.into_iter().map(Into::into).collect())
+}
+
+/// Who dispatched: the authenticated user always, plus the dispatching
+/// agent's name when an agent dispatched (see `IssueDispatchRequest` for the
+/// trust rules per credential kind).
+#[derive(Debug, Clone)]
+pub struct DispatchActor {
+    pub user_id: i64,
+    pub login: String,
+    pub agent_name: Option<String>,
+}
+
+/// Create (or replace) the active dispatch for an issue. Fail-closed gates,
+/// in order: the target must be a known roster name, the `dispatch_rate`
+/// automation gate must allow a run slot (BB-164; disabled means exactly
+/// the legacy path with nothing written), the target must not be paused,
+/// the issue must not already hold an exclusive claim, and the target must
+/// be below both live claim budgets (the same atomic budget check a claim
+/// runs, reused read-only here). Any refusal is a conflict naming the gate;
+/// no dispatch row is written, and a cap or cooldown refusal is recorded
+/// in `automation_runs` instead of falling back to the claim pool. A
+/// successful dispatch replaces any active one (the old row is kept as
+/// `cleared`, reason `replaced by a newer dispatch`).
+pub async fn create_issue_dispatch(
+    db: &SqlitePool,
+    issue: &Issue,
+    target: &str,
+    actor: &DispatchActor,
+    note: &str,
+    limits: &ClaimLimits,
+) -> AppResult<IssueDispatchRecord> {
+    let agent_name = names::normalize(target);
+    validate_agent_name(&agent_name)?;
+    if !known_agent_names(db).await?.contains(&agent_name) {
+        return Err(AppError::Conflict(format!(
+            "'{agent_name}' is not a known roster name; launch or register that agent before dispatching to it"
+        )));
+    }
+
+    // Rate gate (BB-164): claim a dispatch_rate slot before creating the
+    // dispatch. Disabled falls through with no run id and no rows written.
+    let outcome = crate::automation::try_acquire(
+        db,
+        "dispatch_rate",
+        &format!("dispatch {} to {}", issue.key, agent_name),
+        Some(issue.id),
+    )
+    .await?;
+    let rate_run_id = match outcome.decision {
+        crate::automation::AcquireDecision::Disabled => None,
+        crate::automation::AcquireDecision::Allowed => outcome.run_id,
+        crate::automation::AcquireDecision::CapReached => {
+            return Err(AppError::Conflict(
+                "dispatch rate limit reached for today; no dispatch was created (see automation runs)"
+                    .to_string(),
+            ));
+        }
+        crate::automation::AcquireDecision::Cooldown => {
+            return Err(AppError::Conflict(
+                "dispatch rate cooldown is active; no dispatch was created (see automation runs)"
+                    .to_string(),
+            ));
+        }
+    };
+
+    let result = create_issue_dispatch_inner(db, issue, &agent_name, actor, note, limits).await;
+    if let Some(run_id) = rate_run_id {
+        let _ = crate::automation::finish_run(
+            db,
+            run_id,
+            result.is_ok(),
+            if result.is_ok() {
+                "dispatch created"
+            } else {
+                "dispatch refused after the rate slot was acquired"
+            },
+        )
+        .await;
+    }
+    result
+}
+
+/// The dispatch creation itself, after the known-name and rate gates: pause,
+/// already-claimed and budget checks run inside the write transaction.
+async fn create_issue_dispatch_inner(
+    db: &SqlitePool,
+    issue: &Issue,
+    agent_name: &str,
+    actor: &DispatchActor,
+    note: &str,
+    limits: &ClaimLimits,
+) -> AppResult<IssueDispatchRecord> {
+    let mut tx = crate::db::begin_write(db).await?;
+    let paused: Option<i64> =
+        sqlx::query_scalar("SELECT paused FROM agent_sessions WHERE agent_name = ?1")
+            .bind(agent_name)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if paused == Some(1) {
+        return Err(AppError::Conflict(format!(
+            "'{agent_name}' is paused and cannot receive dispatches; resume it first"
+        )));
+    }
+    let claimant: Option<String> = sqlx::query_scalar(
+        "SELECT agent_name FROM agent_claims
+          WHERE issue_id = ?1 AND mode = 'exclusive' LIMIT 1",
+    )
+    .bind(issue.id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some(claimant) = claimant {
+        return Err(AppError::Conflict(format!(
+            "issue is already claimed by '{claimant}'; release the claim before dispatching it"
+        )));
+    }
+    ensure_claim_budget_conn(&mut tx, agent_name, limits).await?;
+
+    let ts = now_rfc3339();
+    sqlx::query(
+        "UPDATE issue_dispatches SET status = 'cleared', cleared_reason = ?2, updated_at = ?3
+          WHERE issue_id = ?1 AND status = 'active'",
+    )
+    .bind(issue.id)
+    .bind("replaced by a newer dispatch")
+    .bind(&ts)
+    .execute(&mut *tx)
+    .await?;
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO issue_dispatches
+            (issue_id, agent_name, note, status, dispatched_by, dispatched_by_login,
+             dispatched_by_agent_name, created_at, updated_at)
+         VALUES (?1, ?2, ?3, 'active', ?4, ?5, ?6, ?7, ?7)
+         RETURNING id",
+    )
+    .bind(issue.id)
+    .bind(agent_name)
+    .bind(note.trim())
+    .bind(actor.user_id)
+    .bind(&actor.login)
+    .bind(actor.agent_name.as_deref())
+    .bind(&ts)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    dispatch_by_id(db, id).await
+}
+
+/// Clear the active dispatch for an issue (unassign). Returns the cleared
+/// record, or None when nothing was active.
+pub async fn clear_issue_dispatch(
+    db: &SqlitePool,
+    issue_id: i64,
+    reason: &str,
+) -> AppResult<Option<IssueDispatchRecord>> {
+    let mut tx = crate::db::begin_write(db).await?;
+    let id: Option<i64> = sqlx::query_scalar(
+        "UPDATE issue_dispatches SET status = 'cleared', cleared_reason = ?2, updated_at = ?3
+          WHERE issue_id = ?1 AND status = 'active' RETURNING id",
+    )
+    .bind(issue_id)
+    .bind(reason)
+    .bind(now_rfc3339())
+    .fetch_optional(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    match id {
+        Some(id) => Ok(Some(dispatch_by_id(db, id).await?)),
+        None => Ok(None),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn insert_claim(
     db: &SqlitePool,
@@ -3230,6 +3475,28 @@ pub async fn insert_claim(
 
     if mode == ClaimMode::Exclusive && has_exclusive_claim_conn(&mut tx, issue.id).await? {
         return Err(AppError::Conflict("issue is already claimed".into()));
+    }
+
+    // Dispatch gate (BB-155): while a dispatch is active, only the named
+    // agent may take the exclusive claim. The check runs inside this same
+    // BEGIN IMMEDIATE transaction as the exclusivity and budget checks, so a
+    // dispatched issue cannot be won by a rival claimant racing the named
+    // agent. Intents are not gated: they reserve interest, they do not claim.
+    if mode == ClaimMode::Exclusive {
+        let dispatched_to: Option<String> = sqlx::query_scalar(
+            "SELECT agent_name FROM issue_dispatches
+              WHERE issue_id = ?1 AND status = 'active'",
+        )
+        .bind(issue.id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(target) = dispatched_to {
+            if names::normalize(&input.agent_name) != target {
+                return Err(AppError::Conflict(format!(
+                    "issue is dispatched to '{target}'; only that agent can claim it while the dispatch stands. Unassign it to return the issue to the claim pool"
+                )));
+            }
+        }
     }
 
     // Budgets cover new exclusive work and promoting a queued intent into an
@@ -3324,6 +3591,18 @@ pub async fn insert_claim(
     .await;
     match res {
         Ok(done) => {
+            // The dispatched agent taking the work completes its dispatch in
+            // the same transaction, so the queue never shows claimed work.
+            if mode == ClaimMode::Exclusive {
+                sqlx::query(
+                    "UPDATE issue_dispatches SET status = 'claimed', updated_at = ?2
+                      WHERE issue_id = ?1 AND status = 'active'",
+                )
+                .bind(issue.id)
+                .bind(&ts)
+                .execute(&mut *tx)
+                .await?;
+            }
             tx.commit().await?;
             // The claim row is already written. The message and session
             // links below are auxiliary refreshes, so a lock-contention
@@ -3913,6 +4192,15 @@ fn empty_roster_entry(name: &str) -> AgentRosterEntry {
         parent_agent_name: None,
         orchestrator: None,
         orchestrator_session_id: None,
+        dispatches: Vec::new(),
+        launch_id: None,
+        launch_machine: None,
+        launch_area: None,
+        launch_model: None,
+        persistent: false,
+        restart_policy: None,
+        launch_status: None,
+        launch_error: None,
     }
 }
 
@@ -4279,6 +4567,239 @@ pub async fn register_agent(
         orchestrator: entry.orchestrator,
         orchestrator_session_id: entry.orchestrator_session_id,
     })
+}
+
+/// One `agent_launches` row mapped to the API record. Applied to every launch
+/// mutation so the response is the stored row, not a reconstruction.
+#[derive(Debug, Clone, FromRow)]
+struct AgentLaunchRow {
+    id: i64,
+    agent_name: String,
+    machine: String,
+    area: String,
+    model: String,
+    persistent: i64,
+    restart_policy: String,
+    status: String,
+    session_id: Option<String>,
+    error: Option<String>,
+    requested_by_login: Option<String>,
+    created_at: String,
+    updated_at: String,
+}
+
+impl From<AgentLaunchRow> for AgentLaunchRecord {
+    fn from(row: AgentLaunchRow) -> Self {
+        Self {
+            launch_id: row.id,
+            agent_name: row.agent_name,
+            machine: row.machine,
+            area: row.area,
+            model: row.model,
+            persistent: row.persistent != 0,
+            restart_policy: row.restart_policy,
+            status: row.status,
+            session_id: row.session_id,
+            error: row.error,
+            requested_by_login: row.requested_by_login,
+            created_at: parse_ts(&row.created_at),
+            updated_at: parse_ts(&row.updated_at),
+        }
+    }
+}
+
+pub(crate) async fn agent_launch_by_id(db: &SqlitePool, id: i64) -> AppResult<AgentLaunchRecord> {
+    let row: AgentLaunchRow = sqlx::query_as(
+        "SELECT id, agent_name, machine, area, model, persistent, restart_policy, status,
+                session_id, error, requested_by_login, created_at, updated_at
+           FROM agent_launches WHERE id = ?1",
+    )
+    .bind(id)
+    .fetch_one(db)
+    .await?;
+    Ok(row.into())
+}
+
+/// Insert a pending launch attempt and return its record.
+#[allow(clippy::too_many_arguments)] // one column per explicit argument
+pub async fn insert_agent_launch(
+    db: &SqlitePool,
+    user_id: i64,
+    login: &str,
+    agent_name: &str,
+    machine: &str,
+    area: &str,
+    model: &str,
+    opening_prompt: &str,
+    persistent: bool,
+    restart_policy: &str,
+) -> AppResult<AgentLaunchRecord> {
+    let ts = now_rfc3339();
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO agent_launches
+            (agent_name, machine, area, model, opening_prompt, persistent, restart_policy,
+             status, requested_by, requested_by_login, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8, ?9, ?10, ?10)
+         RETURNING id",
+    )
+    .bind(agent_name)
+    .bind(machine)
+    .bind(area)
+    .bind(model)
+    .bind(opening_prompt)
+    .bind(i64::from(persistent))
+    .bind(restart_policy)
+    .bind(user_id)
+    .bind(login)
+    .bind(&ts)
+    .fetch_one(db)
+    .await?;
+    agent_launch_by_id(db, id).await
+}
+
+/// Mark a launch failed with its reason. The reason is what the agent card
+/// shows, so callers keep it short, secret-free and actionable.
+pub async fn fail_agent_launch(
+    db: &SqlitePool,
+    launch_id: i64,
+    reason: &str,
+) -> AppResult<AgentLaunchRecord> {
+    sqlx::query(
+        "UPDATE agent_launches SET status = 'failed', error = ?2, updated_at = ?3 WHERE id = ?1",
+    )
+    .bind(launch_id)
+    .bind(reason)
+    .bind(now_rfc3339())
+    .execute(db)
+    .await?;
+    agent_launch_by_id(db, launch_id).await
+}
+
+/// The oldest launch attempt for a name that is still pending inside the
+/// in-flight window, if any. A pending row older than the window is stale
+/// bookkeeping from a crashed attempt and does not block a fresh launch. The
+/// oldest wins so a concurrent duplicate sees the attempt that started first,
+/// never itself (its own row is the newest pending row for the name).
+pub async fn pending_agent_launch(
+    db: &SqlitePool,
+    agent_name: &str,
+    within_secs: i64,
+) -> AppResult<Option<AgentLaunchRecord>> {
+    let since = (Utc::now() - chrono::Duration::seconds(within_secs)).to_rfc3339();
+    let row: Option<AgentLaunchRow> = sqlx::query_as(
+        "SELECT id, agent_name, machine, area, model, persistent, restart_policy, status,
+                session_id, error, requested_by_login, created_at, updated_at
+           FROM agent_launches
+          WHERE agent_name = ?1 AND status = 'pending'
+            AND julianday(created_at) > julianday(?2)
+          ORDER BY id ASC LIMIT 1",
+    )
+    .bind(agent_name)
+    .bind(&since)
+    .fetch_optional(db)
+    .await?;
+    Ok(row.map(Into::into))
+}
+
+/// Whether the name currently holds a live session heartbeat. Launch refuses
+/// a live name outright: starting a second session under it would break the
+/// one-name-per-session identity the roster relies on.
+pub async fn agent_name_is_live(db: &SqlitePool, agent_name: &str) -> AppResult<bool> {
+    let last_seen: Option<String> = sqlx::query_scalar(
+        "SELECT last_seen FROM agent_sessions WHERE agent_name = ?1",
+    )
+    .bind(agent_name)
+    .fetch_optional(db)
+    .await?
+    .flatten();
+    Ok(match last_seen {
+        Some(at) => (Utc::now() - parse_ts(&at)).num_seconds() < AGENT_LIVE_SECS,
+        None => false,
+    })
+}
+
+/// Record a successful launch on the roster: upsert the session row with the
+/// runner-reported session id and the chosen machine as host, so the session
+/// exists before its first registration. A persistent launch also pins the
+/// row, which is what keeps automatic prune from removing a persistent
+/// agent. Returns false when the name moved under a different live session
+/// between the pre-check and here; the caller then fails the launch.
+pub async fn complete_agent_launch(
+    db: &SqlitePool,
+    user_id: i64,
+    launch: &AgentLaunchRecord,
+    session_id: &str,
+    persistent: bool,
+) -> AppResult<bool> {
+    let ts = now_rfc3339();
+    let note = format!("launched on {} · {}", launch.machine, launch.model);
+    let applied = upsert_agent_session(
+        db,
+        user_id,
+        &launch.agent_name,
+        Some(session_id),
+        None,
+        None,
+        None,
+        Some(&launch.machine),
+        None,
+        Some(&note),
+        &ts,
+    )
+    .await?;
+    if !applied {
+        return Ok(false);
+    }
+    if persistent {
+        sqlx::query(
+            "UPDATE agent_sessions SET pinned = 1, pinned_by = ?2, pinned_at = ?3
+              WHERE agent_name = ?1",
+        )
+        .bind(&launch.agent_name)
+        .bind(user_id)
+        .bind(&ts)
+        .execute(db)
+        .await?;
+    }
+    sqlx::query(
+        "UPDATE agent_launches SET status = 'launched', session_id = ?2, error = NULL,
+            updated_at = ?3 WHERE id = ?1",
+    )
+    .bind(launch.launch_id)
+    .bind(session_id)
+    .bind(&ts)
+    .execute(db)
+    .await?;
+    Ok(true)
+}
+
+/// The newest launch row per agent name, for the roster merge. Ordered by id
+/// descending so the caller keeps the first row seen per name.
+#[derive(Debug, Clone, FromRow)]
+struct LatestLaunchRow {
+    agent_name: String,
+    id: i64,
+    machine: String,
+    area: String,
+    model: String,
+    persistent: i64,
+    restart_policy: String,
+    status: String,
+    error: Option<String>,
+    requested_by: Option<i64>,
+    requested_by_login: Option<String>,
+    created_at: String,
+}
+
+async fn latest_agent_launches(db: &SqlitePool) -> AppResult<Vec<LatestLaunchRow>> {
+    let rows = sqlx::query_as(
+        "SELECT agent_name, id, machine, area, model, persistent, restart_policy, status,
+                error, requested_by, requested_by_login, created_at
+           FROM agent_launches ORDER BY id DESC",
+    )
+    .fetch_all(db)
+    .await?;
+    Ok(rows)
 }
 
 /// Auto-register an unknown name. Every agent-scoped write goes through this:
@@ -4747,6 +5268,7 @@ pub async fn rename_agent(
     user_id: i64,
     raw_old: &str,
     raw_new: &str,
+    caller_session_id: Option<&str>,
     limits: &ClaimLimits,
 ) -> AppResult<AgentRosterEntry> {
     let old = names::normalize(raw_old);
@@ -4794,16 +5316,44 @@ pub async fn rename_agent(
             "agent '{old}' has a profile owned by another user; cannot rename it"
         )));
     }
-    let session_owner: Option<Option<i64>> =
-        sqlx::query_scalar("SELECT user_id FROM agent_sessions WHERE agent_name = ?1")
-            .bind(&old)
-            .fetch_optional(db)
-            .await?;
-    if let Some(Some(owner)) = session_owner {
+    let session_row: Option<(Option<i64>, Option<String>)> = sqlx::query_as(
+        "SELECT user_id, session_id FROM agent_sessions WHERE agent_name = ?1",
+    )
+    .bind(&old)
+    .fetch_optional(db)
+    .await?;
+    if let Some((Some(owner), _)) = session_row {
         if owner != user_id {
             return Err(AppError::forbidden_msg(format!(
                 "agent '{old}' is registered by another user; cannot rename it"
             )));
+        }
+    }
+    // Session guard (BB-187): while a session holds the name, only that
+    // session may rename it. Registration reclaims a stale name for a new
+    // session, but the former holder renaming afterwards would move the new
+    // holder's session row, profile and claims to the new name. An omitted
+    // caller session fails closed for the same reason; sessionless names
+    // (no holding session) keep the legacy same-user rename path.
+    let holder_session = session_row.as_ref().and_then(|(_, session)| session.as_deref());
+    if let Some(holder) = holder_session {
+        let caller = caller_session_id
+            .map(str::trim)
+            .filter(|id| !id.is_empty());
+        match caller {
+            Some(caller) if caller == holder => {}
+            Some(caller) => {
+                return Err(AppError::Conflict(format!(
+                    "agent '{old}' is held by session {holder}; session {caller} cannot \
+                     rename it. Only the holding session can rename this name"
+                )));
+            }
+            None => {
+                return Err(AppError::Conflict(format!(
+                    "agent '{old}' is held by session {holder}; rename requires the \
+                     holding session_id"
+                )));
+            }
         }
     }
 
@@ -5250,6 +5800,79 @@ pub async fn agent_roster_with_window(
         }
     }
 
+    // Active dispatches (BB-155) queue on the named agent's card. A known
+    // agent always has a session, profile or claim row to attach to; the
+    // entry creation here is only a safety net for a dispatch whose agent
+    // rows were removed after dispatching.
+    {
+        #[derive(FromRow)]
+        struct DispatchQueueRow {
+            agent_name: String,
+            id: i64,
+            issue_key: String,
+            issue_title: String,
+            note: String,
+            dispatched_by_login: Option<String>,
+            dispatched_by_agent_name: Option<String>,
+        }
+        let queued: Vec<DispatchQueueRow> = sqlx::query_as(
+            "SELECT d.agent_name, d.id, i.key AS issue_key, i.title AS issue_title, d.note,
+                    d.dispatched_by_login, d.dispatched_by_agent_name
+               FROM issue_dispatches d JOIN issues i ON i.id = d.issue_id
+              WHERE d.status = 'active' ORDER BY d.id ASC",
+        )
+        .fetch_all(db)
+        .await?;
+        for row in queued {
+            let key = row.agent_name.to_lowercase();
+            let entry = map.entry(key.clone()).or_insert_with(|| empty_roster_entry(&key));
+            entry.dispatches.push(AgentDispatchQueueEntry {
+                dispatch_id: row.id,
+                issue_key: row.issue_key,
+                issue_title: row.issue_title,
+                note: row.note,
+                dispatched_by_login: row.dispatched_by_login,
+                dispatched_by_agent_name: row.dispatched_by_agent_name,
+            });
+        }
+    }
+
+    // Latest launch per name (BB-156): machine, area, model and persistence
+    // travel with the roster entry, and a name whose only trace is a failed
+    // launch still gets a card so the failure is visible where the operator
+    // looks for the agent.
+    {
+        let launches = latest_agent_launches(db).await?;
+        let mut seen: HashSet<String> = HashSet::new();
+        for launch in &launches {
+            let key = launch.agent_name.to_lowercase();
+            if !seen.insert(key.clone()) {
+                continue;
+            }
+            let entry = map.entry(key).or_insert_with(|| {
+                let mut fresh = empty_roster_entry(&launch.agent_name);
+                fresh.first_seen = Some(parse_ts(&launch.created_at));
+                fresh
+            });
+            entry.launch_id = Some(launch.id);
+            entry.launch_machine = Some(launch.machine.clone());
+            entry.launch_area = Some(launch.area.clone());
+            entry.launch_model = Some(launch.model.clone());
+            entry.persistent = launch.persistent != 0;
+            entry.restart_policy = Some(launch.restart_policy.clone());
+            entry.launch_status = Some(launch.status.clone());
+            entry.launch_error = launch.error.clone();
+            // The chosen machine wins over the registration-reported host:
+            // acceptance is that the roster shows where the agent was
+            // launched to.
+            entry.host = Some(launch.machine.clone());
+            if entry.user_id.is_none() {
+                entry.user_id = launch.requested_by;
+                entry.login = launch.requested_by_login.clone();
+            }
+        }
+    }
+
     // Hiding is display-only, so it is applied last and never changes counts.
     for hide in &hidden {
         let key = hide.agent_name.to_lowercase();
@@ -5291,6 +5914,13 @@ pub async fn agent_roster_with_window(
                 ephemeral_prune_after_hours,
                 now,
             );
+            // A persistent agent is never abandoned section material, and a
+            // failed latest launch must stay visible with no toggle hiding
+            // the card that carries the failure.
+            if entry.persistent || entry.launch_status.as_deref() == Some("failed") {
+                entry.abandoned = false;
+                entry.abandoned_reason = None;
+            }
             if entry.abandoned {
                 let idle_hours = entry
                     .last_seen

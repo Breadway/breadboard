@@ -36,6 +36,7 @@ pub struct Config {
     pub claims: ClaimBudgetConfig,
     pub agents: AgentRosterConfig,
     pub approvals: ApprovalConfig,
+    pub launch: LaunchConfig,
 }
 
 /// Approval decisions are the operator's. An empty `operators` list means any
@@ -79,6 +80,78 @@ impl ApprovalNotificationConfig {
     /// Whether this config can deliver a message at all.
     pub fn usable(&self) -> bool {
         self.enabled && !self.url.trim().is_empty() && !self.token.trim().is_empty()
+    }
+}
+
+/// Machines that can launch agents (BB-156). Each machine runs its own
+/// allowlisted runner service; the server sends it a typed job signed with a
+/// per-machine HMAC secret and never constructs shell commands. A machine
+/// with no URL or no resolvable secret is listed as unavailable and every
+/// launch to it fails closed with a recorded reason.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct LaunchConfig {
+    pub machines: Vec<LaunchMachineConfig>,
+    /// Seconds to wait for a runner answer before recording the launch as
+    /// failed. Clamped to 1..=120 at use. Default 30.
+    pub timeout_secs: u64,
+}
+
+impl Default for LaunchConfig {
+    fn default() -> Self {
+        Self {
+            machines: Vec::new(),
+            timeout_secs: 30,
+        }
+    }
+}
+
+/// One launch machine. `secret_env` names the environment variable holding
+/// the shared HMAC secret; the secret itself never lives in the config file
+/// value the API exposes.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct LaunchMachineConfig {
+    pub name: String,
+    /// Runner base URL, e.g. `http://127.0.0.1:7690` on the machine itself.
+    /// The server POSTs the signed job to `{url}/v1/launch`.
+    pub url: String,
+    pub secret_env: String,
+}
+
+impl LaunchMachineConfig {
+    /// Normalized machine name for matching: trimmed and lowercased.
+    pub fn normalized_name(&self) -> String {
+        self.name.trim().to_ascii_lowercase()
+    }
+
+    /// The HMAC secret from the environment, resolved at call time so tests
+    /// and secret rotation do not need a restart. None when unset or blank.
+    pub fn secret(&self) -> Option<String> {
+        let var = self.secret_env.trim();
+        if var.is_empty() {
+            return None;
+        }
+        std::env::var(var).ok().filter(|v| !v.trim().is_empty())
+    }
+
+    /// Whether a launch attempt can be made at all: a name, a URL and a
+    /// resolvable secret.
+    pub fn available(&self) -> bool {
+        !self.normalized_name().is_empty() && !self.url.trim().is_empty() && self.secret().is_some()
+    }
+}
+
+impl LaunchConfig {
+    /// The configured machine with this (normalized) name, if any.
+    pub fn machine(&self, name: &str) -> Option<&LaunchMachineConfig> {
+        let wanted = name.trim().to_ascii_lowercase();
+        self.machines.iter().find(|m| m.normalized_name() == wanted)
+    }
+
+    /// Runner timeout clamped to a sane range.
+    pub fn timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.timeout_secs.clamp(1, 120))
     }
 }
 
@@ -378,6 +451,7 @@ impl Default for Config {
             claims: ClaimBudgetConfig::default(),
             agents: AgentRosterConfig::default(),
             approvals: ApprovalConfig::default(),
+            launch: LaunchConfig::default(),
         }
     }
 }
