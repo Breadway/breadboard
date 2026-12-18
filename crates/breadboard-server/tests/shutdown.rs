@@ -3,11 +3,19 @@
 //! SIGTERM must stop the server promptly and end open SSE streams.
 //!
 //! Timing budgets, none of which may be loosened without new evidence:
-//! - `STARTUP_BUDGET` (5s): from spawn until the child has logged its bound
-//!   address AND answered `/healthz`. Discovery and every HTTP probe share this
-//!   one deadline.
-//! - `SIGTERM_BUDGET` (2s): from SIGTERM until the child exits successfully.
-//! - `SSE_EOF_BUDGET` (1s): from child exit until the SSE client sees EOF.
+//! - Startup budget (5s by default): from spawn until the child has logged
+//!   its bound address AND answered `/healthz`. Discovery and every HTTP
+//!   probe share this one deadline. This is a harness precondition, not an
+//!   assertion about shutdown, and cold SQLite startup is fsync-heavy, so a
+//!   loaded runner can exceed 5s without anything being wrong with shutdown
+//!   (BB-115: two failures on unrelated heads at load 11-17 on 12 cores,
+//!   child stalled after the first DB connection, SIGTERM never reached).
+//!   `BREADBOARD_TEST_STARTUP_BUDGET_SECS` overrides it in whole seconds;
+//!   CI sets 30s for the self-hosted runner. The default stays 5s.
+//! - `SIGTERM_BUDGET` (2s, fixed): from SIGTERM until the child exits
+//!   successfully.
+//! - `SSE_EOF_BUDGET` (1s, fixed): from child exit until the SSE client sees
+//!   EOF.
 //!
 //! The child's startup stages are logged with `elapsed_ms`, and the test prints
 //! the child's complete output on every failure path, so a slow stage is
@@ -28,11 +36,26 @@ use chrono::Utc;
 use tempfile::tempdir;
 use tokio::time::{sleep, timeout, timeout_at, Instant};
 
-const STARTUP_BUDGET: Duration = Duration::from_secs(5);
+const DEFAULT_STARTUP_BUDGET: Duration = Duration::from_secs(5);
 const SIGTERM_BUDGET: Duration = Duration::from_secs(2);
 const SSE_EOF_BUDGET: Duration = Duration::from_secs(1);
 const PROBE_INTERVAL: Duration = Duration::from_millis(25);
 const CAPTURE_LIMIT: usize = 256 * 1024;
+
+/// Startup budget for the real-binary test: 5s by default, overridable in
+/// whole seconds via `BREADBOARD_TEST_STARTUP_BUDGET_SECS` for loaded
+/// runners. Only this precondition is adjustable; the SIGTERM and SSE
+/// budgets stay fixed (BB-115).
+fn startup_budget() -> Duration {
+    parse_startup_budget(std::env::var("BREADBOARD_TEST_STARTUP_BUDGET_SECS").ok().as_deref())
+}
+
+fn parse_startup_budget(raw: Option<&str>) -> Duration {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|secs| *secs > 0)
+        .map(Duration::from_secs)
+        .unwrap_or(DEFAULT_STARTUP_BUDGET)
+}
 
 /// Bounded, shared buffer for the child's stdout and stderr.
 #[derive(Default)]
@@ -298,7 +321,7 @@ async fn sigterm_exits_promptly_and_closes_sse_streams() {
     .unwrap();
 
     let client = http_client();
-    let address = wait_until_healthy(&mut guard, &client, started, STARTUP_BUDGET)
+    let address = wait_until_healthy(&mut guard, &client, started, startup_budget())
         .await
         .unwrap_or_else(|e| panic!("{e}"));
 
@@ -358,6 +381,17 @@ fn process_exists(pid: u32) -> bool {
         .status()
         .map(|s| s.success())
         .unwrap_or(false)
+}
+
+#[test]
+fn startup_budget_parsing_defaults_and_overrides() {
+    assert_eq!(parse_startup_budget(None), Duration::from_secs(5));
+    assert_eq!(parse_startup_budget(Some("")), Duration::from_secs(5));
+    assert_eq!(parse_startup_budget(Some("30")), Duration::from_secs(30));
+    assert_eq!(parse_startup_budget(Some(" 45 ")), Duration::from_secs(45));
+    assert_eq!(parse_startup_budget(Some("0")), Duration::from_secs(5));
+    assert_eq!(parse_startup_budget(Some("-3")), Duration::from_secs(5));
+    assert_eq!(parse_startup_budget(Some("soon")), Duration::from_secs(5));
 }
 
 #[test]

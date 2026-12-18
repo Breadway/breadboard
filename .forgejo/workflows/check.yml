@@ -20,6 +20,13 @@ jobs:
         run: cd src && cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: test
+        # Cold SQLite startup (WAL plus migrations, fsync-heavy) on this
+        # loaded self-hosted runner twice outgrew the shutdown test's 5s
+        # local startup budget on unrelated heads (BB-115). Only that
+        # startup precondition is raised here; the SIGTERM and SSE EOF
+        # budgets the test asserts stay at their fixed 2s and 1s.
+        env:
+          BREADBOARD_TEST_STARTUP_BUDGET_SECS: "30"
         run: cd src && cargo test --workspace --locked
 
       - name: check-docs
