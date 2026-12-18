@@ -27,6 +27,7 @@ assert.ok(palette.includes("title={i?.title"), "Command palette exposes full iss
 
 const agents = read("src/lib/Agents.svelte");
 assert.ok(agents.includes("title={c.issue_title}"), "Agents claim rows expose full issue title via tooltip");
+assert.ok(agents.includes("<span class=\"aname\" title={g.name}>"), "Agents card exposes the full agent name via tooltip when it truncates (BB-208)");
 
 const filters = read("src/lib/Filters.svelte");
 assert.ok(filters.includes("title={e.title}"), "Epic filter exposes full epic title via tooltip");
@@ -41,4 +42,4 @@ const tui = readCli("tui.rs");
 assert.ok(tui.includes("Wrap { trim: false }"), "TUI detail popup wraps the full title");
 assert.ok(tui.includes("its own line so long titles are not cut"), "TUI board renders titles on their own line");
 
-console.log("title-wrap static checks passed: 8 assertions across Card, Backlog, CommandPalette, Agents, Filters, IssueDrawer, Roadmap, TUI");
+console.log("title-wrap static checks passed: 9 assertions across Card, Backlog, CommandPalette, Agents, Filters, IssueDrawer, Roadmap, TUI");

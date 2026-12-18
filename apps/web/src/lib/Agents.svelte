@@ -1024,7 +1024,7 @@
         {:else if unlinkedParent}
           <span class="role-badge unlinked">unlinked</span>
         {/if}
-        <span class="aname">{g.name}</span>
+        <span class="aname" title={g.name}>{g.name}</span>
         {#if g.sessionTitle}
           <span class="asession" title={g.sessionId ? `${g.sessionTitle} · ${g.sessionId}` : g.sessionTitle}>
             {g.sessionTitle}
