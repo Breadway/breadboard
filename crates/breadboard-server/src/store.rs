@@ -4747,6 +4747,7 @@ pub async fn rename_agent(
     user_id: i64,
     raw_old: &str,
     raw_new: &str,
+    caller_session_id: Option<&str>,
     limits: &ClaimLimits,
 ) -> AppResult<AgentRosterEntry> {
     let old = names::normalize(raw_old);
@@ -4794,16 +4795,44 @@ pub async fn rename_agent(
             "agent '{old}' has a profile owned by another user; cannot rename it"
         )));
     }
-    let session_owner: Option<Option<i64>> =
-        sqlx::query_scalar("SELECT user_id FROM agent_sessions WHERE agent_name = ?1")
-            .bind(&old)
-            .fetch_optional(db)
-            .await?;
-    if let Some(Some(owner)) = session_owner {
+    let session_row: Option<(Option<i64>, Option<String>)> = sqlx::query_as(
+        "SELECT user_id, session_id FROM agent_sessions WHERE agent_name = ?1",
+    )
+    .bind(&old)
+    .fetch_optional(db)
+    .await?;
+    if let Some((Some(owner), _)) = session_row {
         if owner != user_id {
             return Err(AppError::forbidden_msg(format!(
                 "agent '{old}' is registered by another user; cannot rename it"
             )));
+        }
+    }
+    // Session guard (BB-187): while a session holds the name, only that
+    // session may rename it. Registration reclaims a stale name for a new
+    // session, but the former holder renaming afterwards would move the new
+    // holder's session row, profile and claims to the new name. An omitted
+    // caller session fails closed for the same reason; sessionless names
+    // (no holding session) keep the legacy same-user rename path.
+    let holder_session = session_row.as_ref().and_then(|(_, session)| session.as_deref());
+    if let Some(holder) = holder_session {
+        let caller = caller_session_id
+            .map(str::trim)
+            .filter(|id| !id.is_empty());
+        match caller {
+            Some(caller) if caller == holder => {}
+            Some(caller) => {
+                return Err(AppError::Conflict(format!(
+                    "agent '{old}' is held by session {holder}; session {caller} cannot \
+                     rename it. Only the holding session can rename this name"
+                )));
+            }
+            None => {
+                return Err(AppError::Conflict(format!(
+                    "agent '{old}' is held by session {holder}; rename requires the \
+                     holding session_id"
+                )));
+            }
         }
     }
 
