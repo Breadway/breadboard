@@ -827,6 +827,78 @@ pub struct AgentLaunchRecord {
     pub updated_at: chrono::DateTime<chrono::Utc>,
 }
 
+/// One automation trigger's effective settings (BB-164). Every trigger is
+/// disabled until the operator enables it; `max_runs_per_day` of 0 means no
+/// daily cap (cooldown still applies). `runs_today` counts acquired runs
+/// (started, ran, failed) on the current UTC day.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AutomationSetting {
+    pub key: String,
+    pub label: String,
+    pub description: String,
+    pub enabled: bool,
+    pub owner: String,
+    pub cooldown_mins: i64,
+    pub max_runs_per_day: i64,
+    pub runs_today: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub updated_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// `PUT /api/automation/settings/{key}` body.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AutomationSettingsUpdate {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub owner: String,
+    #[serde(default)]
+    pub cooldown_mins: i64,
+    #[serde(default)]
+    pub max_runs_per_day: i64,
+}
+
+/// One `automation_runs` row: an acquired run, a failure, or a refusal.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AutomationRunRecord {
+    pub id: i64,
+    pub trigger_key: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue_id: Option<i64>,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub updated_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// `POST /api/automation/{key}/acquire` body.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AutomationAcquireRequest {
+    #[serde(default)]
+    pub detail: String,
+}
+
+/// Acquire answer: `allowed` carries the run id to finish later; `disabled`
+/// writes no row; `cap_reached` and `cooldown` record the refusal.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AutomationAcquireResponse {
+    pub trigger_key: String,
+    pub decision: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<i64>,
+}
+
+/// `POST /api/automation/runs/{id}/finish` body.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AutomationFinishRequest {
+    #[serde(default)]
+    pub success: bool,
+    #[serde(default)]
+    pub detail: String,
+}
+
 /// `POST /api/agents/{name}/kill` response. Kill removes the name instead of
 /// leaving a killed roster row, so there is no roster entry to return.
 #[derive(Debug, Clone, Serialize, Deserialize)]

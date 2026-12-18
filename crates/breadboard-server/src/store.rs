@@ -3281,12 +3281,16 @@ pub struct DispatchActor {
 }
 
 /// Create (or replace) the active dispatch for an issue. Fail-closed gates,
-/// in order: the target must be a known roster name, must not be paused,
+/// in order: the target must be a known roster name, the `dispatch_rate`
+/// automation gate must allow a run slot (BB-164; disabled means exactly
+/// the legacy path with nothing written), the target must not be paused,
 /// the issue must not already hold an exclusive claim, and the target must
 /// be below both live claim budgets (the same atomic budget check a claim
 /// runs, reused read-only here). Any refusal is a conflict naming the gate;
-/// no row is written. A successful dispatch replaces any active one (the old
-/// row is kept as `cleared`, reason `replaced by a newer dispatch`).
+/// no dispatch row is written, and a cap or cooldown refusal is recorded
+/// in `automation_runs` instead of falling back to the claim pool. A
+/// successful dispatch replaces any active one (the old row is kept as
+/// `cleared`, reason `replaced by a newer dispatch`).
 pub async fn create_issue_dispatch(
     db: &SqlitePool,
     issue: &Issue,
@@ -3303,10 +3307,63 @@ pub async fn create_issue_dispatch(
         )));
     }
 
+    // Rate gate (BB-164): claim a dispatch_rate slot before creating the
+    // dispatch. Disabled falls through with no run id and no rows written.
+    let outcome = crate::automation::try_acquire(
+        db,
+        "dispatch_rate",
+        &format!("dispatch {} to {}", issue.key, agent_name),
+        Some(issue.id),
+    )
+    .await?;
+    let rate_run_id = match outcome.decision {
+        crate::automation::AcquireDecision::Disabled => None,
+        crate::automation::AcquireDecision::Allowed => outcome.run_id,
+        crate::automation::AcquireDecision::CapReached => {
+            return Err(AppError::Conflict(
+                "dispatch rate limit reached for today; no dispatch was created (see automation runs)"
+                    .to_string(),
+            ));
+        }
+        crate::automation::AcquireDecision::Cooldown => {
+            return Err(AppError::Conflict(
+                "dispatch rate cooldown is active; no dispatch was created (see automation runs)"
+                    .to_string(),
+            ));
+        }
+    };
+
+    let result = create_issue_dispatch_inner(db, issue, &agent_name, actor, note, limits).await;
+    if let Some(run_id) = rate_run_id {
+        let _ = crate::automation::finish_run(
+            db,
+            run_id,
+            result.is_ok(),
+            if result.is_ok() {
+                "dispatch created"
+            } else {
+                "dispatch refused after the rate slot was acquired"
+            },
+        )
+        .await;
+    }
+    result
+}
+
+/// The dispatch creation itself, after the known-name and rate gates: pause,
+/// already-claimed and budget checks run inside the write transaction.
+async fn create_issue_dispatch_inner(
+    db: &SqlitePool,
+    issue: &Issue,
+    agent_name: &str,
+    actor: &DispatchActor,
+    note: &str,
+    limits: &ClaimLimits,
+) -> AppResult<IssueDispatchRecord> {
     let mut tx = crate::db::begin_write(db).await?;
     let paused: Option<i64> =
         sqlx::query_scalar("SELECT paused FROM agent_sessions WHERE agent_name = ?1")
-            .bind(&agent_name)
+            .bind(agent_name)
             .fetch_optional(&mut *tx)
             .await?;
     if paused == Some(1) {
@@ -3326,7 +3383,7 @@ pub async fn create_issue_dispatch(
             "issue is already claimed by '{claimant}'; release the claim before dispatching it"
         )));
     }
-    ensure_claim_budget_conn(&mut tx, &agent_name, limits).await?;
+    ensure_claim_budget_conn(&mut tx, agent_name, limits).await?;
 
     let ts = now_rfc3339();
     sqlx::query(
@@ -3346,7 +3403,7 @@ pub async fn create_issue_dispatch(
          RETURNING id",
     )
     .bind(issue.id)
-    .bind(&agent_name)
+    .bind(agent_name)
     .bind(note.trim())
     .bind(actor.user_id)
     .bind(&actor.login)

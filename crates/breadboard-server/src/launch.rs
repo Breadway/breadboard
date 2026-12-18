@@ -207,15 +207,22 @@ fn validate(req: &AgentLaunchRequest) -> AppResult<ValidatedLaunch> {
     })
 }
 
-/// Record a failed attempt and package it for the handler.
+/// Record a failed attempt and package it for the handler. When the attempt
+/// holds a launch_rate run slot (BB-164), the slot is finished as failed;
+/// a rate refusal itself passes None because try_acquire already recorded
+/// the skipped_cap or skipped_cooldown row.
 async fn fail(
     app: &AppState,
     launch_id: i64,
     reason: &str,
     http_status: u16,
+    rate_run_id: Option<i64>,
 ) -> AppResult<LaunchOutcome> {
     let reason = bound_error(reason);
     let record = store::fail_agent_launch(&app.db, launch_id, &reason).await?;
+    if let Some(run_id) = rate_run_id {
+        let _ = crate::automation::finish_run(&app.db, run_id, false, &reason).await;
+    }
     tracing::warn!(
         launch_id,
         agent = %record.agent_name,
@@ -332,7 +339,34 @@ pub async fn launch_agent(
     req: &AgentLaunchRequest,
 ) -> AppResult<LaunchOutcome> {
     let want = validate(req)?;
-    let record = store::insert_agent_launch(
+
+    // Rate gate (BB-164): claim a launch_rate slot before recording the
+    // attempt. Disabled falls through with no run id and no rows written,
+    // exactly the pre-gate path. A cap or cooldown refusal is already
+    // recorded by the gate; the attempt itself is still recorded as a
+    // failed launch row (the same failure path every other refusal uses)
+    // and the runner is never called.
+    let outcome = crate::automation::try_acquire(
+        &app.db,
+        "launch_rate",
+        &format!("launch {} on {}", want.agent_name, want.machine),
+        None,
+    )
+    .await?;
+    let (rate_run_id, rate_refusal) = match outcome.decision {
+        crate::automation::AcquireDecision::Disabled => (None, None),
+        crate::automation::AcquireDecision::Allowed => (outcome.run_id, None),
+        crate::automation::AcquireDecision::CapReached => (
+            None,
+            Some("launch rate limit reached for today; launch refused and the runner was not called (see automation runs)"),
+        ),
+        crate::automation::AcquireDecision::Cooldown => (
+            None,
+            Some("launch rate cooldown is active; launch refused and the runner was not called (see automation runs)"),
+        ),
+    };
+
+    let record = match store::insert_agent_launch(
         &app.db,
         user_id,
         login,
@@ -344,8 +378,26 @@ pub async fn launch_agent(
         want.persistent,
         want.restart_policy.as_str(),
     )
-    .await?;
+    .await
+    {
+        Ok(record) => record,
+        Err(e) => {
+            if let Some(run_id) = rate_run_id {
+                let _ = crate::automation::finish_run(
+                    &app.db,
+                    run_id,
+                    false,
+                    "launch row could not be recorded",
+                )
+                .await;
+            }
+            return Err(e);
+        }
+    };
     let launch_id = record.launch_id;
+    if let Some(reason) = rate_refusal {
+        return fail(app, launch_id, reason, StatusCode::CONFLICT.as_u16(), None).await;
+    }
 
     // An older pending attempt for the same name wins: this one never calls
     // the runner, so two operators racing the same name start at most one
@@ -362,6 +414,7 @@ pub async fn launch_agent(
                     pending.launch_id, pending.machine
                 ),
                 StatusCode::CONFLICT.as_u16(),
+                rate_run_id,
             )
             .await;
         }
@@ -373,6 +426,7 @@ pub async fn launch_agent(
             launch_id,
             "agent name is already live on a session; not launched again",
             StatusCode::CONFLICT.as_u16(),
+            rate_run_id,
         )
         .await;
     }
@@ -383,11 +437,19 @@ pub async fn launch_agent(
             launch_id,
             &format!("machine {} is not configured on this server", want.machine),
             StatusCode::CONFLICT.as_u16(),
+            rate_run_id,
         )
         .await;
     };
     if let Some(blocker) = machine_blocker(machine) {
-        return fail(app, launch_id, &blocker, StatusCode::CONFLICT.as_u16()).await;
+        return fail(
+            app,
+            launch_id,
+            &blocker,
+            StatusCode::CONFLICT.as_u16(),
+            rate_run_id,
+        )
+        .await;
     }
     let secret = machine.secret().expect("machine_blocker proved a secret");
 
@@ -404,7 +466,14 @@ pub async fn launch_agent(
     let session_id = match call_runner(app, machine, &secret, &job).await {
         Ok(id) => id,
         Err(reason) => {
-            return fail(app, launch_id, &reason, StatusCode::BAD_GATEWAY.as_u16()).await;
+            return fail(
+                app,
+                launch_id,
+                &reason,
+                StatusCode::BAD_GATEWAY.as_u16(),
+                rate_run_id,
+            )
+            .await;
         }
     };
 
@@ -412,6 +481,9 @@ pub async fn launch_agent(
         .await?
     {
         true => {
+            if let Some(run_id) = rate_run_id {
+                let _ = crate::automation::finish_run(&app.db, run_id, true, "launched").await;
+            }
             let record = store::agent_launch_by_id(&app.db, launch_id).await?;
             tracing::info!(
                 launch_id,
@@ -430,6 +502,7 @@ pub async fn launch_agent(
                 launch_id,
                 "agent name was taken by a live session during launch",
                 StatusCode::CONFLICT.as_u16(),
+                rate_run_id,
             )
             .await
         }
@@ -439,7 +512,8 @@ pub async fn launch_agent(
 /// `POST /api/agents/launch`: create and launch an agent on a chosen machine.
 /// A launched attempt answers 200 with the record; a recorded failure answers
 /// 409 (refused before the runner call: unconfigured machine, live name,
-/// in-flight duplicate) or 502 (the runner call itself failed), always with
+/// in-flight duplicate, launch rate limit) or 502 (the runner call itself
+/// failed), always with
 /// `{ error, launch }` so the form shows the same reason the card records.
 pub async fn launch_handler(
     State(app): State<AppState>,

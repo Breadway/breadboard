@@ -898,6 +898,45 @@ export interface UsageSummary extends UsageTotals {
   over_threshold: boolean;
 }
 
+/** One automation trigger's effective settings (BB-164). Disabled by default;
+ *  max_runs_per_day 0 means no daily cap. */
+export interface AutomationSetting {
+  key: string;
+  label: string;
+  description: string;
+  enabled: boolean;
+  owner: string;
+  cooldown_mins: number;
+  max_runs_per_day: number;
+  runs_today: number;
+  last_run_at?: string | null;
+  updated_at: string;
+}
+
+export interface AutomationSettingsUpdate {
+  enabled: boolean;
+  owner: string;
+  cooldown_mins: number;
+  max_runs_per_day: number;
+}
+
+/** One automation run audit row: an acquired run, a failure, or a refusal. */
+export interface AutomationRunRecord {
+  id: number;
+  trigger_key: string;
+  status: "started" | "ran" | "failed" | "skipped_cap" | "skipped_cooldown";
+  detail?: string;
+  issue_id?: number | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AutomationAcquireResponse {
+  trigger_key: string;
+  decision: "allowed" | "disabled" | "cap_reached" | "cooldown";
+  run_id?: number | null;
+}
+
 export interface UsageSettings {
   /** Global spend warning threshold in USD. 0 disables warnings. */
   spend_warn_usd: number;
@@ -1611,6 +1650,30 @@ export class BreadboardClient {
     this.req<UsageSettings>("PUT", "/api/usage/settings", settings);
   importUsage = (path?: string) =>
     this.req<UsageImportReport>("POST", "/api/usage/import", path ? { path } : {});
+  /** Automation trigger settings (BB-164). Operator only. */
+  getAutomationSettings = () =>
+    this.req<AutomationSetting[]>("GET", "/api/automation/settings");
+  setAutomationSetting = (key: string, body: AutomationSettingsUpdate) =>
+    this.req<AutomationSetting>(
+      "PUT",
+      `/api/automation/settings/${encodeURIComponent(key)}`,
+      body,
+    );
+  getAutomationRuns = (limit = 50) =>
+    this.req<AutomationRunRecord[]>("GET", `/api/automation/runs?limit=${limit}`);
+  /** Claim one run slot. A configured-out trigger answers decision
+   *  "disabled" and writes nothing. */
+  acquireAutomationRun = (key: string, detail?: string) =>
+    this.req<AutomationAcquireResponse>(
+      "POST",
+      `/api/automation/${encodeURIComponent(key)}/acquire`,
+      { detail: detail ?? "" },
+    );
+  finishAutomationRun = (runId: number, success: boolean, detail?: string) =>
+    this.req<{ ok: boolean }>("POST", `/api/automation/runs/${runId}/finish`, {
+      success,
+      detail: detail ?? "",
+    });
   /** One agent's activity timeline, newest first. `before` is the cursor from
    *  the previous page (`next_before`). */
   agentEvents = (

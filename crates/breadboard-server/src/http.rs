@@ -158,6 +158,22 @@ pub fn router(state: AppState) -> Router {
             get(usage::get_settings).put(usage::put_settings),
         )
         .route("/usage/import", post(usage::import_now))
+        // Automation triggers (BB-164): settings are operator-only; acquire
+        // and finish are the scheduler-facing accounting surface.
+        .route("/automation/settings", get(crate::automation::settings_handler))
+        .route(
+            "/automation/settings/{key}",
+            put(crate::automation::update_setting_handler),
+        )
+        .route("/automation/runs", get(crate::automation::runs_handler))
+        .route(
+            "/automation/runs/{id}/finish",
+            post(crate::automation::finish_handler),
+        )
+        .route(
+            "/automation/{key}/acquire",
+            post(crate::automation::acquire_handler),
+        )
         .merge(crate::commits::routes())
         .merge(crate::agent_events::routes())
         .route(
