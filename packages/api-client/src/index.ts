@@ -1474,9 +1474,10 @@ export class BreadboardClient {
     this.req<AgentRosterEntry>("POST", `/api/agents/${encodeURIComponent(name)}/hide`);
   unhideAgent = (name: string) =>
     this.req<AgentRosterEntry>("POST", `/api/agents/${encodeURIComponent(name)}/unhide`);
-  renameAgent = (name: string, new_name: string) =>
+  renameAgent = (name: string, new_name: string, session_id?: string) =>
     this.req<AgentRosterEntry>("POST", `/api/agents/${encodeURIComponent(name)}/rename`, {
       new_name,
+      ...(session_id ? { session_id } : {}),
     });
   setAgentOrchestrator = (name: string, orchestrator: string | null) =>
     this.req<AgentRosterEntry>("POST", `/api/agents/${encodeURIComponent(name)}/orchestrator`, {

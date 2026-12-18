@@ -572,10 +572,14 @@ pub struct AgentRegistration {
     pub orchestrator_session_id: Option<String>,
 }
 
-/// `POST /api/agents/{name}/rename` body.
+/// `POST /api/agents/{name}/rename` body. `session_id` names the calling
+/// session: while the old name is held by a session, only that session may
+/// rename it (BB-187), so an omitted or mismatched id is refused.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentRename {
     pub new_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
 }
 
 /// `POST /api/agents/{name}/orchestrator` body. A registered agent name (or a
@@ -931,7 +935,10 @@ fn validate_window(
     if services.len() > 50 {
         return Err("a window may list at most 50 services".into());
     }
-    if services.iter().any(|s| s.trim().is_empty() || s.chars().count() > 120) {
+    if services
+        .iter()
+        .any(|s| s.trim().is_empty() || s.chars().count() > 120)
+    {
         return Err("each service name must be 1 to 120 characters".into());
     }
     for (name, value) in [
@@ -1181,11 +1188,7 @@ pub struct NewMaintenanceProposal {
     pub ask_body_md: Option<String>,
 }
 
-fn validate_ask_body(
-    summary: &str,
-    body_md: &str,
-    checklist: &[String],
-) -> Result<(), String> {
+fn validate_ask_body(summary: &str, body_md: &str, checklist: &[String]) -> Result<(), String> {
     if summary.chars().count() > 1000 {
         return Err("summary must be 1000 characters or fewer".into());
     }
