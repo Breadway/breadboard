@@ -3,9 +3,9 @@
 //!
 //! Product rules enforced here, not in the UI:
 //! - an agent creates, revises, comments on and withdraws its own ask,
-//! - only a human operator records a decision; any request that presents an
-//!   agent identity is refused, and `approvals.operators` can pin the allowed
-//!   logins,
+//! - only a human operator records a decision: the credential itself must be
+//!   a human principal (BB-258), a request that presents an agent identity
+//!   is refused, and `approvals.operators` can pin the allowed logins,
 //! - a decision is one-shot: only a pending ask can be decided,
 //! - request changes returns the same row to the owning agent; resubmitting
 //!   increments `revision` and puts it back in `pending`,
@@ -32,7 +32,7 @@ use serde::Deserialize;
 use sqlx::{QueryBuilder, Sqlite, SqlitePool};
 
 use crate::artifacts::{self, UploadInput};
-use crate::auth::AuthUser;
+use crate::auth::{AuthContext, AuthUser};
 use crate::error::{AppError, AppResult};
 use crate::{store, AppState};
 
@@ -193,7 +193,17 @@ pub fn is_operator(app: &AppState, user: &User) -> bool {
         .any(|login| login.trim().eq_ignore_ascii_case(&user.login))
 }
 
-fn require_operator(app: &AppState, user: &User, agent_name: Option<&str>) -> AppResult<()> {
+/// Gate an operator-only action on the credential, not the request body
+/// (BB-258). Three independent refusals, in order: a presented agent identity
+/// is refused (kept from the body-only check this replaces), a non-human
+/// principal is refused no matter what the body presents or omits, and a
+/// human outside the `approvals.operators` allowlist is refused when that
+/// list is set.
+fn require_operator(
+    app: &AppState,
+    auth: &AuthContext,
+    agent_name: Option<&str>,
+) -> AppResult<()> {
     if agent_name
         .map(str::trim)
         .filter(|name| !name.is_empty())
@@ -203,7 +213,8 @@ fn require_operator(app: &AppState, user: &User, agent_name: Option<&str>) -> Ap
             "approval decisions are operator-only; an agent cannot decide its own ask",
         ));
     }
-    if !is_operator(app, user) {
+    auth.require_human()?;
+    if !is_operator(app, &auth.user) {
         return Err(AppError::forbidden_msg(
             "only a configured operator can decide approval asks",
         ));
@@ -1752,12 +1763,13 @@ pub async fn withdraw_ask(
 /// the first write.
 pub async fn decide(
     app: &AppState,
-    user: &User,
+    auth: &AuthContext,
     id: i64,
     input: &ApprovalDecisionInput,
 ) -> AppResult<ApprovalAsk> {
+    let user = &auth.user;
     input.validate().map_err(AppError::bad_request)?;
-    require_operator(app, user, input.agent_name.as_deref())?;
+    require_operator(app, auth, input.agent_name.as_deref())?;
     expire_due(app).await?;
     let current = get_ask(app, id, None, None).await?;
     if current.status != ApprovalStatus::Pending {
@@ -1809,7 +1821,8 @@ pub async fn decide(
     let updated = sqlx::query(
         "UPDATE approval_asks SET
             status = ?2, decided_by = ?3, decided_by_login = ?4, decided_at = ?5,
-            decision_note_md = ?6, updated_at = ?5
+            decision_note_md = ?6, updated_at = ?5,
+            decided_by_token_id = ?7, decided_by_principal = ?8
           WHERE id = ?1 AND status = 'pending'",
     )
     .bind(id)
@@ -1818,6 +1831,8 @@ pub async fn decide(
     .bind(&user.login)
     .bind(&now)
     .bind(note.as_deref())
+    .bind(auth.token_id)
+    .bind(auth.principal.as_str())
     .execute(&mut *tx)
     .await?;
     if updated.rows_affected() == 0 {
@@ -1852,6 +1867,12 @@ pub async fn decide(
     let mut meta = BTreeMap::new();
     meta.insert("decision".into(), input.decision.as_str().into());
     meta.insert("revision".into(), current.revision.to_string());
+    // Attribute the decision to the credential that recorded it (BB-258):
+    // the principal kind always, and the token row id for bearer credentials.
+    meta.insert("principal_kind".into(), auth.principal.as_str().into());
+    if let Some(token_id) = auth.token_id {
+        meta.insert("decided_by_token_id".into(), token_id.to_string());
+    }
     if let Some(window) = &patched_window {
         meta.insert("window_id".into(), window.id.to_string());
         meta.insert("window_starts_at".into(), window.starts_at.to_rfc3339());
@@ -2026,11 +2047,12 @@ pub async fn list_freezes(db: &SqlitePool, query: &FreezeQuery) -> AppResult<Vec
 
 pub async fn create_freeze(
     app: &AppState,
-    user: &User,
+    auth: &AuthContext,
     new: &NewFreezePeriod,
 ) -> AppResult<FreezePeriod> {
+    let user = &auth.user;
     new.validate().map_err(AppError::bad_request)?;
-    require_operator(app, user, None)?;
+    require_operator(app, auth, None)?;
     let project_id = match new
         .project
         .as_deref()
@@ -2042,8 +2064,8 @@ pub async fn create_freeze(
     };
     let id: i64 = sqlx::query_scalar(
         "INSERT INTO maintenance_freezes (project_id, label, starts_at, ends_at, created_by,
-             created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6) RETURNING id",
+             created_at, created_by_token_id, created_by_principal)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) RETURNING id",
     )
     .bind(project_id)
     .bind(new.label.trim())
@@ -2051,6 +2073,8 @@ pub async fn create_freeze(
     .bind(new.ends_at.to_rfc3339())
     .bind(user.id)
     .bind(now_rfc3339())
+    .bind(auth.token_id)
+    .bind(auth.principal.as_str())
     .fetch_one(&app.db)
     .await?;
     let row: FreezeRow = sqlx::query_as(
@@ -2190,11 +2214,11 @@ pub async fn comment(
 
 pub async fn decide_handler(
     State(app): State<AppState>,
-    user: AuthUser,
+    auth: AuthContext,
     Path(id): Path<i64>,
     Json(body): Json<ApprovalDecisionInput>,
 ) -> AppResult<Json<ApprovalAsk>> {
-    Ok(Json(decide(&app, &user.0, id, &body).await?))
+    Ok(Json(decide(&app, &auth, id, &body).await?))
 }
 
 pub async fn withdraw_handler(
@@ -2252,10 +2276,10 @@ pub async fn list_freezes_handler(
 
 pub async fn create_freeze_handler(
     State(app): State<AppState>,
-    user: AuthUser,
+    auth: AuthContext,
     Json(body): Json<NewFreezePeriod>,
 ) -> AppResult<(StatusCode, Json<FreezePeriod>)> {
-    let freeze = create_freeze(&app, &user.0, &body).await?;
+    let freeze = create_freeze(&app, &auth, &body).await?;
     Ok((StatusCode::CREATED, Json(freeze)))
 }
 

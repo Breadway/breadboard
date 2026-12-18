@@ -3916,7 +3916,7 @@ fn empty_roster_entry(name: &str) -> AgentRosterEntry {
     }
 }
 
-fn validate_agent_name(name: &str) -> AppResult<()> {
+pub(crate) fn validate_agent_name(name: &str) -> AppResult<()> {
     if name.is_empty() {
         return Err(AppError::bad_request("agent_name must not be empty"));
     }

@@ -178,8 +178,11 @@ pub async fn approve(
     }
 
     let token = random_token();
+    // The device flow is the human signing in for their own CLI, so the
+    // minted credential is an explicit human principal (BB-258). Agent
+    // credentials are minted separately per agent identity.
     sqlx::query(
-        "INSERT INTO api_tokens (user_id, name, token_hash, created_at) VALUES (?1, 'cli', ?2, ?3)",
+        "INSERT INTO api_tokens (user_id, name, token_hash, created_at, principal_kind) VALUES (?1, 'cli', ?2, ?3, 'human')",
     )
     .bind(user.0.id)
     .bind(sha256_hex(&token))

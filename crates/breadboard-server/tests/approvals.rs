@@ -110,7 +110,7 @@ async fn install_second_user(app: &tu::TestApp, login: &str, token: &str) -> Str
     .await
     .unwrap();
     sqlx::query(
-        "INSERT INTO api_tokens (user_id, name, token_hash, created_at) VALUES (?1, 'test', ?2, ?3)",
+        "INSERT INTO api_tokens (user_id, name, token_hash, created_at, principal_kind) VALUES (?1, 'test', ?2, ?3, 'human')",
     )
     .bind(id)
     .bind(sha256_hex(token))
@@ -262,6 +262,205 @@ async fn decisions_refuse_agents_and_non_operators() {
         .await
         .unwrap();
     assert_eq!(refused.status(), 401);
+}
+
+/// Install an agent-principal token for an existing user (BB-258).
+async fn install_agent_token(app: &tu::TestApp, login: &str, token: &str, agent: &str) -> String {
+    let id: i64 = sqlx::query_scalar("SELECT id FROM users WHERE login = ?1")
+        .bind(login)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO api_tokens (user_id, name, token_hash, created_at, principal_kind, principal_agent_name)
+         VALUES (?1, 'agent-test', ?2, ?3, 'agent', ?4)",
+    )
+    .bind(id)
+    .bind(sha256_hex(token))
+    .bind(Utc::now().to_rfc3339())
+    .bind(agent)
+    .execute(&app.db)
+    .await
+    .unwrap();
+    format!("Bearer {token}")
+}
+
+#[tokio::test]
+async fn agent_credential_cannot_decide_even_when_identity_is_omitted() {
+    // BB-258: the proven bypass was omitting agent_name from the decision
+    // body while holding the operator token. The principal now lives on the
+    // credential, so omission changes nothing for an agent credential.
+    let app = tu::spawn().await;
+    let f = fixture(&app).await;
+    let c = reqwest::Client::new();
+    let ask = create_ask(&c, &f, ask_body(&f, "Needs a human, not a token trick")).await;
+    let id = ask["id"].as_i64().unwrap();
+    let agent_auth =
+        install_agent_token(&app, "tester", "agent-token-bb258", &f.agent).await;
+
+    // Omitted identity: still refused, now because of the credential itself.
+    let refused = c
+        .post(format!("{}/api/approvals/{id}/decision", f.base))
+        .header("authorization", &agent_auth)
+        .json(&json!({ "decision": "approve" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), 403);
+    let text = refused.text().await.unwrap();
+    assert!(
+        text.contains("agent credentials are refused"),
+        "omitted-identity refusal names the credential: {text}"
+    );
+
+    // Presented identity: refused as before.
+    let refused = c
+        .post(format!("{}/api/approvals/{id}/decision", f.base))
+        .header("authorization", &agent_auth)
+        .json(&json!({ "decision": "approve", "agent_name": f.agent }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), 403);
+
+    // A freeze is operator-only too, and the agent credential cannot create one.
+    let refused = c
+        .post(format!("{}/api/maintenance/freezes", f.base))
+        .header("authorization", &agent_auth)
+        .json(&json!({
+            "label": "agent made freeze",
+            "starts_at": (Utc::now() + Duration::days(1)).to_rfc3339(),
+            "ends_at": (Utc::now() + Duration::days(2)).to_rfc3339()
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), 403);
+
+    // The ask is untouched, and the agent credential still works as an agent:
+    // it can open its own ask.
+    let still: Value = c
+        .get(format!("{}/api/approvals/{id}", f.base))
+        .header("authorization", &f.auth)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(still["status"], "pending");
+    let own = c
+        .post(format!("{}/api/approvals", f.base))
+        .header("authorization", &agent_auth)
+        .json(&ask_body(&f, "Opened with the agent credential"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(own.status(), 201);
+
+    // The human credential decides, and the audit row records the credential.
+    let decided = decide(&c, &f, id, json!({ "decision": "approve" })).await;
+    assert_eq!(decided.status(), 200);
+    let row: (Option<String>, Option<i64>) = sqlx::query_as(
+        "SELECT decided_by_principal, decided_by_token_id FROM approval_asks WHERE id = ?1",
+    )
+    .bind(id)
+    .fetch_one(&app.db)
+    .await
+    .unwrap();
+    assert_eq!(row.0.as_deref(), Some("human"));
+    assert!(row.1.is_some(), "bearer decision records its token id");
+    let events: Vec<Value> = c
+        .get(format!("{}/api/approvals/{id}/events", f.base))
+        .header("authorization", &f.auth)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let decision_event = events
+        .iter()
+        .find(|e| e["kind"] == "approved")
+        .expect("decision event recorded");
+    assert_eq!(decision_event["meta"]["principal_kind"], "human");
+    assert!(decision_event["meta"]["decided_by_token_id"].is_string());
+}
+
+#[tokio::test]
+async fn only_a_human_operator_mints_agent_credentials() {
+    let app = tu::spawn_with_config(|cfg| cfg.approvals.operators = vec!["tester".into()]).await;
+    let f = fixture(&app).await;
+    let c = reqwest::Client::new();
+
+    // The configured human operator mints a credential for the agent identity.
+    let minted: Value = c
+        .post(format!("{}/api/auth/agent-tokens", f.base))
+        .header("authorization", &f.auth)
+        .json(&json!({ "agent_name": f.agent }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(minted["principal_kind"], "agent");
+    assert_eq!(minted["agent_name"], f.agent);
+    let minted_auth = format!("Bearer {}", minted["token"].as_str().unwrap());
+
+    // The minted credential reports its principal and cannot decide.
+    let me: Value = c
+        .get(format!("{}/api/me", f.base))
+        .header("authorization", &minted_auth)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(me["principal_kind"], "agent");
+    let me_human: Value = c
+        .get(format!("{}/api/me", f.base))
+        .header("authorization", &f.auth)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(me_human["principal_kind"], "human");
+
+    let ask = create_ask(&c, &f, ask_body(&f, "Minted credential check")).await;
+    let id = ask["id"].as_i64().unwrap();
+    let refused = c
+        .post(format!("{}/api/approvals/{id}/decision", f.base))
+        .header("authorization", &minted_auth)
+        .json(&json!({ "decision": "approve" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), 403);
+
+    // An agent credential cannot mint further credentials.
+    let refused = c
+        .post(format!("{}/api/auth/agent-tokens", f.base))
+        .header("authorization", &minted_auth)
+        .json(&json!({ "agent_name": "another agent" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), 403);
+
+    // A human outside the operator allowlist cannot mint either.
+    let auditor = install_second_user(&app, "auditor9", "auditor9-token-abcdef").await;
+    let refused = c
+        .post(format!("{}/api/auth/agent-tokens", f.base))
+        .header("authorization", &auditor)
+        .json(&json!({ "agent_name": f.agent }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), 403);
 }
 
 #[tokio::test]

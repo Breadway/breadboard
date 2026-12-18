@@ -67,6 +67,64 @@ pub fn dev_login_enabled() -> bool {
 // Extractor
 // ---------------------------------------------------------------------------
 
+/// Which kind of principal a credential speaks for (BB-258).
+///
+/// The kind lives on the credential, never on the request body: session
+/// cookies are human by construction, device-flow tokens are minted human,
+/// and tokens minted for one agent identity are agent credentials that can
+/// never satisfy a human decision path. An unrecognized stored kind fails
+/// closed and authenticates as nobody.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrincipalKind {
+    Human,
+    Agent,
+}
+
+impl PrincipalKind {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "human" => Some(Self::Human),
+            "agent" => Some(Self::Agent),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Human => "human",
+            Self::Agent => "agent",
+        }
+    }
+
+    pub fn is_human(&self) -> bool {
+        matches!(self, Self::Human)
+    }
+}
+
+/// An authenticated request with its credential principal. `token_id` is the
+/// `api_tokens` row for bearer credentials and None for a web session, so an
+/// operator action can be attributed to the exact credential that made it.
+#[derive(Debug, Clone)]
+pub struct AuthContext {
+    pub user: User,
+    pub principal: PrincipalKind,
+    pub token_id: Option<i64>,
+}
+
+impl AuthContext {
+    /// Refuse unless this credential is a human principal. Agent credentials
+    /// fail here no matter what identity the request body presents or omits.
+    pub fn require_human(&self) -> AppResult<()> {
+        if self.principal.is_human() {
+            Ok(())
+        } else {
+            Err(AppError::forbidden_msg(
+                "operator-only actions require a human credential; agent credentials are refused",
+            ))
+        }
+    }
+}
+
 /// An authenticated request. Rejects with 401 if there is no valid session
 /// cookie or bearer token.
 pub struct AuthUser(pub User);
@@ -84,32 +142,55 @@ where
     }
 }
 
-/// Resolve a bearer token or session cookie to a user. Shared by the extractor
-/// and the owner-only route guard so both enforce the same credentials.
-pub async fn authenticate(app: &AppState, headers: &HeaderMap) -> AppResult<User> {
-    // 1. Bearer token (CLI/TUI).
+impl<S> FromRequestParts<S> for AuthContext
+where
+    AppState: FromRef<S>,
+    S: Send + Sync,
+{
+    type Rejection = AppError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        let app = AppState::from_ref(state);
+        authenticate_context(&app, &parts.headers).await
+    }
+}
+
+/// Resolve a bearer token or session cookie to its authenticated context.
+/// Shared by the extractors and the owner-only route guard so both enforce
+/// the same credentials.
+pub async fn authenticate_context(app: &AppState, headers: &HeaderMap) -> AppResult<AuthContext> {
+    // 1. Bearer token (CLI/TUI, MCP). The principal kind stored on the token
+    // row is authoritative; a kind this build does not recognize fails closed.
     if let Some(value) = headers.get(header::AUTHORIZATION) {
         if let Some(token) = value.to_str().ok().and_then(|v| v.strip_prefix("Bearer ")) {
             let hash = sha256_hex(token.trim());
-            let user_id: Option<i64> =
-                sqlx::query_scalar("SELECT user_id FROM api_tokens WHERE token_hash = ?1")
-                    .bind(&hash)
-                    .fetch_optional(&app.db)
-                    .await?;
-            if let Some(uid) = user_id {
+            let row: Option<(i64, i64, String)> = sqlx::query_as(
+                "SELECT id, user_id, principal_kind FROM api_tokens WHERE token_hash = ?1",
+            )
+            .bind(&hash)
+            .fetch_optional(&app.db)
+            .await?;
+            if let Some((token_id, uid, kind)) = row {
+                let Some(principal) = PrincipalKind::parse(&kind) else {
+                    return Err(AppError::Unauthorized);
+                };
                 sqlx::query("UPDATE api_tokens SET last_used = ?2 WHERE token_hash = ?1")
                     .bind(&hash)
                     .bind(Utc::now().to_rfc3339())
                     .execute(&app.db)
                     .await
                     .ok();
-                return store::get_user(&app.db, uid).await;
+                return Ok(AuthContext {
+                    user: store::get_user(&app.db, uid).await?,
+                    principal,
+                    token_id: Some(token_id),
+                });
             }
             return Err(AppError::Unauthorized);
         }
     }
 
-    // 2. Session cookie (web).
+    // 2. Session cookie (web). Interactive sign-in is a human principal.
     let jar = CookieJar::from_headers(headers);
     if let Some(cookie) = jar.get(SESSION_COOKIE) {
         let hash = sha256_hex(cookie.value());
@@ -123,7 +204,11 @@ pub async fn authenticate(app: &AppState, headers: &HeaderMap) -> AppResult<User
                 .map(|e| e > Utc::now())
                 .unwrap_or(false);
             if live {
-                return store::get_user(&app.db, uid).await;
+                return Ok(AuthContext {
+                    user: store::get_user(&app.db, uid).await?,
+                    principal: PrincipalKind::Human,
+                    token_id: None,
+                });
             }
             sqlx::query("DELETE FROM sessions WHERE token_hash = ?1")
                 .bind(&hash)
@@ -134,6 +219,12 @@ pub async fn authenticate(app: &AppState, headers: &HeaderMap) -> AppResult<User
     }
 
     Err(AppError::Unauthorized)
+}
+
+/// Resolve a bearer token or session cookie to a user. Shared by the extractor
+/// and the owner-only route guard so both enforce the same credentials.
+pub async fn authenticate(app: &AppState, headers: &HeaderMap) -> AppResult<User> {
+    Ok(authenticate_context(app, headers).await?.user)
 }
 
 /// The instance owner is the oldest account. Agents, chat, usage and operator
@@ -436,13 +527,62 @@ pub struct Me {
     #[serde(flatten)]
     user: User,
     is_owner: bool,
+    principal_kind: &'static str,
 }
 
-pub async fn me(State(app): State<AppState>, user: AuthUser) -> AppResult<Json<Me>> {
+pub async fn me(State(app): State<AppState>, auth: AuthContext) -> AppResult<Json<Me>> {
     Ok(Json(Me {
-        is_owner: is_instance_owner(&app, user.0.id).await?,
-        user: user.0,
+        is_owner: is_instance_owner(&app, auth.user.id).await?,
+        principal_kind: auth.principal.as_str(),
+        user: auth.user,
     }))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct MintAgentToken {
+    pub agent_name: String,
+}
+
+/// Mint an agent credential for one agent identity (BB-258). Only a human
+/// operator may mint: an agent credential can never mint further credentials,
+/// and a human outside `approvals.operators` (when that list is set) is
+/// refused like any other operator-only action. The plaintext token is
+/// returned once; only its hash is stored. Use it as `BREADBOARD_TOKEN` for
+/// the MCP server so the agent acts as an agent principal that approval
+/// decisions refuse, instead of holding the operator's own token.
+pub async fn mint_agent_token(
+    State(app): State<AppState>,
+    auth: AuthContext,
+    Json(body): Json<MintAgentToken>,
+) -> AppResult<(StatusCode, Json<serde_json::Value>)> {
+    auth.require_human()?;
+    if !crate::approvals::is_operator(&app, &auth.user) {
+        return Err(AppError::forbidden_msg(
+            "only a configured operator can mint agent credentials",
+        ));
+    }
+    let agent_name = crate::names::normalize(&body.agent_name);
+    store::validate_agent_name(&agent_name)?;
+    let token = random_token();
+    sqlx::query(
+        "INSERT INTO api_tokens (user_id, name, token_hash, created_at, principal_kind, principal_agent_name)
+         VALUES (?1, ?2, ?3, ?4, 'agent', ?5)",
+    )
+    .bind(auth.user.id)
+    .bind(format!("agent:{agent_name}"))
+    .bind(sha256_hex(&token))
+    .bind(Utc::now().to_rfc3339())
+    .bind(&agent_name)
+    .execute(&app.db)
+    .await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({
+            "token": token,
+            "agent_name": agent_name,
+            "principal_kind": PrincipalKind::Agent.as_str(),
+        })),
+    ))
 }
 
 // ---------------------------------------------------------------------------
