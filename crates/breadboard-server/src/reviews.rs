@@ -19,7 +19,7 @@ use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use sqlx::SqlitePool;
 
-use crate::auth::AuthUser;
+use crate::auth::{AuthContext, AuthUser};
 use crate::error::{AppError, AppResult};
 use crate::{access, notify, store, AppState};
 
@@ -710,13 +710,29 @@ pub async fn list_reviews(
 
 pub async fn update_review_request(
     State(app): State<AppState>,
-    user: AuthUser,
+    user: AuthContext,
     Path(id): Path<i64>,
     Json(patch): Json<ReviewRequestPatch>,
 ) -> AppResult<Json<ReviewRequestRecord>> {
     patch.validate().map_err(AppError::bad_request)?;
-    let request = update_state(&app.db, id, &patch, &user.0).await?;
-    notify_outcome(&app, &request, &user.0).await;
+    // A presented name asserts an agent identity (BB-277) and must match the
+    // token binding. When the reviewer on the request is an agent, acting on
+    // it also requires presenting that reviewer name: qualifying through the
+    // shared user account alone would let one agent credential record
+    // another agent's outcome. A human reviewer asserts no agent identity,
+    // so the user account checks in `update_state` remain the whole rule
+    // there, including for pre-0037 tokens that default to the agent
+    // principal but act as that human reviewer.
+    user.enforce_presented_agent_name(patch.agent_name.as_deref())?;
+    if user.is_agent() {
+        let current = get(&app.db, id).await?;
+        if current.reviewer_kind == ReviewerKind::Agent {
+            user.require_presented_agent_name(patch.agent_name.as_deref())?;
+            user.enforce_agent_name(&current.reviewer)?;
+        }
+    }
+    let request = update_state(&app.db, id, &patch, &user.user).await?;
+    notify_outcome(&app, &request, &user.user).await;
     publish(&app, &request, false);
     Ok(Json(request))
 }

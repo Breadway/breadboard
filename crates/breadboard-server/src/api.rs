@@ -13,7 +13,7 @@ use axum::Json;
 use breadboard_core::{BoardEvent, Comment, Cycle, Epic, Issue, Project, SyncSource};
 use serde::{Deserialize, Serialize};
 
-use crate::auth::{self, AuthUser};
+use crate::auth::{self, AuthContext, AuthUser};
 use crate::dto::{
     CyclePatch, EpicPatch, IssueFilter, IssuePatch, MoveProject, NewCycle, NewEpic, NewIssue,
     NewProject, ProjectPatch,
@@ -1198,20 +1198,25 @@ pub struct ChatQuery {
     pub limit: Option<i64>,
 }
 
-/// Resolve who is speaking: an owned agent, or the signed-in human.
+/// Resolve who is speaking: an owned agent, or the signed-in human. The
+/// speaking identity is an assertion (BB-277): an agent credential must
+/// present its bound name here, so it cannot post as the human account holder
+/// by omitting `agent_name`, nor as another agent by presenting its name.
 async fn chat_author(
     app: &AppState,
-    user: &AuthUser,
+    auth: &AuthContext,
     agent_name: Option<&str>,
     session_id: Option<&str>,
 ) -> AppResult<(String, String, breadboard_core::ChatAuthorKind)> {
+    auth.require_presented_agent_name(agent_name)?;
+    let user = &auth.user;
     match agent_name.map(str::trim).filter(|s| !s.is_empty()) {
         Some(name) => {
             // Unknown names auto-register so a fresh session is listed from
             // its first write. A live name held by a different session is a
             // 409 here too, so chat cannot merge two sessions into one author.
-            store::ensure_agent_writable(&app.db, user.0.id, name, session_id).await?;
-            if !store::user_has_agent(&app.db, user.0.id, name).await? {
+            store::ensure_agent_writable(&app.db, user.id, name, session_id).await?;
+            if !store::user_has_agent(&app.db, user.id, name).await? {
                 return Err(crate::error::AppError::forbidden());
             }
             Ok((
@@ -1221,20 +1226,20 @@ async fn chat_author(
             ))
         }
         None => Ok((
-            store::human_member(&user.0.login),
-            user.0.login.clone(),
+            store::human_member(&user.login),
+            user.login.clone(),
             breadboard_core::ChatAuthorKind::Human,
         )),
     }
 }
 
-async fn chat_peer(app: &AppState, user: &AuthUser, with: &str) -> AppResult<String> {
+async fn chat_peer(app: &AppState, user: &breadboard_core::User, with: &str) -> AppResult<String> {
     let with = with.trim();
     if with.is_empty() {
         return Err(crate::error::AppError::bad_request("recipient is required"));
     }
     if let Some(peer_id) = store::find_user_by_login(&app.db, with).await? {
-        if peer_id == user.0.id {
+        if peer_id == user.id {
             return Err(crate::error::AppError::bad_request(
                 "cannot open a DM with yourself",
             ));
@@ -1242,8 +1247,8 @@ async fn chat_peer(app: &AppState, user: &AuthUser, with: &str) -> AppResult<Str
         let peer = store::get_user(&app.db, peer_id).await?;
         return Ok(store::human_member(&peer.login));
     }
-    if !auth::is_instance_owner(app, user.0.id).await?
-        && !store::user_has_agent(&app.db, user.0.id, with).await?
+    if !auth::is_instance_owner(app, user.id).await?
+        && !store::user_has_agent(&app.db, user.id, with).await?
     {
         return Err(crate::error::AppError::forbidden());
     }
@@ -1256,19 +1261,19 @@ fn agent_key(name: &str) -> String {
 
 async fn require_chat_room_access(
     app: &AppState,
-    user: &AuthUser,
+    user: &breadboard_core::User,
     room: &breadboard_core::ChatRoom,
 ) -> AppResult<()> {
-    if auth::is_instance_owner(app, user.0.id).await? {
+    if auth::is_instance_owner(app, user.id).await? {
         return Ok(());
     }
     if room.kind != breadboard_core::ChatRoomKind::Dm {
         return Err(crate::error::AppError::forbidden());
     }
-    if !store::chat_is_member(&app.db, room.id, &store::human_member(&user.0.login)).await? {
+    if !store::chat_is_member(&app.db, room.id, &store::human_member(&user.login)).await? {
         return Err(crate::error::AppError::forbidden());
     }
-    let owned: std::collections::HashSet<String> = store::owned_agent_names(&app.db, user.0.id)
+    let owned: std::collections::HashSet<String> = store::owned_agent_names(&app.db, user.id)
         .await?
         .into_iter()
         .map(|name| agent_key(&name))
@@ -1312,23 +1317,29 @@ pub struct PushQuery {
 
 async fn chat_member_for(
     app: &AppState,
-    user: &AuthUser,
+    auth: &AuthContext,
     agent_name: Option<&str>,
 ) -> AppResult<(String, i64)> {
+    // A presented push identity must match the token binding (BB-277).
+    // Omitting it resolves to the human member for reads; the write callers
+    // (ack and subscribe) additionally require presentation, so an agent
+    // credential cannot ack or subscribe as the human by omitting the name.
+    auth.enforce_presented_agent_name(agent_name)?;
+    let user = &auth.user;
     match agent_name.map(str::trim).filter(|s| !s.is_empty()) {
         Some(name) => {
-            if !store::user_has_agent(&app.db, user.0.id, name).await? {
+            if !store::user_has_agent(&app.db, user.id, name).await? {
                 return Err(crate::error::AppError::forbidden());
             }
-            Ok((store::agent_member(name), user.0.id))
+            Ok((store::agent_member(name), user.id))
         }
-        None => Ok((store::human_member(&user.0.login), user.0.id)),
+        None => Ok((store::human_member(&user.login), user.id)),
     }
 }
 
 pub async fn list_chat_pushes(
     State(app): State<AppState>,
-    user: AuthUser,
+    user: AuthContext,
     Query(q): Query<PushQuery>,
 ) -> AppResult<Json<Vec<breadboard_core::ChatPush>>> {
     let (member, _) = chat_member_for(&app, &user, q.agent.as_deref()).await?;
@@ -1345,9 +1356,10 @@ pub async fn list_chat_pushes(
 
 pub async fn ack_chat_pushes(
     State(app): State<AppState>,
-    user: AuthUser,
+    user: AuthContext,
     Json(body): Json<breadboard_core::dto::AckChatPushes>,
 ) -> AppResult<StatusCode> {
+    user.require_presented_agent_name(body.agent_name.as_deref())?;
     let (member, _) = chat_member_for(&app, &user, body.agent_name.as_deref()).await?;
     store::ack_chat_pushes(&app.db, &member, body.up_to).await?;
     Ok(StatusCode::NO_CONTENT)
@@ -1355,47 +1367,53 @@ pub async fn ack_chat_pushes(
 
 pub async fn get_chat_push_subs(
     State(app): State<AppState>,
-    user: AuthUser,
+    user: AuthContext,
     Query(q): Query<PushQuery>,
 ) -> AppResult<Json<Vec<i64>>> {
     let (member, _) = chat_member_for(&app, &user, q.agent.as_deref()).await?;
     Ok(Json(
-        store::chat_push_subs(&app.db, user.0.id, &member).await?,
+        store::chat_push_subs(&app.db, user.user.id, &member).await?,
     ))
 }
 
 pub async fn set_chat_push_sub(
     State(app): State<AppState>,
-    user: AuthUser,
+    user: AuthContext,
     Json(body): Json<breadboard_core::dto::ChatPushSub>,
 ) -> AppResult<StatusCode> {
+    user.require_presented_agent_name(body.agent_name.as_deref())?;
     let (member, _) = chat_member_for(&app, &user, body.agent_name.as_deref()).await?;
     let room = resolve_chat_room(&app, Some(&body.room)).await?;
-    require_chat_room_access(&app, &user, &room).await?;
+    require_chat_room_access(&app, &user.user, &room).await?;
     if room.kind == breadboard_core::ChatRoomKind::Dm {
         return Err(crate::error::AppError::bad_request(
             "DMs always push; subscriptions are for shared rooms",
         ));
     }
-    store::set_chat_push_sub(&app.db, user.0.id, &member, room.id, body.enabled).await?;
+    store::set_chat_push_sub(&app.db, user.user.id, &member, room.id, body.enabled).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 pub async fn list_chat_rooms(
     State(app): State<AppState>,
-    user: AuthUser,
+    auth: AuthContext,
     Query(q): Query<ChatQuery>,
 ) -> AppResult<Json<Vec<breadboard_core::ChatRoom>>> {
-    let owner = auth::is_instance_owner(&app, user.0.id).await?;
+    // The room list is filtered by the presented identity, so a mismatched
+    // presentation is refused (BB-277). Omitting it keeps the account view
+    // with its existing ownership filtering, as before.
+    auth.enforce_presented_agent_name(q.agent.as_deref())?;
+    let user = &auth.user;
+    let owner = auth::is_instance_owner(&app, user.id).await?;
     let (viewer, reader) = match q.agent.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(name) => {
-            if !store::user_has_agent(&app.db, user.0.id, name).await? {
+            if !store::user_has_agent(&app.db, user.id, name).await? {
                 return Err(crate::error::AppError::forbidden());
             }
             let member = store::agent_member(name);
             (Some(member.clone()), Some(member))
         }
         None => {
-            let human = store::human_member(&user.0.login);
+            let human = store::human_member(&user.login);
             // The owner keeps the old admin view of every DM. Everyone else
             // only sees DMs they are a member of.
             (if owner { None } else { Some(human.clone()) }, Some(human))
@@ -1403,7 +1421,7 @@ pub async fn list_chat_rooms(
     };
     let mut rooms = store::chat_rooms(&app.db, viewer.as_deref(), reader.as_deref()).await?;
     if !owner {
-        let owned: std::collections::HashSet<String> = store::owned_agent_names(&app.db, user.0.id)
+        let owned: std::collections::HashSet<String> = store::owned_agent_names(&app.db, user.id)
             .await?
             .into_iter()
             .map(|name| agent_key(&name))
@@ -1517,14 +1535,19 @@ pub async fn delete_chat_room(
 
 pub async fn chat_messages(
     State(app): State<AppState>,
-    user: AuthUser,
+    auth: AuthContext,
     Path(id): Path<i64>,
     Query(q): Query<ChatQuery>,
 ) -> AppResult<Json<Vec<breadboard_core::ChatMessage>>> {
+    // The read receipt below is recorded under the presented identity, so a
+    // mismatched presentation is refused (BB-277), not just on sends.
+    // Omitting the name keeps the account reader identity, as before.
+    auth.enforce_presented_agent_name(q.agent.as_deref())?;
+    let user = &auth.user;
     let room = store::get_chat_room(&app.db, id).await?;
-    require_chat_room_access(&app, &user, &room).await?;
+    require_chat_room_access(&app, user, &room).await?;
     if let Some(name) = q.agent.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        if !store::user_has_agent(&app.db, user.0.id, name).await? {
+        if !store::user_has_agent(&app.db, user.id, name).await? {
             return Err(crate::error::AppError::forbidden());
         }
         if room.kind == breadboard_core::ChatRoomKind::Dm
@@ -1535,7 +1558,7 @@ pub async fn chat_messages(
     }
     let reader = match q.agent.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(name) => store::agent_member(name),
-        None => store::human_member(&user.0.login),
+        None => store::human_member(&user.login),
     };
     let messages = store::chat_messages(
         &app.db,
@@ -1601,17 +1624,22 @@ fn record_chat_read(app: &AppState, room_id: i64, reader: &str, message_id: i64)
 
 pub async fn delete_chat_message(
     State(app): State<AppState>,
-    user: AuthUser,
+    auth: AuthContext,
     Path(id): Path<i64>,
     Query(q): Query<ChatQuery>,
 ) -> AppResult<StatusCode> {
+    // Deleting acts under the presented identity (BB-277): an agent
+    // credential must present its bound name, so it cannot delete through
+    // the human fallback below or under another agent's name.
+    auth.require_presented_agent_name(q.agent.as_deref())?;
+    let user = &auth.user;
     let message = store::get_chat_message(&app.db, id)
         .await?
         .ok_or(crate::error::AppError::NotFound)?;
 
     let actor = match q.agent.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(name) => {
-            if !store::user_has_agent(&app.db, user.0.id, name).await? {
+            if !store::user_has_agent(&app.db, user.id, name).await? {
                 return Err(crate::error::AppError::forbidden());
             }
             let member = store::agent_member(name);
@@ -1621,8 +1649,8 @@ pub async fn delete_chat_message(
             member
         }
         None => {
-            let human = store::human_member(&user.0.login);
-            if !auth::is_instance_owner(&app, user.0.id).await?
+            let human = store::human_member(&user.login);
+            if !auth::is_instance_owner(&app, user.id).await?
                 && message.author_member != human
             {
                 return Err(crate::error::AppError::forbidden());
@@ -1673,7 +1701,7 @@ pub async fn compact_chat_room(
 
 pub async fn open_dm(
     State(app): State<AppState>,
-    user: AuthUser,
+    user: AuthContext,
     Json(body): Json<breadboard_core::dto::OpenDm>,
 ) -> AppResult<Json<breadboard_core::ChatRoom>> {
     let (author, _, _) = chat_author(
@@ -1683,7 +1711,7 @@ pub async fn open_dm(
         body.session_id.as_deref(),
     )
     .await?;
-    let peer = chat_peer(&app, &user, &body.with).await?;
+    let peer = chat_peer(&app, &user.user, &body.with).await?;
     if peer == author {
         return Err(crate::error::AppError::bad_request(
             "cannot open a DM with yourself",
@@ -1887,7 +1915,7 @@ pub async fn get_chat_upload(
 }
 pub async fn post_chat_message(
     State(app): State<AppState>,
-    user: AuthUser,
+    user: AuthContext,
     Json(body): Json<breadboard_core::dto::NewChatMessage>,
 ) -> AppResult<(StatusCode, Json<breadboard_core::ChatMessage>)> {
     let text = body.body.trim();
@@ -1908,7 +1936,7 @@ pub async fn post_chat_message(
     .await?;
 
     let room = if let Some(to) = body.to.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        let peer = chat_peer(&app, &user, to).await?;
+        let peer = chat_peer(&app, &user.user, to).await?;
         if peer == author {
             return Err(crate::error::AppError::bad_request("cannot DM yourself"));
         }
@@ -1917,7 +1945,7 @@ pub async fn post_chat_message(
         resolve_chat_room(&app, body.room.as_deref()).await?
     };
 
-    require_chat_room_access(&app, &user, &room).await?;
+    require_chat_room_access(&app, &user.user, &room).await?;
     if kind == breadboard_core::ChatAuthorKind::Agent
         && room.kind == breadboard_core::ChatRoomKind::Dm
         && !store::chat_is_member(&app.db, room.id, &author).await?
@@ -1933,7 +1961,7 @@ pub async fn post_chat_message(
         kind,
         text,
         &body.uploads,
-        user.0.id,
+        user.user.id,
     )
     .await?;
     if let Err(e) = store::create_chat_pushes(&app.db, &room, &message, &author).await {
@@ -1954,7 +1982,7 @@ pub async fn post_chat_message(
 }
 pub async fn set_agent_message(
     State(app): State<AppState>,
-    user: AuthUser,
+    user: AuthContext,
     Json(body): Json<breadboard_core::dto::AgentMessage>,
 ) -> AppResult<Json<serde_json::Value>> {
     let agent_name = body.agent_name.trim();
@@ -1963,10 +1991,11 @@ pub async fn set_agent_message(
             "agent_name is required",
         ));
     }
-    store::ensure_agent_writable(&app.db, user.0.id, agent_name, None).await?;
+    user.enforce_agent_name(agent_name)?;
+    store::ensure_agent_writable(&app.db, user.user.id, agent_name, None).await?;
     let message = breadboard_core::dto::normalize_agent_message(&body.message)
         .map_err(crate::error::AppError::BadRequest)?;
-    store::set_agent_message(&app.db, user.0.id, agent_name, message.as_deref()).await?;
+    store::set_agent_message(&app.db, user.user.id, agent_name, message.as_deref()).await?;
     Ok(Json(serde_json::json!({
         "agent_name": agent_name.to_lowercase(),
         "message": message,
@@ -1990,11 +2019,11 @@ pub async fn list_agents(
 /// title, while an omitted or empty one never clears it.
 async fn require_agent_owner(
     app: &AppState,
-    user: &AuthUser,
+    user: &breadboard_core::User,
     name: &str,
 ) -> AppResult<()> {
-    if auth::is_instance_owner(app, user.0.id).await?
-        || store::user_has_agent(&app.db, user.0.id, name).await?
+    if auth::is_instance_owner(app, user.id).await?
+        || store::user_has_agent(&app.db, user.id, name).await?
     {
         Ok(())
     } else {
@@ -2004,11 +2033,17 @@ async fn require_agent_owner(
 
 pub async fn register_agent(
     State(app): State<AppState>,
-    user: AuthUser,
+    user: AuthContext,
     Json(body): Json<breadboard_core::dto::AgentRegister>,
 ) -> AppResult<Json<breadboard_core::dto::AgentRegistration>> {
+    // Registration under an explicit name asserts that identity (BB-277), so
+    // a bound agent credential must present its bound name. Nameless
+    // registration asks the server to pick a fresh name and stays available
+    // to human credentials and to legacy credentials with no bound name;
+    // presenting any name still requires a matching binding.
+    user.require_presented_agent_name(body.agent_name.as_deref())?;
     Ok(Json(
-        store::register_agent(&app.db, user.0.id, &body, &app.config.claim_limits()).await?,
+        store::register_agent(&app.db, user.user.id, &body, &app.config.claim_limits()).await?,
     ))
 }
 
@@ -2035,14 +2070,15 @@ pub async fn agent_roster(
 /// create a roster entry.
 pub async fn kill_agent(
     State(app): State<AppState>,
-    user: AuthUser,
+    user: AuthContext,
     Path(name): Path<String>,
 ) -> AppResult<Json<breadboard_core::dto::AgentRemoval>> {
-    require_agent_owner(&app, &user, &name).await?;
-    let removal = store::remove_agent(&app.db, user.0.id, &name).await?;
+    user.enforce_agent_name(&name)?;
+    require_agent_owner(&app, &user.user, &name).await?;
+    let removal = store::remove_agent(&app.db, user.user.id, &name).await?;
     let event = BoardEvent::AgentRemoved {
         agent: removal.agent_name.clone(),
-        removed_by: Some(user.0.id),
+        removed_by: Some(user.user.id),
         claims_released: removal.claims_released,
     };
     app.bus.publish(event.clone());
@@ -2054,16 +2090,17 @@ pub async fn kill_agent(
 /// suppress chat pushes until resumed.
 pub async fn pause_agent(
     State(app): State<AppState>,
-    user: AuthUser,
+    user: AuthContext,
     Path(name): Path<String>,
 ) -> AppResult<Json<breadboard_core::dto::AgentRosterEntry>> {
-    require_agent_owner(&app, &user, &name).await?;
+    user.enforce_agent_name(&name)?;
+    require_agent_owner(&app, &user.user, &name).await?;
     let (entry, changed) =
-        store::pause_agent(&app.db, user.0.id, &name, &app.config.claim_limits()).await?;
+        store::pause_agent(&app.db, user.user.id, &name, &app.config.claim_limits()).await?;
     if changed {
         let event = BoardEvent::AgentPaused {
             agent: entry.agent_name.clone(),
-            paused_by: Some(user.0.id),
+            paused_by: Some(user.user.id),
         };
         app.bus.publish(event.clone());
         notify::emit_bread(&app, &event);
@@ -2074,15 +2111,16 @@ pub async fn pause_agent(
 /// Resume a paused agent. Idempotent.
 pub async fn resume_agent(
     State(app): State<AppState>,
-    user: AuthUser,
+    user: AuthContext,
     Path(name): Path<String>,
 ) -> AppResult<Json<breadboard_core::dto::AgentRosterEntry>> {
-    require_agent_owner(&app, &user, &name).await?;
+    user.enforce_agent_name(&name)?;
+    require_agent_owner(&app, &user.user, &name).await?;
     let (entry, changed) = store::resume_agent(&app.db, &name, &app.config.claim_limits()).await?;
     if changed {
         let event = BoardEvent::AgentResumed {
             agent: entry.agent_name.clone(),
-            resumed_by: Some(user.0.id),
+            resumed_by: Some(user.user.id),
         };
         app.bus.publish(event.clone());
         notify::emit_bread(&app, &event);
@@ -2094,38 +2132,41 @@ pub async fn resume_agent(
 /// Claims, chat and heartbeats keep working; kill is still explicit.
 pub async fn pin_agent(
     State(app): State<AppState>,
-    user: AuthUser,
+    user: AuthContext,
     Path(name): Path<String>,
 ) -> AppResult<Json<breadboard_core::dto::AgentRosterEntry>> {
+    user.enforce_agent_name(&name)?;
     let (entry, _changed) =
-        store::pin_agent(&app.db, user.0.id, &name, &app.config.claim_limits()).await?;
+        store::pin_agent(&app.db, user.user.id, &name, &app.config.claim_limits()).await?;
     Ok(Json(entry))
 }
 
 /// Unpin an agent so the next maintenance pass may remove it once it is idle.
 pub async fn unpin_agent(
     State(app): State<AppState>,
-    user: AuthUser,
+    user: AuthContext,
     Path(name): Path<String>,
 ) -> AppResult<Json<breadboard_core::dto::AgentRosterEntry>> {
+    user.enforce_agent_name(&name)?;
     let (entry, _changed) =
-        store::unpin_agent(&app.db, user.0.id, &name, &app.config.claim_limits()).await?;
+        store::unpin_agent(&app.db, user.user.id, &name, &app.config.claim_limits()).await?;
     Ok(Json(entry))
 }
 
 /// Hide an agent from the default Agents view. Claims and chat identity stay.
 pub async fn hide_agent(
     State(app): State<AppState>,
-    user: AuthUser,
+    user: AuthContext,
     Path(name): Path<String>,
 ) -> AppResult<Json<breadboard_core::dto::AgentRosterEntry>> {
-    require_agent_owner(&app, &user, &name).await?;
+    user.enforce_agent_name(&name)?;
+    require_agent_owner(&app, &user.user, &name).await?;
     let (entry, changed) =
-        store::hide_agent(&app.db, user.0.id, &name, &app.config.claim_limits()).await?;
+        store::hide_agent(&app.db, user.user.id, &name, &app.config.claim_limits()).await?;
     if changed {
         let event = BoardEvent::AgentHidden {
             agent: entry.agent_name.clone(),
-            hidden_by: Some(user.0.id),
+            hidden_by: Some(user.user.id),
         };
         app.bus.publish(event.clone());
         notify::emit_bread(&app, &event);
@@ -2135,16 +2176,17 @@ pub async fn hide_agent(
 
 pub async fn unhide_agent(
     State(app): State<AppState>,
-    user: AuthUser,
+    user: AuthContext,
     Path(name): Path<String>,
 ) -> AppResult<Json<breadboard_core::dto::AgentRosterEntry>> {
-    require_agent_owner(&app, &user, &name).await?;
+    user.enforce_agent_name(&name)?;
+    require_agent_owner(&app, &user.user, &name).await?;
     let (entry, changed) = store::unhide_agent(&app.db, &name, &app.config.claim_limits()).await?;
     let entry = entry.ok_or(crate::error::AppError::NotFound)?;
     if changed {
         let event = BoardEvent::AgentUnhidden {
             agent: entry.agent_name.clone(),
-            unhidden_by: Some(user.0.id),
+            unhidden_by: Some(user.user.id),
         };
         app.bus.publish(event.clone());
         notify::emit_bread(&app, &event);
@@ -2157,15 +2199,19 @@ pub async fn unhide_agent(
 /// session than the caller's is refused (BB-187).
 pub async fn rename_agent(
     State(app): State<AppState>,
-    user: AuthUser,
+    user: AuthContext,
     Path(name): Path<String>,
     Json(body): Json<breadboard_core::dto::AgentRename>,
 ) -> AppResult<Json<breadboard_core::dto::AgentRosterEntry>> {
-    require_agent_owner(&app, &user, &name).await?;
+    // The path name is the identity being renamed (BB-277). The bound name
+    // on the token follows the rename in the store transaction, so the same
+    // credential keeps proving the renamed identity afterwards.
+    user.enforce_agent_name(&name)?;
+    require_agent_owner(&app, &user.user, &name).await?;
     Ok(Json(
         store::rename_agent(
             &app.db,
-            user.0.id,
+            user.user.id,
             &name,
             &body.new_name,
             body.session_id.as_deref(),
@@ -2180,14 +2226,18 @@ pub async fn rename_agent(
 /// unknown target is refused; a hidden agent is never unhidden by this call.
 pub async fn set_agent_orchestrator(
     State(app): State<AppState>,
-    user: AuthUser,
+    user: AuthContext,
     Path(name): Path<String>,
     Json(body): Json<breadboard_core::dto::AgentOrchestratorUpdate>,
 ) -> AppResult<Json<breadboard_core::dto::AgentRosterEntry>> {
-    require_agent_owner(&app, &user, &name).await?;
+    // Only the path name asserts identity here. The body orchestrator is a
+    // target attribute (which agent is this one's parent), not a claim to
+    // be that parent, so it is not held to the caller's binding.
+    user.enforce_agent_name(&name)?;
+    require_agent_owner(&app, &user.user, &name).await?;
     let (entry, previous) = store::set_agent_orchestrator(
         &app.db,
-        user.0.id,
+        user.user.id,
         &name,
         body.orchestrator.as_deref(),
         &app.config.claim_limits(),
@@ -2197,7 +2247,7 @@ pub async fn set_agent_orchestrator(
         agent: entry.agent_name.clone(),
         previous,
         orchestrator: entry.orchestrator.clone(),
-        changed_by: Some(user.0.id),
+        changed_by: Some(user.user.id),
     };
     app.bus.publish(event.clone());
     notify::emit_bread(&app, &event);
@@ -2259,11 +2309,14 @@ pub async fn agent_status(
 /// soft reservation: it never blocks another agent and never moves the card.
 pub async fn claim_issue(
     State(app): State<AppState>,
-    user: AuthUser,
+    user: AuthContext,
     Path(key): Path<String>,
     Json(body): Json<breadboard_core::dto::ClaimUpsert>,
 ) -> AppResult<(StatusCode, Json<breadboard_core::AgentClaim>)> {
-    let issue = access::require_issue_edit(&app.db, user.0.id, &key).await?;
+    // Claiming asserts the claimant identity (BB-277): an agent credential
+    // may claim only under the name its token was minted for.
+    user.require_presented_agent_name(Some(&body.agent_name))?;
+    let issue = access::require_issue_edit(&app.db, user.user.id, &key).await?;
     if issue.issue_type == breadboard_core::IssueType::Pr {
         return Err(crate::error::AppError::bad_request(
             "cannot claim a PR card",
@@ -2274,7 +2327,7 @@ pub async fn claim_issue(
     // listed.
     store::ensure_agent_can_claim(
         &app.db,
-        user.0.id,
+        user.user.id,
         &body.agent_name,
         body.session_id.as_deref(),
     )
@@ -2283,7 +2336,7 @@ pub async fn claim_issue(
     let claim = store::insert_claim(
         &app.db,
         &issue,
-        user.0.id,
+        user.user.id,
         &body,
         &app.config.claim_limits(),
     )
@@ -2294,7 +2347,7 @@ pub async fn claim_issue(
         "agent_claim",
         None,
         Some(&format!("{} ({})", claim.agent_name, claim.mode.as_str())),
-        Some(user.0.id),
+        Some(user.user.id),
     )
     .await;
     if let Err(e) = audit {
@@ -2318,7 +2371,7 @@ pub async fn claim_issue(
                 None
             },
             assignee_id: if issue.assignee_id.is_none() {
-                Some(Some(user.0.id))
+                Some(Some(user.user.id))
             } else {
                 None
             },
@@ -2330,7 +2383,7 @@ pub async fn claim_issue(
                 &app.db,
                 &key,
                 &patch,
-                Some(user.0.id),
+                Some(user.user.id),
                 SyncSource::Breadboard,
             )
             .await?;
@@ -2429,12 +2482,17 @@ pub struct ClaimQuery {
 /// comments the PR link on the issue so it syncs to Forgejo.
 pub async fn heartbeat_claim(
     State(app): State<AppState>,
-    user: AuthUser,
+    user: AuthContext,
     Path(key): Path<String>,
     Query(q): Query<ClaimQuery>,
     Json(body): Json<breadboard_core::dto::ClaimUpdate>,
 ) -> AppResult<Json<breadboard_core::AgentClaim>> {
-    let issue = access::require_issue_read(&app.db, user.0.id, &key).await?;
+    // Both selectors assert identity (BB-277): the query agent picks which
+    // claim is touched and a body agent_name may rename it. The resolved
+    // claim name is checked again below, after resolution.
+    user.enforce_presented_agent_name(q.agent.as_deref())?;
+    user.enforce_presented_agent_name(body.agent_name.as_deref())?;
+    let issue = access::require_issue_read(&app.db, user.user.id, &key).await?;
     if let Some(Some(url)) = &body.pr_url {
         if !breadboard_core::dto::is_safe_http_url(url) {
             return Err(crate::error::AppError::bad_request(
@@ -2446,18 +2504,19 @@ pub async fn heartbeat_claim(
     let existing = resolve_own_claim(
         &app,
         issue.id,
-        user.0.id,
+        user.user.id,
         q.agent.as_deref(),
         q.mode,
         session,
     )
     .await?;
+    user.enforce_agent_name(&existing.agent_name)?;
     // Heartbeats and renames stay allowed while paused so existing claims keep
     // their owner. Gate the target name too when this update renames the
     // claim.
     store::ensure_agent_writable(
         &app.db,
-        user.0.id,
+        user.user.id,
         &existing.agent_name,
         session.or(existing.session_id.as_deref()),
     )
@@ -2472,7 +2531,7 @@ pub async fn heartbeat_claim(
         if !name.trim().eq_ignore_ascii_case(&existing.agent_name) {
             store::ensure_agent_writable(
                 &app.db,
-                user.0.id,
+                user.user.id,
                 name,
                 session.or(existing.session_id.as_deref()),
             )
@@ -2498,7 +2557,7 @@ pub async fn heartbeat_claim(
             "agent_state",
             Some(existing.state.as_str()),
             Some(claim.state.as_str()),
-            Some(user.0.id),
+            Some(user.user.id),
         )
         .await;
     }
@@ -2510,7 +2569,7 @@ pub async fn heartbeat_claim(
             "agent_pr",
             existing.pr_url.as_deref(),
             Some(&url),
-            Some(user.0.id),
+            Some(user.user.id),
         )
         .await;
         // Comment once per URL so the PR link reaches the Forgejo thread
@@ -2524,7 +2583,7 @@ pub async fn heartbeat_claim(
             if let Ok(comment) = store::create_comment(
                 &app.db,
                 issue.id,
-                Some(user.0.id),
+                Some(user.user.id),
                 &format!("Pull request: {url}"),
             )
             .await
@@ -2569,17 +2628,21 @@ pub struct ReleaseQuery {
 /// caller passes `no_note=true` explicitly.
 pub async fn release_claim(
     State(app): State<AppState>,
-    user: AuthUser,
+    user: AuthContext,
     Path(key): Path<String>,
     Query(q): Query<ReleaseQuery>,
 ) -> AppResult<StatusCode> {
+    user.enforce_presented_agent_name(q.agent.as_deref())?;
     let issue = store::get_issue_by_key(&app.db, &key).await?;
     let claim =
-        resolve_own_claim(&app, issue.id, user.0.id, q.agent.as_deref(), q.mode, None).await?;
+        resolve_own_claim(&app, issue.id, user.user.id, q.agent.as_deref(), q.mode, None).await?;
+    // Resolution without a presented selector can pick another agent's claim
+    // of the same user; the resolved name must still be the bound one.
+    user.enforce_agent_name(&claim.agent_name)?;
     let claim = store::release_claim_with_handoff(
         &app.db,
         claim.id,
-        Some(user.0.id),
+        Some(user.user.id),
         q.note.as_deref(),
         q.no_note.unwrap_or(false),
     )
@@ -2590,7 +2653,7 @@ pub async fn release_claim(
         "agent_release",
         Some(&format!("{} ({})", claim.agent_name, claim.mode.as_str())),
         q.note.as_deref(),
-        Some(user.0.id),
+        Some(user.user.id),
     )
     .await;
     app.bus.publish(BoardEvent::AgentReleased {
@@ -2613,20 +2676,21 @@ pub async fn release_claim(
 /// work.
 pub async fn release_claim_by_id(
     State(app): State<AppState>,
-    user: AuthUser,
+    user: AuthContext,
     Path(id): Path<i64>,
     Query(q): Query<ReleaseQuery>,
 ) -> AppResult<StatusCode> {
     let claim = store::get_claim_by_id(&app.db, id)
         .await?
         .ok_or(crate::error::AppError::NotFound)?;
-    if claim.claimed_by != user.0.id {
+    if claim.claimed_by != user.user.id {
         return Err(crate::error::AppError::forbidden());
     }
+    user.enforce_agent_name(&claim.agent_name)?;
     let claim = store::release_claim_with_handoff(
         &app.db,
         id,
-        Some(user.0.id),
+        Some(user.user.id),
         q.note.as_deref(),
         q.no_note.unwrap_or(false),
     )
@@ -2637,7 +2701,7 @@ pub async fn release_claim_by_id(
         "agent_release",
         Some(&format!("{} ({})", claim.agent_name, claim.mode.as_str())),
         q.note.as_deref(),
-        Some(user.0.id),
+        Some(user.user.id),
     )
     .await;
     app.bus.publish(BoardEvent::AgentReleased {

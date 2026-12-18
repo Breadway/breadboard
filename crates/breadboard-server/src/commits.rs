@@ -24,7 +24,7 @@ use sqlx::{FromRow, SqlitePool};
 
 use breadboard_core::{BoardEvent, CommitAttribution, CommitLookup, CommitMatch, ModelSource};
 
-use crate::auth::AuthUser;
+use crate::auth::{AuthContext, AuthUser};
 use crate::error::{AppError, AppResult};
 use crate::{store, usage, AppState};
 
@@ -433,7 +433,7 @@ fn merge_model(existing: Option<&ResolvedModel>, next: &ResolvedModel) -> Resolv
 
 async fn record(
     State(app): State<AppState>,
-    user: AuthUser,
+    user: AuthContext,
     Json(body): Json<NewCommit>,
 ) -> AppResult<(StatusCode, Json<CommitAttribution>)> {
     let repo = normalize_repo(&body.repo)?;
@@ -443,12 +443,15 @@ async fn record(
     let issue = resolve_issue(&app.db, &body.issue).await?;
     let (agent_name, session_id) = resolve_identity(
         &app.db,
-        user.0.id,
+        user.user.id,
         issue.id,
         body.agent_name.as_deref(),
         body.session_id.as_deref(),
     )
     .await?;
+    // Attribution is only trustworthy for a bound agent (BB-277): the
+    // resolved name, however it was derived, must be the token's identity.
+    user.enforce_agent_name(&agent_name)?;
     let (orchestrator, orchestrator_session_id) =
         resolve_orchestrator(&app.db, &agent_name).await?;
     let resolved = resolve_model(
@@ -531,7 +534,7 @@ async fn record(
     .bind(&patch_id)
     .bind(&tree_sha)
     .bind(&note)
-    .bind(user.0.id)
+    .bind(user.user.id)
     .bind(&ts)
     .execute(&mut *tx)
     .await?;
@@ -548,7 +551,7 @@ async fn record(
     )
     .bind(issue.id)
     .bind(&summary)
-    .bind(user.0.id)
+    .bind(user.user.id)
     .bind(&ts)
     .execute(&mut *tx)
     .await?;

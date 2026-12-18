@@ -5364,6 +5364,30 @@ pub async fn rename_agent(
     // Chat membership is keyed by the agent name too. Move it in the same
     // transaction so a renamed agent keeps its DMs, read cursors and pushes.
     move_chat_identity_in_tx(&mut tx, &old, &new).await?;
+    // Agent credentials minted for the old name follow the rename (BB-277),
+    // in the same transaction as the claims and profile above. Without this
+    // the bound identity on the token would name an agent that no longer
+    // exists and every bound write by the renamed agent would fail. Only
+    // tokens of the renaming user move: another user's credential minted for
+    // a same-named identity is a different binding and stays untouched. The
+    // display name follows the `agent:{name}` mint format.
+    sqlx::query(
+        "UPDATE api_tokens
+            SET principal_agent_name = ?2,
+                name = CASE
+                    WHEN name = 'agent:' || principal_agent_name
+                    THEN 'agent:' || ?2
+                    ELSE name
+                END
+          WHERE user_id = ?3
+            AND principal_kind = 'agent'
+            AND replace(lower(principal_agent_name), ' ', '-') = ?1",
+    )
+    .bind(old.replace(' ', "-"))
+    .bind(&new)
+    .bind(user_id)
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
 
     roster_entry(db, &new, limits)

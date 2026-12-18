@@ -2092,21 +2092,24 @@ pub async fn create_freeze(
 
 pub async fn list(
     State(app): State<AppState>,
-    user: AuthUser,
+    user: AuthContext,
     Query(query): Query<ApprovalQuery>,
 ) -> AppResult<Json<Vec<ApprovalAsk>>> {
+    // A presented agent view must match the token binding (BB-277).
+    // Omitting it keeps the operator view for human credentials, as before.
+    user.enforce_presented_agent_name(query.agent.as_deref())?;
     let agent_view = query
         .agent
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let viewer = if agent_view.is_some() { None } else { Some(user.0.id) };
+    let viewer = if agent_view.is_some() { None } else { Some(user.user.id) };
     // A list is a read: filter by a known agent only when the caller owns it.
     // Unknown names are allowed as a filter and simply match nothing, so a GET
     // never registers or claims an identity as a side effect.
     if let Some(agent) = agent_view {
         if let Some(owner) = agent_owner(&app.db, agent).await? {
-            if owner != user.0.id {
+            if owner != user.user.id {
                 return Err(AppError::forbidden_msg(
                     "agent_name does not belong to this user",
                 ));
@@ -2140,17 +2143,20 @@ async fn agent_owner(db: &SqlitePool, agent_name: &str) -> AppResult<Option<i64>
 
 pub async fn counts_handler(
     State(app): State<AppState>,
-    user: AuthUser,
+    user: AuthContext,
 ) -> AppResult<Json<ApprovalCounts>> {
-    Ok(Json(counts(&app, Some(user.0.id)).await?))
+    Ok(Json(counts(&app, Some(user.user.id)).await?))
 }
 
 pub async fn get(
     State(app): State<AppState>,
-    user: AuthUser,
+    user: AuthContext,
     Path(id): Path<i64>,
     Query(query): Query<ApprovalQuery>,
 ) -> AppResult<Json<ApprovalAsk>> {
+    // Opening an ask marks a read cursor under the presented identity, so
+    // the same assertion rule as the other agent writes applies (BB-277).
+    user.require_presented_agent_name(query.agent.as_deref())?;
     let agent_view = query
         .agent
         .as_deref()
@@ -2158,18 +2164,18 @@ pub async fn get(
         .filter(|s| !s.is_empty());
     if let Some(agent) = agent_view {
         if let Some(owner) = agent_owner(&app.db, agent).await? {
-            if owner != user.0.id {
+            if owner != user.user.id {
                 return Err(AppError::forbidden_msg(
                     "agent_name does not belong to this user",
                 ));
             }
         }
     }
-    let viewer = if agent_view.is_some() { None } else { Some(user.0.id) };
+    let viewer = if agent_view.is_some() { None } else { Some(user.user.id) };
     let ask = get_ask(&app, id, viewer, agent_view).await?;
     match agent_view {
         Some(agent) => mark_agent_read(&app.db, id, agent).await?,
-        None => mark_read(&app.db, id, user.0.id).await?,
+        None => mark_read(&app.db, id, user.user.id).await?,
     }
     Ok(Json(ask))
 }
@@ -2186,29 +2192,34 @@ pub async fn audit(
 
 pub async fn create(
     State(app): State<AppState>,
-    user: AuthUser,
+    user: AuthContext,
     Json(body): Json<NewApprovalAsk>,
 ) -> AppResult<(StatusCode, Json<ApprovalAsk>)> {
-    let ask = create_ask(&app, &user.0, &body).await?;
+    user.require_presented_agent_name(Some(&body.agent_name))?;
+    let ask = create_ask(&app, &user.user, &body).await?;
     Ok((StatusCode::CREATED, Json(ask)))
 }
 
 pub async fn revise(
     State(app): State<AppState>,
-    user: AuthUser,
+    user: AuthContext,
     Path(id): Path<i64>,
     Json(body): Json<ApprovalRevision>,
 ) -> AppResult<Json<ApprovalAsk>> {
-    Ok(Json(revise_ask(&app, &user.0, id, &body).await?))
+    user.require_presented_agent_name(Some(&body.agent_name))?;
+    Ok(Json(revise_ask(&app, &user.user, id, &body).await?))
 }
 
 pub async fn comment(
     State(app): State<AppState>,
-    user: AuthUser,
+    user: AuthContext,
     Path(id): Path<i64>,
     Json(body): Json<ApprovalComment>,
 ) -> AppResult<(StatusCode, Json<ApprovalAsk>)> {
-    let ask = comment_on_ask(&app, &user.0, id, &body).await?;
+    // A comment with no agent_name posts as the human (see comment_on_ask),
+    // so an agent credential must present its bound name here (BB-277).
+    user.require_presented_agent_name(body.agent_name.as_deref())?;
+    let ask = comment_on_ask(&app, &user.user, id, &body).await?;
     Ok((StatusCode::CREATED, Json(ask)))
 }
 
@@ -2223,11 +2234,12 @@ pub async fn decide_handler(
 
 pub async fn withdraw_handler(
     State(app): State<AppState>,
-    user: AuthUser,
+    user: AuthContext,
     Path(id): Path<i64>,
     Json(body): Json<ApprovalWithdrawal>,
 ) -> AppResult<Json<ApprovalAsk>> {
-    Ok(Json(withdraw_ask(&app, &user.0, id, &body).await?))
+    user.require_presented_agent_name(Some(&body.agent_name))?;
+    Ok(Json(withdraw_ask(&app, &user.user, id, &body).await?))
 }
 
 #[derive(Deserialize)]
@@ -2241,14 +2253,15 @@ pub struct WindowUpdate {
 
 pub async fn update_window_handler(
     State(app): State<AppState>,
-    user: AuthUser,
+    user: AuthContext,
     Path(id): Path<i64>,
     Json(body): Json<WindowUpdate>,
 ) -> AppResult<Json<MaintenanceWindow>> {
+    user.require_presented_agent_name(Some(&body.agent_name))?;
     Ok(Json(
         update_window(
             &app,
-            &user.0,
+            &user.user,
             id,
             &body.agent_name,
             body.session_id.as_deref(),
