@@ -716,3 +716,123 @@ async fn launch_rate_gate_refuses_at_cap_and_cooldown_defaults_write_nothing() {
         "cooldown refusal recorded: {statuses:?}"
     );
 }
+
+#[tokio::test]
+async fn store_error_after_acquire_finishes_the_launch_slot() {
+    // Regression (BB-285): a store error returned after the launch_rate slot
+    // was acquired stranded the slot in `started`, silently consuming cap
+    // forever. Renaming the column `agent_name_is_live` reads makes that
+    // exact step fail after acquire and after the launch row insert, with
+    // no other part of the attempt touched.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed = listener.local_addr().unwrap();
+    drop(listener);
+    std::env::set_var("BREADBOARD_TEST_LAUNCH_SECRET_AUTO", "launch-secret-auto");
+    let url = format!("http://{closed}");
+    let app = tu::spawn_with_config(move |cfg| {
+        cfg.launch.machines = vec![breadboard_server::config::LaunchMachineConfig {
+            name: "hermes-test".to_string(),
+            url,
+            secret_env: "BREADBOARD_TEST_LAUNCH_SECRET_AUTO".to_string(),
+        }];
+    })
+    .await;
+    let c = reqwest::Client::new();
+    let (status, _) = put_setting(
+        &c,
+        &app,
+        "launch_rate",
+        json!({ "enabled": true, "owner": "", "cooldown_mins": 0, "max_runs_per_day": 0 }),
+    )
+    .await;
+    assert_eq!(status, 200);
+
+    sqlx::query("ALTER TABLE agent_sessions RENAME COLUMN last_seen TO last_seen_gone")
+        .execute(&app.db)
+        .await
+        .unwrap();
+
+    let res = c
+        .post(format!("{}/api/agents/launch", base(&app)))
+        .header("authorization", auth(&app))
+        .json(&json!({
+            "agent_name": "crumb-stranded",
+            "machine": "hermes-test",
+            "area": "wiring test",
+            "model": "test-model-1",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 500, "store error surfaces as a failure");
+
+    let statuses = run_statuses(&app, "launch_rate").await;
+    assert_eq!(
+        statuses,
+        vec!["failed".to_string()],
+        "the acquired slot reached a terminal state instead of stranding in started"
+    );
+}
+
+#[tokio::test]
+async fn stale_started_slots_are_reaped_on_acquire_and_terminal_rows_stay_terminal() {
+    // Backstop for a slot stranded by a process death (BB-285): the next
+    // acquire for the same trigger reaps started rows older than a day to
+    // failed. Finishing is terminal-only, so a late finish cannot rewrite
+    // the reaped row or a row that already ran.
+    let app = tu::spawn().await;
+    let c = reqwest::Client::new();
+    let (status, _) = put_setting(
+        &c,
+        &app,
+        "launch_rate",
+        json!({ "enabled": true, "owner": "", "cooldown_mins": 0, "max_runs_per_day": 0 }),
+    )
+    .await;
+    assert_eq!(status, 200);
+
+    let stale_ts = (Utc::now() - Duration::days(2)).to_rfc3339();
+    let stale_id: i64 = sqlx::query_scalar(
+        "INSERT INTO automation_runs (trigger_key, status, detail, issue_id, created_at, updated_at)
+         VALUES ('launch_rate', 'started', 'launch stranded by a crash', NULL, ?1, ?1) RETURNING id",
+    )
+    .bind(&stale_ts)
+    .fetch_one(&app.db)
+    .await
+    .unwrap();
+
+    let (status, acquired) = acquire(&c, &app, "launch_rate").await;
+    assert_eq!(status, 200, "acquire after reaping: {acquired}");
+    let fresh_id = acquired["run_id"].as_i64().unwrap();
+
+    let (stale_status, stale_detail): (String, String) =
+        sqlx::query_as("SELECT status, detail FROM automation_runs WHERE id = ?1")
+            .bind(stale_id)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+    assert_eq!(stale_status, "failed", "stale started slot reaped to failed");
+    assert!(
+        stale_detail.contains("reaped"),
+        "reaped detail says so: {stale_detail}"
+    );
+
+    assert_eq!(
+        finish(&c, &app, stale_id).await,
+        404,
+        "a late finish cannot rewrite a terminal row"
+    );
+    assert_eq!(finish(&c, &app, fresh_id).await, 200, "first finish closes the fresh slot");
+    assert_eq!(
+        finish(&c, &app, fresh_id).await,
+        404,
+        "a second finish is refused instead of rewriting ran"
+    );
+    let fresh_status: String =
+        sqlx::query_scalar("SELECT status FROM automation_runs WHERE id = ?1")
+            .bind(fresh_id)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+    assert_eq!(fresh_status, "ran");
+}

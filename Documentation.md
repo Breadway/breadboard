@@ -488,7 +488,7 @@ issues. Markdown imports use the same issue-creation rule.
 | `PUT` | `/api/automation/settings/{key}` | replace one trigger's `{ enabled, owner, cooldown_mins (0..10080), max_runs_per_day (0..100000; 0 = no daily cap) }`. Unknown key `404`, out-of-range `400`. Operator only |
 | `GET` | `/api/automation/runs?limit=` | recent `automation_runs` audit rows, newest first (status `started`, `ran`, `failed`, `skipped_cap`, `skipped_cooldown`). This is where a reached cap stays visible. Operator only |
 | `POST` | `/api/automation/{key}/acquire` | claim one run slot for a trigger (external schedulers and enforcement points): `{ detail? }` answers `{ trigger_key, decision, run_id? }` where decision is `allowed`, `disabled` (nothing written, nothing fires), `cap_reached` or `cooldown` (refusal recorded). Any authenticated caller |
-| `POST` | `/api/automation/runs/{id}/finish` | close an acquired run: `{ success, detail? }` marks it `ran` or `failed`. Any authenticated caller, `404` for an unknown run |
+| `POST` | `/api/automation/runs/{id}/finish` | close an acquired run: `{ success, detail? }` marks it `ran` or `failed`. Only a `started` row transitions; an unknown or already terminal run is `404` and keeps its recorded outcome. Any authenticated caller |
 | `GET` | `/api/agents/{name}/events` | per-agent activity timeline, newest first: `{ events[], has_more, next_before }`; each event is `{ id, agent_name, kind, issue_id?, issue_key?, pr_url?, pr_number?, room_id?, message_id?, summary, detail?, actor?, at }`. `kind` is `registered`, `claimed`, `released`, `state_change`, `paused`, `removed`, `pr_opened`, `pr_merged`, `ci_result`, `chat_sent` or `handoff`. Filter with a comma-separated `kind`, bound with RFC 3339 `since` / `until`, and page with `limit` (1-200, default 50) plus `before` from the previous page's `next_before`. Rows are written where the action happens and retained for 90 days; a kind whose action does not exist yet simply has no rows |
 | `GET` | `/api/repos` | synced repos visible to the user: `{ provider, repo, project_key, enabled, last_synced_at }` |
 | `POST` | `/api/repos` | `{ repo, key, name?, provider? }`: maps the repo to a project (created if absent), enables sync, kicks an initial import. `repo` accepts `owner/name`, `github:owner/name` or `forgejo:owner/name`; the prefix wins over `provider`. `provider` is `forgejo` (default) or `github`; a GitHub repo must be covered by an App installation. `201` |
@@ -624,7 +624,12 @@ Enabling a trigger routes its runs through the acquire gate: the daily cap
 and cooldown are checked atomically with the run row insert, a reached cap
 or active cooldown records a visible `skipped_cap` / `skipped_cooldown`
 row in `GET /api/automation/runs`, and the automation stops instead of
-retrying around the limit. Settings live in `automation_settings`
+retrying around the limit. Acquire callers finish their slot on every error
+return after acquiring (BB-285), and finishes are terminal-only: a late or
+duplicate finish never rewrites a recorded outcome. As a backstop for a
+process death mid-run, each acquire reaps that trigger's `started` rows
+older than a day to `failed` inside the acquire transaction. Settings live
+in `automation_settings`
 (`enabled`, `owner`, `cooldown_mins`, `max_runs_per_day` per trigger) and
 are operator-only to read or change (human principal, instance owner);
 acquire and finish accept any authenticated caller because external

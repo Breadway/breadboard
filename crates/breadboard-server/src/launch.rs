@@ -210,7 +210,9 @@ fn validate(req: &AgentLaunchRequest) -> AppResult<ValidatedLaunch> {
 /// Record a failed attempt and package it for the handler. When the attempt
 /// holds a launch_rate run slot (BB-164), the slot is finished as failed;
 /// a rate refusal itself passes None because try_acquire already recorded
-/// the skipped_cap or skipped_cooldown row.
+/// the skipped_cap or skipped_cooldown row. The slot is finished first
+/// (BB-285): recording the failure can itself hit a store error, and the
+/// run slot must reach a terminal state either way.
 async fn fail(
     app: &AppState,
     launch_id: i64,
@@ -219,10 +221,10 @@ async fn fail(
     rate_run_id: Option<i64>,
 ) -> AppResult<LaunchOutcome> {
     let reason = bound_error(reason);
-    let record = store::fail_agent_launch(&app.db, launch_id, &reason).await?;
     if let Some(run_id) = rate_run_id {
         let _ = crate::automation::finish_run(&app.db, run_id, false, &reason).await;
     }
+    let record = store::fail_agent_launch(&app.db, launch_id, &reason).await?;
     tracing::warn!(
         launch_id,
         agent = %record.agent_name,
@@ -399,6 +401,41 @@ pub async fn launch_agent(
         return fail(app, launch_id, reason, StatusCode::CONFLICT.as_u16(), None).await;
     }
 
+    // Everything past the insert runs through `attempt_launch` so a store
+    // error returned with `?` from any step after the rate slot was acquired
+    // still finishes the slot as failed instead of stranding it in started
+    // (BB-285). The finish is best effort and terminal-only: outcomes that
+    // already finished the slot keep their recorded result.
+    let attempt = attempt_launch(app, user_id, &record, launch_id, &want, rate_run_id).await;
+    match attempt {
+        Ok(outcome) => Ok(outcome),
+        Err(e) => {
+            if let Some(run_id) = rate_run_id {
+                let _ = crate::automation::finish_run(
+                    &app.db,
+                    run_id,
+                    false,
+                    "launch attempt could not be recorded",
+                )
+                .await;
+            }
+            Err(e)
+        }
+    }
+}
+
+/// One launch attempt past the insert: pending and live-name checks, the
+/// runner call, and completion recording. Outcomes are recorded through
+/// `fail` (which finishes the rate slot first) or finished here on success;
+/// store errors propagate to `launch_agent`, which finishes the slot.
+async fn attempt_launch(
+    app: &AppState,
+    user_id: i64,
+    record: &AgentLaunchRecord,
+    launch_id: i64,
+    want: &ValidatedLaunch,
+    rate_run_id: Option<i64>,
+) -> AppResult<LaunchOutcome> {
     // An older pending attempt for the same name wins: this one never calls
     // the runner, so two operators racing the same name start at most one
     // session.
@@ -477,7 +514,7 @@ pub async fn launch_agent(
         }
     };
 
-    match store::complete_agent_launch(&app.db, user_id, &record, &session_id, want.persistent)
+    match store::complete_agent_launch(&app.db, user_id, record, &session_id, want.persistent)
         .await?
     {
         true => {
@@ -508,6 +545,7 @@ pub async fn launch_agent(
         }
     }
 }
+
 
 /// `POST /api/agents/launch`: create and launch an agent on a chosen machine.
 /// A launched attempt answers 200 with the record; a recorded failure answers
