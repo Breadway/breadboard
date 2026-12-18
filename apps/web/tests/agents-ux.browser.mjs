@@ -416,7 +416,7 @@ try {
       menuRect.x >= -0.5 && menuRect.x + menuRect.width <= width + 0.5,
       `${width}: the card menu is inside the viewport (${menuRect.x.toFixed(0)} + ${menuRect.width.toFixed(0)})`,
     );
-    await page.getByRole("button", { name: "Clear orchestrator" }).click();
+    await card.getByRole("button", { name: "Clear orchestrator" }).click();
     await page.waitForTimeout(500);
     assert.ok(
       (await rosterRow(fixture.child.name)).parent_session_id == null,
@@ -453,7 +453,7 @@ try {
   const touchPage = await touchContext.newPage();
   await touchPage.goto(base);
   if (!(await touchPage.locator(".agent-card").count())) {
-    await touchPage.getByRole("button", { name: "Agents", exact: true }).click();
+    await touchPage.getByRole("button", { name: /^Agents/ }).click();
     await touchPage.waitForSelector(".agent-card");
   }
   const hints = await touchPage.evaluate(() => {

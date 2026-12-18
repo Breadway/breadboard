@@ -307,7 +307,7 @@ try {
     assert.ok((await statValue("orchestrators")) >= 5, `${width}: header counts orchestrators`);
     assert.ok((await statValue("subagents")) >= 33, `${width}: header counts subagents`);
     assert.ok((await statValue("unlinked")) >= 2, `${width}: header counts unlinked agents`);
-    assert.ok((await statValue("live sessions")) >= 2, `${width}: header keeps the live-session count`);
+    assert.ok((await statValue("live")) >= 2, `${width}: header keeps the live-session count`);
     assert.ok((await statValue("claim holders")) >= 2, `${width}: header keeps the claim-holder count`);
 
     const rootChildren = cards.filter((c) => c.section === rootSection.key);
