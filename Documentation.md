@@ -367,7 +367,8 @@ neither is valid.
 | `POST` | `/auth/github/disconnect` | remove the GitHub identity from the current user; `204`. Installations stay until uninstalled on GitHub |
 | `POST` | `/auth/logout` | clear the session; `204` |
 | `POST` | `/auth/dev-login` | `{ login, name? }` → session; **only when `BREADBOARD_DEV_LOGIN=1`**, else `403` |
-| `GET` | `/api/me` | current user |
+| `GET` | `/api/me` | current user, with `principal_kind` (`human` or `agent`) naming the kind of the credential that authenticated (BB-258) |
+| `POST` | `/api/auth/agent-tokens` | mint an agent credential for one agent identity: `{ agent_name }` → `201` `{ token, agent_name, principal_kind: "agent" }`. The plaintext token is returned once and only its hash is stored; use it as `BREADBOARD_TOKEN` for the MCP server so the agent acts as an agent principal. **Human operator only**: an agent credential or a human outside `approvals.operators` (when that list is set) is `403` |
 | `GET` | `/api/connections` | `{ forgejo_configured, github_configured, forgejo: { connected, login?, avatar_url? }, github: { … }, github_installations: [{ id, account_login, account_type }] }` |
 | `GET` | `/api/users?q=` | search users by login or display name (minimum 2 characters, max 20) for the share dialog |
 | `GET` | `/api/projects` | projects the user can read: `{ id, key, name, forgejo_repo, provider, owner_id, visibility, member_count, next_number, archived }` |
@@ -420,12 +421,12 @@ issues. Markdown imports use the same issue-creation rule.
 | `POST` | `/api/approvals` | create as an agent: `{ agent_name, session_id?, project?, issue?, kind?, urgency?, title, summary?, body_md?, environment?, checklist?, risk_md?, rollback_md?, expires_at?, deadline?, attachments?, window? }`. `kind` is `approval`, `info` or `maintenance`; maintenance requires `window`. Attachments are `{ artifact_id, caption? }` or `{ filename, data_base64, mime?, caption? }` and reuse the screenshot artifact pipeline. `201` |
 | `POST` | `/api/approvals/{id}/revisions` | the owning agent resubmits: revision increments, status returns to `pending`, and a `revised` event is appended. Allowed only while `pending` or `changes`; anything else is `409`. Optional fields are unchanged when omitted; `expires_at` and `deadline` accept an explicit `null` to clear them; attachments append |
 | `POST` | `/api/approvals/{id}/comments` | `{ body_md, agent_name?, session_id? }`: a non-decision thread message. An agent must own the ask; a human omits `agent_name`. `201` |
-| `POST` | `/api/approvals/{id}/decision` | **operator only**: `{ decision, note_md?, window? }` with `approve`, `decline`, `changes` or `info`. One-shot: only a `pending` ask can be decided, and a second decision is `409`. `info` closes the ask as `answered`; `changes` hides it from Needs you until the agent resubmits. A request that presents an agent identity is `403`, as is a human outside `approvals.operators` when that list is set. An optional `window` patch is validated before anything commits; approving also approves the window |
+| `POST` | `/api/approvals/{id}/decision` | **operator only**: `{ decision, note_md?, window? }` with `approve`, `decline`, `changes` or `info`. One-shot: only a `pending` ask can be decided, and a second decision is `409`. `info` closes the ask as `answered`; `changes` hides it from Needs you until the agent resubmits. A request that presents an agent identity is `403`, as is a human outside `approvals.operators` when that list is set, and as is any request whose credential principal is not human (see the identity boundary below). Omitting `agent_name` never satisfies the principal check. An optional `window` patch is validated before anything commits; approving also approves the window |
 | `POST` | `/api/approvals/{id}/withdraw` | `{ agent_name, session_id?, note? }`: the owning agent withdraws an open ask (`pending` or `changes`). The row stays as history. `403` for another agent, `409` once closed |
 | `GET` | `/api/maintenance/windows` | windows overlapping `from`/`to` (RFC3339), filtered by `status`, `project` and `agent`. Includes status, services, reason, risks, rollback and runbook |
 | `PATCH` | `/api/maintenance/windows/{id}` | `{ agent_name, session_id?, title?, starts_at?, ends_at?, timezone?, services?, reason?, risks?, rollback?, runbook_md? }`: the proposing agent moves or edits a still-`proposed` window. The merged window is validated as a whole (15 minutes to 24 hours). An approved window is `409` |
 | `GET` | `/api/maintenance/freezes` | freeze and blackout periods overlapping `from`/`to`, optional `project`. The calendar renders these; overlaps never block a proposal or a decision |
-| `POST` | `/api/maintenance/freezes` | **operator only**: `{ label, starts_at, ends_at, project? }`. `201` |
+| `POST` | `/api/maintenance/freezes` | **operator only** (human principal credential, as for decisions): `{ label, starts_at, ends_at, project? }`. `201` |
 | `PATCH` | `/api/issues/{key}` | partial update (see IssuePatch below); synced-field changes append `sync_log` rows. The response does not wait for Forgejo; `x-breadboard-writeback: pending` means the push runs in the background |
 | `DELETE` | `/api/issues/{key}` | `204`, emits `card.deleted` |
 | `PUT` | `/api/issues/{key}/project` | `{ project }` (key or id): moves the issue to a different project: re-keys it from the target project's counter and clears any Forgejo link (it belonged to the old project's repo). Best-effort closes the old linked Forgejo issue with a note, then re-creates it fresh on the new project's repo if one is mapped. Emits `card.updated` |
@@ -586,14 +587,21 @@ allowed logins; an empty list means any authenticated human. A decision request
 that presents an agent identity is refused even when the agent is the ask's
 owner, and the MCP surface exposes no decision tool.
 
-**Identity boundary.** The web session and the MCP tools authenticate with the
-same Forgejo OAuth session or API token, and an agent process runs with a token
-its owner minted. `approvals.operators` is a login allowlist, not a separate
-credential. The server refuses any decision request that presents an agent
-identity, and the MCP surface exposes no decision tool, but an agent that
-deliberately calls REST without declaring itself holds the operator's own token
-and cannot be distinguished from that human. True separation of agent and
-operator credentials is tracked as BB-258.
+**Identity boundary.** Every credential carries a principal kind (BB-258).
+Web session cookies are human credentials, the device flow mints explicit
+human tokens for the sign-in user's own CLI, and agent identities use agent
+tokens minted per agent name through `/api/auth/agent-tokens`. Approval
+decisions and freeze creation require a human principal server-side, checked
+against the credential and never the request body, so an agent credential
+cannot decide an ask by omitting its identity, and the MCP surface exposes no
+decision tool. `approvals.operators` remains a login allowlist layered on top
+of the human principal check. Tokens minted before migration 0037 default to
+the agent principal (fail closed): they keep working for agent surfaces but
+can no longer record decisions, so a human who needs a bearer credential runs
+the device flow again. A decision records the deciding principal and bearer
+token id on the ask and in the audit event metadata. The recorded agent name
+on an agent token is audit context; it is not yet enforced as a per-request
+identity binding on agent writes.
 
 A decision is one-shot. Only `pending` can be decided, and two decisions race
 safely because the status update is conditional. `approve` and `decline` are

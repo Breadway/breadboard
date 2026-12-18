@@ -64,6 +64,8 @@ export interface User {
   avatar_url: string | null;
   /** True for the instance owner (the oldest account). */
   is_owner?: boolean;
+  /** Principal kind of the credential behind `/api/me` (BB-258). */
+  principal_kind?: string;
 }
 
 export interface Project {
