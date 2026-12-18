@@ -1,0 +1,75 @@
+name: check
+
+# GitHub-hosted edition of the former Forgejo check (INFRA-327): same
+# commands on ubuntu-latest, with the pinned Rust 1.96.0 toolchain
+# (matching the hestia host) and Node 22. Local actions/checkout
+# replaces the manual branch clone; steps run at the repo root
+# instead of src/.
+on:
+  push:
+    branches: ['feature/**', 'fix/**', 'main']
+  workflow_dispatch:
+
+# One run per ref. A newer push to a work branch cancels the
+# superseded run for that same ref; main never cancels.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_name != 'main' }}
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@1.96.0
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: test
+        env:
+          BREADBOARD_TEST_STARTUP_BUDGET_SECS: "30"
+        run: cargo test --workspace --locked
+
+      - name: check-docs
+        run: cargo run -p xtask --locked -- check-docs
+
+      - name: bakery publisher transaction
+        run: bash scripts/test-publish-bakery-stage.sh
+
+      - name: web
+        run: |
+          set -euo pipefail
+          npm ci
+          npm run build -w @breadboard/api-client
+          npm run check -w breadboard-web
+          npm run build
+
+      - name: mcp tests
+        run: |
+          set -euo pipefail
+          cargo build -p breadboard-server --locked
+          npm test -w breadboard-mcp
+
+      - name: web static tests
+        run: |
+          set -euo pipefail
+          npm run test:markdown -w breadboard-web
+          npm run test:artifacts -w breadboard-web
+          npm run test:agents-stale -w breadboard-web
+          npm run test:agents-pinned -w breadboard-web
+          npm run test:title-wrap -w breadboard-web
+          npm run test:chat-mentions-static -w breadboard-web
