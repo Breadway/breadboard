@@ -2,7 +2,7 @@
   import { onMount } from "svelte";
   import { fly } from "svelte/transition";
   import { AGENT_STATES, PRIORITIES, STATUSES, type AgentState } from "@breadboard/api-client";
-  import { store, statusName } from "./store.svelte";
+  import { store, statusName, type ExcludeFacet } from "./store.svelte";
   import StatusGlyph from "./ui/StatusGlyph.svelte";
   import PriorityGlyph from "./ui/PriorityGlyph.svelte";
   import Avatar from "./ui/Avatar.svelte";
@@ -15,6 +15,29 @@
   let open = $state(false);
   let root: HTMLElement | undefined = $state();
   let firstEl: HTMLElement | undefined = $state();
+  /** Include mode narrows to the picked values, exclude mode hides them. */
+  let mode = $state<"include" | "exclude">("include");
+
+  function pick(include: () => void, facet: ExcludeFacet, value: string | number) {
+    if (mode === "exclude") store.toggleExcluded(facet, value);
+    else include();
+  }
+
+  function excludedLabel(facet: string, value: string): string {
+    switch (facet) {
+      case "project": return store.projects.find((p) => p.key === value)?.name ?? value;
+      case "cycle": return store.cycles.find((c) => String(c.id) === value)?.name ?? `Cycle ${value}`;
+      case "epic": return store.epics.find((e) => String(e.id) === value)?.key ?? `Epic ${value}`;
+      case "status": return statusName(value as never);
+      case "priority": return `${statusName(value as never)} priority`;
+      case "label": return `#${value}`;
+      case "assignee": return assigneeLabel(Number(value));
+      case "agent": return value;
+      case "agentState": return `state: ${value}`;
+      case "type": return value === "pr" ? "Pull requests" : "Issues";
+      default: return `${facet}: ${value}`;
+    }
+  }
 
   const labels = $derived(
     [...new Set(store.issues.flatMap((i) => i.labels))].sort((a, b) => a.localeCompare(b)),
@@ -86,7 +109,7 @@
   }
 
   // --- active chips -------------------------------------------------------
-  type Chip = { id: string; label: string; remove: () => void; tint?: string };
+  type Chip = { id: string; label: string; remove: () => void; tint?: string; not?: boolean };
   const chips = $derived.by(() => {
     const f = store.filters;
     const out: Chip[] = [];
@@ -141,6 +164,18 @@
     if (f.text.trim()) {
       out.push({ id: "text", label: `"${f.text.trim()}"`, remove: () => (store.filters.text = "") });
     }
+    for (const key of f.excluded) {
+      const cut = key.indexOf(":");
+      const facet = key.slice(0, cut);
+      const value = key.slice(cut + 1);
+      out.push({
+        id: `x:${key}`,
+        label: `not ${excludedLabel(facet, value)}`,
+        not: true,
+        tint: facet === "project" ? projectColor(value) : facet === "label" ? labelColor(value) : facet === "agent" ? agentColor(value) : undefined,
+        remove: () => store.toggleExcluded(facet as ExcludeFacet, facet === "cycle" || facet === "epic" || facet === "assignee" ? Number(value) : value),
+      });
+    }
     return out as Chip[];
   });
 </script>
@@ -174,11 +209,23 @@
         {#if store.filters.text}<button class="clear-x" aria-label="Clear text" onclick={() => (store.filters.text = "")}>×</button>{/if}
       </div>
 
+      <div class="mode-row">
+        <div class="mode" role="group" aria-label="Filter mode">
+          <button class:on={mode === "include"} aria-pressed={mode === "include"} onclick={() => (mode = "include")}>Include</button>
+          <button class:on={mode === "exclude"} aria-pressed={mode === "exclude"} onclick={() => (mode = "exclude")}>Exclude</button>
+        </div>
+        <span class="mode-hint">
+          {mode === "include"
+            ? "Picks narrow the board to those values."
+            : "Picks are removed from the board and every column count."}
+        </span>
+      </div>
+
       <div class="grid">
         <section>
           <h4>Project</h4>
           {#each store.projects.filter((p) => !p.archived) as p (p.id)}
-            <button class="opt" class:on={store.isFiltered("projects", p.key)} onclick={() => toggleProject(p.key)}>
+            <button class="opt" class:on={store.isFiltered("projects", p.key)} class:ex={store.isExcluded("project", p.key)} onclick={() => pick(() => toggleProject(p.key), "project", p.key)}>
               <span class="box"></span>
               <i class="swatch" style="background:{projectColor(p.key)}"></i>
               <span class="lbl">{p.key} <span class="sub">{p.name}</span></span>
@@ -189,7 +236,7 @@
         <section>
           <h4>Status</h4>
           {#each STATUSES as s (s)}
-            <button class="opt" class:on={store.isFiltered("statuses", s)} onclick={() => toggleStatus(s)}>
+            <button class="opt" class:on={store.isFiltered("statuses", s)} class:ex={store.isExcluded("status", s)} onclick={() => pick(() => toggleStatus(s), "status", s)}>
               <span class="box"></span>
               <StatusGlyph status={s} size={12} />
               <span class="lbl">{statusName(s)}</span>
@@ -200,7 +247,7 @@
         <section>
           <h4>Priority</h4>
           {#each [...PRIORITIES].reverse() as p (p)}
-            <button class="opt" class:on={store.isFiltered("priorities", p)} onclick={() => togglePriority(p)}>
+            <button class="opt" class:on={store.isFiltered("priorities", p)} class:ex={store.isExcluded("priority", p)} onclick={() => pick(() => togglePriority(p), "priority", p)}>
               <span class="box"></span>
               <PriorityGlyph priority={p} />
               <span class="lbl">{p === "none" ? "None" : statusName(p)}</span>
@@ -211,7 +258,7 @@
         <section>
           <h4>Type</h4>
           {#each ["issue", "pr"] as const as t (t)}
-            <button class="opt" class:on={store.isFiltered("types", t)} onclick={() => toggleType(t)}>
+            <button class="opt" class:on={store.isFiltered("types", t)} class:ex={store.isExcluded("type", t)} onclick={() => pick(() => toggleType(t), "type", t)}>
               <span class="box"></span>
               <span class="lbl">{t === "pr" ? "Pull requests" : "Issues"}</span>
             </button>
@@ -222,7 +269,7 @@
           <section>
             <h4>Cycle</h4>
             {#each store.cycles as c (c.id)}
-              <button class="opt" class:on={store.isFiltered("cycles", c.id)} onclick={() => toggleCycle(c.id)}>
+              <button class="opt" class:on={store.isFiltered("cycles", c.id)} class:ex={store.isExcluded("cycle", c.id)} onclick={() => pick(() => toggleCycle(c.id), "cycle", c.id)}>
                 <span class="box"></span>
                 <span class="lbl">{c.name}{#if c.closed}<span class="sub">closed</span>{/if}</span>
               </button>
@@ -234,7 +281,7 @@
           <section>
             <h4>Epic</h4>
             {#each store.epics.filter((e) => !e.archived) as e (e.id)}
-              <button class="opt" class:on={store.isFiltered("epics", e.id)} onclick={() => toggleEpic(e.id)}>
+              <button class="opt" class:on={store.isFiltered("epics", e.id)} class:ex={store.isExcluded("epic", e.id)} onclick={() => pick(() => toggleEpic(e.id), "epic", e.id)}>
                 <span class="box"></span>
                 <span class="ek">{e.key}</span>
                 <span class="lbl ell" title={e.title}>{e.title}</span>
@@ -250,7 +297,7 @@
             <span class="lbl"><span class="sub">—</span> Unassigned</span>
           </button>
           {#each assigneeIds as id (id)}
-            <button class="opt" class:on={store.isFiltered("assignees", id)} onclick={() => toggleAssignee(id)}>
+            <button class="opt" class:on={store.isFiltered("assignees", id)} class:ex={store.isExcluded("assignee", id)} onclick={() => pick(() => toggleAssignee(id), "assignee", id)}>
               <span class="box"></span>
               <Avatar userId={id} size={16} />
               <span class="lbl">{assigneeLabel(id)}</span>
@@ -269,7 +316,7 @@
             <span class="lbl">Unclaimed</span>
           </button>
           {#each agentNames as a (a)}
-            <button class="opt" class:on={store.isFiltered("agents", a)} onclick={() => toggleAgent(a)}>
+            <button class="opt" class:on={store.isFiltered("agents", a)} class:ex={store.isExcluded("agent", a)} onclick={() => pick(() => toggleAgent(a), "agent", a)}>
               <span class="box"></span>
               <i class="swatch" style="background:{agentColor(a)}"></i>
               <span class="lbl">{a}</span>
@@ -278,7 +325,7 @@
           {#if agentStates.length}
             <p class="divider">Agent state</p>
             {#each agentStates as s (s)}
-              <button class="opt" class:on={store.isFiltered("agentStates", s)} onclick={() => toggleAgentState(s)}>
+              <button class="opt" class:on={store.isFiltered("agentStates", s)} class:ex={store.isExcluded("agentState", s)} onclick={() => pick(() => toggleAgentState(s), "agentState", s)}>
                 <span class="box"></span>
                 <span class="lbl">{s}</span>
               </button>
@@ -291,7 +338,7 @@
             <h4>Label</h4>
             <div class="wrap-chips">
               {#each labels as l (l)}
-                <button class="chip-label pick" class:on={store.isFiltered("labels", l)} onclick={() => toggleLabel(l)}>
+                <button class="chip-label pick" class:on={store.isFiltered("labels", l)} class:ex={store.isExcluded("label", l)} onclick={() => pick(() => toggleLabel(l), "label", l)}>
                   <i style="background:{labelColor(l)}"></i>{l}
                 </button>
               {/each}
@@ -313,7 +360,7 @@
   {#if chips.length}
     <div class="active" aria-label="Active filters">
       {#each chips as chip (chip.id)}
-        <button class="chip" onclick={chip.remove} title="Remove {chip.label}">
+        <button class="chip" class:not={chip.not} onclick={chip.remove} title="Remove {chip.label}">
           {#if chip.tint}<i style="background:{chip.tint}"></i>{/if}
           {chip.label}
           <span class="x" aria-hidden="true">×</span>
@@ -643,5 +690,80 @@
     .grid {
       grid-template-columns: minmax(0, 1fr);
     }
+  }
+
+  /* include / exclude mode */
+  .mode-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+    padding: 7px 12px 4px;
+  }
+  .mode {
+    display: inline-flex;
+    gap: 2px;
+    padding: 2px;
+    border: 1px solid var(--line-2);
+    border-radius: 7px;
+    background: var(--sunk);
+  }
+  .mode button {
+    border: 0;
+    background: none;
+    color: var(--ink-3);
+    font-size: 11px;
+    padding: 3px 9px;
+    border-radius: 5px;
+  }
+  .mode button:hover {
+    color: var(--ink);
+  }
+  .mode button.on {
+    background: var(--accent-soft);
+    color: var(--ink);
+  }
+  .mode-hint {
+    font-size: 10.5px;
+    color: var(--ink-3);
+  }
+  .opt.ex {
+    color: #f0c0bc;
+  }
+  .opt.ex:hover {
+    color: #ffd7d3;
+  }
+  .opt.ex .box {
+    position: relative;
+    background: var(--danger-soft);
+    border-color: color-mix(in srgb, var(--danger) 60%, transparent);
+    box-shadow: none;
+  }
+  .opt.ex .box::after {
+    content: "−";
+    position: absolute;
+    inset: 0;
+    display: grid;
+    place-items: center;
+    color: var(--danger);
+    font-size: 12px;
+    line-height: 1;
+  }
+  .chip.not {
+    border-color: color-mix(in srgb, var(--danger) 42%, transparent);
+    background: color-mix(in srgb, var(--danger) 8%, transparent);
+  }
+  .chip.not .x {
+    color: color-mix(in srgb, var(--danger) 75%, var(--ink-3));
+  }
+  .chip-label.ex {
+    border-color: color-mix(in srgb, var(--danger) 55%, transparent);
+    background: var(--danger-soft);
+    color: #f0c0bc;
+  }
+  .chip-label.ex::after {
+    content: "−";
+    margin-left: 4px;
+    color: var(--danger);
   }
 </style>
