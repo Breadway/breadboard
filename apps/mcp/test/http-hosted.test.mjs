@@ -80,6 +80,23 @@ async function connectMcp(base, token) {
 const call = (client, name, args = {}) => client.callTool({ name, arguments: args });
 const text = (result) => (result.content ?? []).map((item) => item.text ?? "").join("\n");
 
+/** Raw JSON-RPC POST, for tests that need to count requests exactly. */
+function postMcp(base, token, body, headers = {}) {
+  return fetch(`${base}/mcp`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      accept: "application/json, text/event-stream",
+      ...(token === undefined ? {} : { authorization: `Bearer ${token}` }),
+      ...headers,
+    },
+    body: JSON.stringify(body),
+  });
+}
+
+const ping = (base, token, headers) =>
+  postMcp(base, token, { jsonrpc: "2.0", id: 7, method: "ping" }, headers);
+
 const initializeBody = {
   jsonrpc: "2.0",
   id: 1,
@@ -160,7 +177,12 @@ test("HTTP MCP refuses missing and bad bearer tokens, even when the process has 
 // --- isolation ------------------------------------------------------------
 
 test("concurrent requests from two users never cross identities", async () => {
-  const mcp = await startMcpHttp(scratch.base);
+  // This test wants all 30 calls in flight at once, so it raises the caps it
+  // is not testing (the per-user cap has its own test).
+  const mcp = await startMcpHttp(scratch.base, {
+    BREADBOARD_MCP_MAX_CONCURRENT: "64",
+    BREADBOARD_MCP_MAX_CONCURRENT_PER_USER: "40",
+  });
   const ownerClient = await connectMcp(mcp.base, ownerToken);
   const friendClient = await connectMcp(mcp.base, friendToken);
   try {
@@ -409,6 +431,85 @@ test("oversized request bodies are refused with 413", async () => {
     });
     assert.equal(res.status, 413);
   } finally {
+    await mcp.stop();
+  }
+});
+
+test("rotating bogus tokens cannot bypass the auth-attempt limiter", async () => {
+  const mcp = await startMcpHttp(scratch.base, {
+    BREADBOARD_MCP_AUTH_ATTEMPTS_PER_MIN: "2",
+    BREADBOARD_MCP_AUTH_ATTEMPTS_BURST: "2",
+    BREADBOARD_MCP_AUTH_CACHE_MS: "0",
+    BREADBOARD_MCP_NEGATIVE_CACHE_MS: "0",
+    BREADBOARD_MCP_SOURCE_ATTEMPTS_PER_MIN: "1000",
+    BREADBOARD_MCP_SOURCE_ATTEMPTS_BURST: "1000",
+  });
+  try {
+    const statuses = [];
+    for (let i = 0; i < 3; i++) statuses.push((await ping(mcp.base, `made-up-token-${i}`)).status);
+    assert.deepEqual(statuses, [401, 401, 429], "a fresh token per request must not reset the limiter");
+    const limited = await ping(mcp.base, "made-up-token-3");
+    assert.equal(limited.status, 429);
+    assert.ok(Number(limited.headers.get("retry-after")) >= 1);
+  } finally {
+    await mcp.stop();
+  }
+});
+
+test("the auth-attempt limiter can key on the forwarded source address", async () => {
+  const mcp = await startMcpHttp(scratch.base, {
+    BREADBOARD_MCP_TRUST_PROXY: "1",
+    BREADBOARD_MCP_SOURCE_ATTEMPTS_PER_MIN: "1",
+    BREADBOARD_MCP_SOURCE_ATTEMPTS_BURST: "1",
+    BREADBOARD_MCP_AUTH_ATTEMPTS_PER_MIN: "1000",
+    BREADBOARD_MCP_AUTH_ATTEMPTS_BURST: "1000",
+    BREADBOARD_MCP_AUTH_CACHE_MS: "0",
+    BREADBOARD_MCP_NEGATIVE_CACHE_MS: "0",
+  });
+  try {
+    const from = (ip, token) => ping(mcp.base, token, { "x-forwarded-for": ip });
+    assert.equal((await from("10.0.0.1", "bogus-a")).status, 401);
+    assert.equal((await from("10.0.0.1", "bogus-b")).status, 429, "same source is capped");
+    assert.equal((await from("10.0.0.2", "bogus-c")).status, 401, "another source is unaffected");
+  } finally {
+    await mcp.stop();
+  }
+});
+
+test("per-user concurrency leaves slots for other users", async () => {
+  const mcp = await startMcpHttp(scratch.base, {
+    BREADBOARD_MCP_MAX_CONCURRENT: "4",
+    BREADBOARD_MCP_MAX_CONCURRENT_PER_USER: "1",
+    BREADBOARD_MCP_HTTP_MAX_WAIT_MS: "2000",
+  });
+  const ownerClient = await connectMcp(mcp.base, ownerToken);
+  try {
+    const waiting = call(ownerClient, "chat_wait", { room: "lobby", timeout: 2 });
+    await sleep(300);
+    const sameUser = await ping(mcp.base, ownerToken);
+    assert.equal(sameUser.status, 503, "one user cannot hold a second slot");
+    const otherUser = await ping(mcp.base, friendToken);
+    assert.equal(otherUser.status, 200, "another user is not starved");
+    const waited = await waiting;
+    assert.notEqual(waited.isError, true, text(waited));
+  } finally {
+    await ownerClient.close().catch(() => {});
+    await mcp.stop();
+  }
+});
+
+test("chat_wait is bounded in HTTP mode and can be re-issued", async () => {
+  const mcp = await startMcpHttp(scratch.base, { BREADBOARD_MCP_HTTP_MAX_WAIT_MS: "1000" });
+  const client = await connectMcp(mcp.base, ownerToken);
+  try {
+    const started = Date.now();
+    const result = await call(client, "chat_wait", { room: "lobby", timeout: "inf" });
+    const elapsed = Date.now() - started;
+    assert.notEqual(result.isError, true, text(result));
+    assert.equal(JSON.parse(text(result)).timed_out, true);
+    assert.ok(elapsed < 10_000, `an infinite wait must be capped, took ${elapsed}ms`);
+  } finally {
+    await client.close().catch(() => {});
     await mcp.stop();
   }
 });

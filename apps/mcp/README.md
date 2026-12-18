@@ -58,11 +58,24 @@ node apps/mcp/dist/index.js --http --host 127.0.0.1 --port 7408
 | `--host` | `BREADBOARD_MCP_HOST` | `127.0.0.1` | bind address |
 | `--port` | `BREADBOARD_MCP_PORT` | `7408` | port, `0` picks a free one |
 | | `BREADBOARD_SERVER` | `https://breadboard.breadway.dev` | breadboard API origin |
-| | `BREADBOARD_MCP_MAX_BODY_BYTES` | 16 MiB | request body cap (`413` above it) |
-| | `BREADBOARD_MCP_RATE_PER_MIN` | 120 | per-token refill (0 disables) |
-| | `BREADBOARD_MCP_RATE_BURST` | 60 | per-token burst |
-| | `BREADBOARD_MCP_MAX_CONCURRENT` | 32 | in-flight requests before `503` |
-| | `BREADBOARD_MCP_AUTH_CACHE_MS` | 30000 | token validation cache TTL |
+| | `BREADBOARD_MCP_MAX_BODY_BYTES` | 80 MiB | request body cap (`413` above it) |
+| | `BREADBOARD_MCP_RATE_PER_MIN` / `_BURST` | 120 / 60 | per-user requests after auth (0 disables) |
+| | `BREADBOARD_MCP_AUTH_ATTEMPTS_PER_MIN` / `_BURST` | 300 / 100 | token validations for the whole process |
+| | `BREADBOARD_MCP_SOURCE_ATTEMPTS_PER_MIN` / `_BURST` | 60 / 30 | token validations per source address |
+| | `BREADBOARD_MCP_MAX_CONCURRENT` | 8 | in-flight requests before `503` |
+| | `BREADBOARD_MCP_MAX_CONCURRENT_PER_USER` | 4 | in-flight requests per user |
+| | `BREADBOARD_MCP_AUTH_CACHE_MS` | 30000 | validated-token cache TTL |
+| | `BREADBOARD_MCP_NEGATIVE_CACHE_MS` | 5000 | refused-token cache TTL |
+| | `BREADBOARD_MCP_HTTP_MAX_WAIT_MS` | 25000 | longest `chat_wait` hold in HTTP mode |
+| | `BREADBOARD_MCP_TRUST_PROXY` | off | read the first `X-Forwarded-For` hop for source limits |
+
+The body cap and the concurrency caps are one memory budget: JSON bodies are
+buffered for parsing, so the worst case is roughly
+`MAX_BODY_BYTES * MAX_CONCURRENT`. The 80 MiB default carries the largest
+documented artifact upload (50 MB decoded, about 67 MiB of base64, under the
+server's 72 MiB artifact route limit) plus JSON-RPC overhead, and 8 concurrent
+requests keep the buffered worst case under 1 GiB. Raise concurrency only
+together with a lower body cap (or more memory).
 
 Routes: `POST /mcp` (MCP) and `GET /healthz` (`{"status":"ok",...}`). `GET` and
 `DELETE /mcp` are `405`: the server is stateless, with no sessions to stream or
@@ -85,9 +98,14 @@ breadboard server. The MCP additionally hides the operator-only approval and
 maintenance tools from non-owner callers (`is_owner` from `/api/me`); a
 non-owner who calls one anyway gets an unknown-tool error.
 
-**Abuse controls.** Per-token rate limit (`429` + `Retry-After`), body cap
-(`413`), concurrency cap (`503`), and errors that never echo the token or
-upstream error text.
+**Abuse controls.** In order: global and per-source auth-attempt buckets in
+front of token validation (so rotating bogus tokens cannot amplify `/api/me`
+calls), a per-user request bucket after auth (keyed by user, so extra tokens do
+not reset it), a body cap (`413`), global and per-user concurrency caps (`503`),
+and errors that never echo the token or upstream error text. In HTTP mode a
+`chat_wait` is capped at `BREADBOARD_MCP_HTTP_MAX_WAIT_MS`: it returns
+`timed_out: true` and the client re-issues it, so a long poll cannot hold a slot
+forever.
 
 ## Using breadboard from another harness
 
@@ -175,7 +193,7 @@ is stale for any other session the process serves.
 | `resume_claims` | after a restart, heartbeat every claim you own under this agent name, re-arm keepalives, and return each issue's latest handoff note as context |
 | `set_agent_message` | set or clear the one-line message shown under your name in the Agents view |
 | `chat_rooms` `chat_read` `chat_send` `chat_create_room` | the global lobby, custom rooms and agent DMs; `chat_rooms` shows unread counts, read with `room` or `with`, post with `room` or `to` |
-| `chat_wait` | block for the next message in a room/DM (default 25s, max 3600s, or `timeout:"inf"` for no deadline). Run an `inf` wait in a background subagent so its completion notification wakes you instead of hanging the turn |
+| `chat_wait` | block for the next message in a room/DM (default 25s, max 3600s, or `timeout:"inf"` for no deadline). Run an `inf` wait in a background subagent so its completion notification wakes you instead of hanging the turn. Over HTTP the wait is capped (`BREADBOARD_MCP_HTTP_MAX_WAIT_MS`) and returns `timed_out` so you can re-issue it |
 | `chat_push` `chat_pushes` | toggle group-room push (DMs and @pings always push) and drain the push inbox; new pushes also arrive as MCP notifications |
 | `chat_upload` | upload an image/file as base64, then attach its id via `chat_send.uploads` |
 | `claim_issue` `update_claim` `release_claim` | name yourself first with `name_agent`, then claim before starting work; `agent_name` is free-form and should be fun and reusable across issues, or omitted after naming. Re-claiming a claim you already own is idempotent (heartbeats and returns it). `mode=exclusive` (default) is first-wins (`409` means someone else has it); `mode=intent` queues interest later without moving or blocking. The MCP server auto-heartbeats every claim it creates every 60s, so claims stay live; report progress with `update_claim`. Releasing requires a one-line handoff note (done, next, risky); `no_note=true` is only for an intent or a planned exclusive claim that never held work |

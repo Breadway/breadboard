@@ -6,15 +6,19 @@
 // (`sessionIdGenerator: undefined`, JSON responses), so there is no session
 // state that could cross between users.
 //
-// Abuse controls: a per-token token bucket, a request body cap, a bounded
-// number of concurrent requests, and client-facing errors that never echo the
-// token (or any upstream error text).
+// Abuse controls, in the order they apply:
+//   1. global and per-source auth-attempt buckets in front of token
+//      validation, so rotating bogus tokens cannot amplify /api/me calls,
+//   2. per-user request bucket after a token resolves,
+//   3. request body cap, global and per-user concurrency caps,
+//   4. client-facing errors that never echo the token or upstream text.
 
 import { createHash } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { ApiError, BreadboardClient, type User } from "@breadboard/api-client";
 import type { ApiConfig, HttpSettings } from "./config.js";
+import { redactSecrets } from "./redact.js";
 import { createBreadboardServer, stopBackgroundWork } from "./tools.js";
 
 const AUTH_TIMEOUT_MS = 10_000;
@@ -28,6 +32,11 @@ type Identity = {
   expires: number;
 };
 
+type CachedRefusal = {
+  /** Epoch ms after which this refused token is checked again. */
+  expires: number;
+};
+
 type Bucket = {
   tokens: number;
   /** Epoch ms of the last refill. */
@@ -35,6 +44,52 @@ type Bucket = {
 };
 
 const sha256 = (value: string) => createHash("sha256").update(value).digest("hex");
+
+/** A token bucket per key with a hard entry cap and expiry. */
+class KeyedBuckets {
+  private buckets = new Map<string, Bucket>();
+
+  constructor(
+    private perMinute: number,
+    private burst: number,
+    private max = MAX_BUCKETS,
+  ) {}
+
+  /** Consume one token. Returns 0 on success, else whole seconds to retry. */
+  take(key: string): number {
+    if (this.perMinute <= 0) return 0;
+    const now = Date.now();
+    let bucket = this.buckets.get(key);
+    if (!bucket) {
+      bucket = { tokens: this.burst, at: now };
+      this.buckets.set(key, bucket);
+    }
+    bucket.tokens = Math.min(
+      this.burst,
+      bucket.tokens + ((now - bucket.at) / 60_000) * this.perMinute,
+    );
+    bucket.at = now;
+    this.prune(now);
+    if (bucket.tokens < 1) {
+      return Math.max(1, Math.ceil(((1 - bucket.tokens) * 60) / this.perMinute));
+    }
+    bucket.tokens -= 1;
+    return 0;
+  }
+
+  private prune(now: number) {
+    if (this.buckets.size <= this.max) return;
+    const idle = (60_000 / Math.max(1, this.perMinute)) * this.burst * 2;
+    for (const [key, bucket] of this.buckets) {
+      if (now - bucket.at > Math.max(idle, 10 * 60_000)) this.buckets.delete(key);
+    }
+    while (this.buckets.size > this.max) {
+      const oldest = this.buckets.keys().next().value;
+      if (oldest === undefined) break;
+      this.buckets.delete(oldest);
+    }
+  }
+}
 
 function bearerToken(header: string | undefined): string | undefined {
   const match = /^Bearer\s+(.+)$/i.exec(header?.trim() ?? "");
@@ -78,51 +133,39 @@ function send(
   res.end(JSON.stringify(body));
 }
 
-function rpcError(res: ServerResponse, status: number, code: number, message: string, headers?: Record<string, string>) {
+function rpcError(
+  res: ServerResponse,
+  status: number,
+  code: number,
+  message: string,
+  headers?: Record<string, string>,
+) {
   send(res, status, { jsonrpc: "2.0", error: { code, message }, id: null }, headers);
 }
 
-/** Keep a secret out of anything we log. */
-function redact(text: string, secret?: string): string {
-  if (!secret) return text;
-  return text.split(secret).join("[redacted]");
+/** Thrown when a limiter refuses a request; mapped to 429 with Retry-After. */
+class RateLimited extends Error {
+  constructor(readonly retryAfter: number) {
+    super("rate limit exceeded");
+  }
 }
 
 export async function runHttp(api: ApiConfig, settings: HttpSettings): Promise<void> {
   const identities = new Map<string, Identity>();
-  const buckets = new Map<string, Bucket>();
+  const refusals = new Map<string, CachedRefusal>();
+  const authGlobal = new KeyedBuckets(settings.authAttemptsPerMinute, settings.authAttemptsBurst);
+  const authSource = new KeyedBuckets(settings.sourceAttemptsPerMinute, settings.sourceAttemptsBurst);
+  const userTraffic = new KeyedBuckets(settings.ratePerMinute, settings.rateBurst);
+  const userInflight = new Map<number, number>();
   let inflight = 0;
 
-  /** Token bucket per bearer token hash (or per peer for tokenless requests). */
-  function takeToken(key: string): boolean {
-    if (settings.ratePerMinute <= 0) return true;
-    const now = Date.now();
-    let bucket = buckets.get(key);
-    if (!bucket) {
-      bucket = { tokens: settings.rateBurst, at: now };
-      buckets.set(key, bucket);
+  function sourceKey(req: IncomingMessage): string {
+    if (settings.trustProxy) {
+      const header = req.headers["x-forwarded-for"];
+      const first = (Array.isArray(header) ? header[0] : header)?.split(",")[0]?.trim();
+      if (first) return `addr:${first}`;
     }
-    bucket.tokens = Math.min(
-      settings.rateBurst,
-      bucket.tokens + ((now - bucket.at) / 60_000) * settings.ratePerMinute,
-    );
-    bucket.at = now;
-    if (bucket.tokens < 1) return false;
-    bucket.tokens -= 1;
-    if (buckets.size > MAX_BUCKETS) {
-      const cutoff = now - 10 * 60_000;
-      for (const [id, entry] of buckets) {
-        if (entry.at < cutoff) buckets.delete(id);
-      }
-      // Still over the cap (a burst of distinct tokens): drop the oldest
-      // entries. A dropped bucket only resets that key's limit.
-      while (buckets.size > MAX_BUCKETS) {
-        const oldest = buckets.keys().next().value;
-        if (oldest === undefined) break;
-        buckets.delete(oldest);
-      }
-    }
-    return true;
+    return `addr:${req.socket.remoteAddress ?? "unknown"}`;
   }
 
   function cacheIdentity(hash: string, identity: Identity) {
@@ -141,22 +184,57 @@ export async function runHttp(api: ApiConfig, settings: HttpSettings): Promise<v
     identities.set(hash, identity);
   }
 
+  function cacheRefusal(hash: string) {
+    if (settings.negativeCacheMs <= 0) return;
+    if (refusals.size >= MAX_IDENTITIES) {
+      const now = Date.now();
+      for (const [key, entry] of refusals) {
+        if (entry.expires <= now) refusals.delete(key);
+      }
+      while (refusals.size >= MAX_IDENTITIES) {
+        const oldest = refusals.keys().next().value;
+        if (oldest === undefined) break;
+        refusals.delete(oldest);
+      }
+    }
+    refusals.set(hash, { expires: Date.now() + settings.negativeCacheMs });
+  }
+
   /**
-   * Resolve a presented token to its user through GET /api/me. Results are
-   * cached by token hash for a short TTL; the token itself is never stored.
-   * Returns null for a token the server refuses, throws when the server
-   * cannot answer (mapped to 503, never to a fallback identity).
+   * Resolve a presented token to its user through GET /api/me. Only a cache
+   * miss spends auth-attempt budget, so rotating made-up tokens is capped
+   * globally and per source instead of reaching the API once per token.
+   * Results are cached by token hash for a short TTL; the token is never
+   * stored. Returns null for a token the server refuses and throws
+   * RateLimited when the attempt budget is gone.
    */
-  async function resolveIdentity(token: string): Promise<Identity | null> {
+  async function resolveIdentity(token: string, source: string): Promise<Identity | null> {
     const hash = sha256(token);
     const cached = identities.get(hash);
-    if (cached && cached.expires > Date.now()) return cached;
+    if (cached) {
+      if (cached.expires > Date.now()) return cached;
+      identities.delete(hash);
+    }
+    const refused = refusals.get(hash);
+    if (refused) {
+      if (refused.expires > Date.now()) return null;
+      refusals.delete(hash);
+    }
+
+    const globalRetry = authGlobal.take("global");
+    if (globalRetry) throw new RateLimited(globalRetry);
+    const sourceRetry = authSource.take(source);
+    if (sourceRetry) throw new RateLimited(sourceRetry);
+
     const client = new BreadboardClient(api.server, token);
     let user: User;
     try {
       user = await withTimeout(client.me(), AUTH_TIMEOUT_MS);
     } catch (error) {
-      if (error instanceof ApiError && (error.status === 401 || error.status === 403)) return null;
+      if (error instanceof ApiError && (error.status === 401 || error.status === 403)) {
+        cacheRefusal(hash);
+        return null;
+      }
       throw new Error("authentication service unavailable");
     }
     const identity: Identity = {
@@ -171,6 +249,13 @@ export async function runHttp(api: ApiConfig, settings: HttpSettings): Promise<v
   type BodyResult = { ok: true; value: unknown } | { ok: false };
 
   async function readJsonBody(req: IncomingMessage, res: ServerResponse): Promise<BodyResult> {
+    // Reject an oversized declared body before reading it.
+    const declared = Number(req.headers["content-length"]);
+    if (Number.isFinite(declared) && declared > settings.maxBodyBytes) {
+      rpcError(res, 413, -32600, "request body too large");
+      req.resume();
+      return { ok: false };
+    }
     const chunks: Buffer[] = [];
     let size = 0;
     for await (const chunk of req) {
@@ -187,6 +272,8 @@ export async function runHttp(api: ApiConfig, settings: HttpSettings): Promise<v
       rpcError(res, 400, -32600, "invalid request: empty body");
       return { ok: false };
     }
+    // JSON parsing needs the whole document in memory anyway, so the body
+    // cap times the concurrency caps is the memory bound.
     try {
       return { ok: true, value: JSON.parse(Buffer.concat(chunks).toString("utf8")) };
     } catch {
@@ -210,15 +297,6 @@ export async function runHttp(api: ApiConfig, settings: HttpSettings): Promise<v
         return;
       }
 
-      const rateKey = token ? `token:${sha256(token)}` : `peer:${req.socket.remoteAddress ?? "unknown"}`;
-      if (!takeToken(rateKey)) {
-        // One token refills in 60/rate seconds; never less than one.
-        const retry = Math.max(1, Math.ceil(60 / settings.ratePerMinute));
-        rpcError(res, 429, -32000, "rate limit exceeded", { "retry-after": String(retry) });
-        req.resume();
-        return;
-      }
-
       if (!token) {
         rpcError(res, 401, -32001, "unauthorized", {
           "www-authenticate": 'Bearer realm="breadboard-mcp"',
@@ -227,7 +305,7 @@ export async function runHttp(api: ApiConfig, settings: HttpSettings): Promise<v
         return;
       }
 
-      const identity = await resolveIdentity(token);
+      const identity = await resolveIdentity(token, sourceKey(req));
       if (!identity) {
         rpcError(res, 401, -32001, "unauthorized", {
           "www-authenticate": 'Bearer realm="breadboard-mcp"',
@@ -235,6 +313,11 @@ export async function runHttp(api: ApiConfig, settings: HttpSettings): Promise<v
         req.resume();
         return;
       }
+
+      // Per-user traffic limit after auth: keyed by user, not token, so a
+      // user cannot bypass it by minting more tokens.
+      const trafficRetry = userTraffic.take(`user:${identity.user.id}`);
+      if (trafficRetry) throw new RateLimited(trafficRetry);
 
       if (req.method === "GET" || req.method === "DELETE") {
         rpcError(res, 405, -32000, "method not allowed: stateless server, use POST", {
@@ -254,7 +337,16 @@ export async function runHttp(api: ApiConfig, settings: HttpSettings): Promise<v
         req.resume();
         return;
       }
+      const held = userInflight.get(identity.user.id) ?? 0;
+      if (held >= settings.maxConcurrentPerUser) {
+        rpcError(res, 503, -32000, "too many concurrent requests for this token", {
+          "retry-after": "1",
+        });
+        req.resume();
+        return;
+      }
       inflight += 1;
+      userInflight.set(identity.user.id, held + 1);
       try {
         const body = await readJsonBody(req, res);
         if (!body.ok) return;
@@ -265,6 +357,7 @@ export async function runHttp(api: ApiConfig, settings: HttpSettings): Promise<v
           mode: "http",
           isOwner: identity.isOwner,
           userId: identity.user.id,
+          maxWaitMs: settings.maxWaitMs,
         });
         const transport = new StreamableHTTPServerTransport({
           sessionIdGenerator: undefined,
@@ -278,10 +371,23 @@ export async function runHttp(api: ApiConfig, settings: HttpSettings): Promise<v
         await transport.handleRequest(req, res, body.value);
       } finally {
         inflight -= 1;
+        const left = (userInflight.get(identity.user.id) ?? 1) - 1;
+        if (left <= 0) userInflight.delete(identity.user.id);
+        else userInflight.set(identity.user.id, left);
       }
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      console.error(`breadboard-mcp: request failed: ${redact(message, token)}`);
+      if (error instanceof RateLimited) {
+        rpcError(res, 429, -32000, "rate limit exceeded", {
+          "retry-after": String(error.retryAfter),
+        });
+        req.resume();
+        return;
+      }
+      const message = redactSecrets(
+        error instanceof Error ? error.message : String(error),
+        token,
+      );
+      console.error(`breadboard-mcp: request failed: ${message}`);
       rpcError(res, 503, -32000, "upstream unavailable");
     }
   }
@@ -289,7 +395,9 @@ export async function runHttp(api: ApiConfig, settings: HttpSettings): Promise<v
   const httpServer = createServer((req, res) => {
     void handle(req, res).catch((error) => {
       console.error(
-        `breadboard-mcp: unhandled request error: ${error instanceof Error ? error.message : String(error)}`,
+        `breadboard-mcp: unhandled request error: ${redactSecrets(
+          error instanceof Error ? error.message : String(error),
+        )}`,
       );
       if (!res.headersSent) rpcError(res, 500, -32603, "internal error");
       else res.end();

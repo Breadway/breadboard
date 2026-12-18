@@ -26,6 +26,7 @@ import {
   type IssuePatch,
 } from "@breadboard/api-client";
 import { resolveCommitMetadata } from "./git.js";
+import { redactSecrets } from "./redact.js";
 import type { McpMode } from "./config.js";
 
 const LINK_KINDS = ["blocks", "blocked-by", "relates-to"] as const;
@@ -239,6 +240,8 @@ export interface ServerOptions {
   userId?: number;
   /** stdio only: the agent name from config. HTTP identities are per caller. */
   configuredAgent?: string;
+  /** HTTP only: longest chat_wait hold before returning timed_out. */
+  maxWaitMs?: number;
 }
 
 /** Bound the identity map: a long-lived hosted process sees many sessions. */
@@ -246,6 +249,7 @@ const MAX_IDENTITIES = 2048;
 
 export function createBreadboardServer(options: ServerOptions): McpServer {
   const { client, serverUrl, mode, isOwner } = options;
+  const maxWaitMs = options.maxWaitMs ?? 25_000;
   const scope: RequestScope = {
     mode,
     client,
@@ -341,7 +345,11 @@ function startKeepalive(key: string, agent: string) {
         if (t) clearInterval(t);
         keepalives.delete(id);
       } else {
-        console.error(`breadboard keepalive failed for ${key}/${agent}: ${e instanceof Error ? e.message : String(e)}`);
+        console.error(
+          `breadboard keepalive failed for ${key}/${agent}: ${redactSecrets(
+            e instanceof Error ? e.message : String(e),
+          )}`,
+        );
       }
     });
   }, KEEPALIVE_MS);
@@ -1483,8 +1491,12 @@ tool(
     run(async () => {
       const name = chatAgent(agent_name);
       const roomId = await resolveChatRoom(name, room, peer);
-      const infinite = timeout === "inf";
-      const waitMs = infinite ? Infinity : (timeout ?? 25) * 1000;
+      // A hosted caller holds a concurrency slot while it waits, so a long or
+      // infinite poll is capped there: the client gets timed_out and can
+      // re-issue instead of starving every other user.
+      const requested = timeout === "inf" ? Infinity : (timeout ?? 25) * 1000;
+      const waitMs = mode === "http" ? Math.min(requested, maxWaitMs) : requested;
+      const infinite = waitMs === Infinity;
       const deadline = infinite ? Infinity : Date.now() + waitMs;
 
       let seen = after;

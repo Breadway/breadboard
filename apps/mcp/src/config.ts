@@ -24,14 +24,30 @@ export interface HttpSettings {
   port: number;
   /** Largest accepted MCP request body, in bytes. */
   maxBodyBytes: number;
-  /** Per-token request refill per minute. 0 disables the limiter. */
+  /** Per-user request refill per minute after auth. 0 disables the limiter. */
   ratePerMinute: number;
-  /** Per-token burst capacity. */
+  /** Per-user burst capacity. */
   rateBurst: number;
+  /** Token validations per minute across the whole process. 0 disables. */
+  authAttemptsPerMinute: number;
+  /** Token validation burst across the whole process. */
+  authAttemptsBurst: number;
+  /** Token validations per minute from one source address. 0 disables. */
+  sourceAttemptsPerMinute: number;
+  /** Token validation burst from one source address. */
+  sourceAttemptsBurst: number;
   /** Requests handled at once before the server answers 503. */
   maxConcurrent: number;
+  /** Requests one user may hold at once, so one caller cannot starve the rest. */
+  maxConcurrentPerUser: number;
   /** How long a validated token stays cached, in ms. 0 validates every request. */
   authCacheMs: number;
+  /** How long a refused token stays cached, in ms. */
+  negativeCacheMs: number;
+  /** Longest chat_wait hold in HTTP mode, in ms; the client re-issues. */
+  maxWaitMs: number;
+  /** Read the first X-Forwarded-For hop for source limits (behind a trusted proxy). */
+  trustProxy: boolean;
 }
 
 export interface Settings {
@@ -142,11 +158,26 @@ export function loadSettings(argv: string[]): Settings {
     http: {
       host: host ?? strEnv("BREADBOARD_MCP_HOST") ?? "127.0.0.1",
       port: resolvedPort,
-      maxBodyBytes: intEnv("BREADBOARD_MCP_MAX_BODY_BYTES", 16 * MiB),
+      // The artifact route accepts 72 MiB of base64 (MAX_BASE64_BODY_BYTES,
+      // a 50 MiB decoded CI log) and the tool documents 10/25/50 MB uploads.
+      // 80 MiB carries the largest documented upload plus JSON-RPC overhead.
+      maxBodyBytes: intEnv("BREADBOARD_MCP_MAX_BODY_BYTES", 80 * MiB),
       ratePerMinute: intEnv("BREADBOARD_MCP_RATE_PER_MIN", 120),
       rateBurst: intEnv("BREADBOARD_MCP_RATE_BURST", 60),
-      maxConcurrent: Math.max(1, intEnv("BREADBOARD_MCP_MAX_CONCURRENT", 32)),
+      authAttemptsPerMinute: intEnv("BREADBOARD_MCP_AUTH_ATTEMPTS_PER_MIN", 300),
+      authAttemptsBurst: intEnv("BREADBOARD_MCP_AUTH_ATTEMPTS_BURST", 100),
+      sourceAttemptsPerMinute: intEnv("BREADBOARD_MCP_SOURCE_ATTEMPTS_PER_MIN", 60),
+      sourceAttemptsBurst: intEnv("BREADBOARD_MCP_SOURCE_ATTEMPTS_BURST", 30),
+      // Buffered bodies are the memory bound: 8 concurrent requests at the
+      // 80 MiB cap is under 1 GiB of body data in the worst case.
+      maxConcurrent: Math.max(1, intEnv("BREADBOARD_MCP_MAX_CONCURRENT", 8)),
+      maxConcurrentPerUser: Math.max(1, intEnv("BREADBOARD_MCP_MAX_CONCURRENT_PER_USER", 4)),
       authCacheMs: intEnv("BREADBOARD_MCP_AUTH_CACHE_MS", 30_000),
+      negativeCacheMs: intEnv("BREADBOARD_MCP_NEGATIVE_CACHE_MS", 5_000),
+      maxWaitMs: Math.max(1_000, intEnv("BREADBOARD_MCP_HTTP_MAX_WAIT_MS", 25_000)),
+      trustProxy: ["1", "true", "yes", "on"].includes(
+        (strEnv("BREADBOARD_MCP_TRUST_PROXY") ?? "").toLowerCase(),
+      ),
     },
   };
 }
