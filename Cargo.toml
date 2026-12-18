@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "crates/breadboard-agent-runner",
     "crates/breadboard-core",
     "crates/breadboard-server",
     "crates/breadboard-client",

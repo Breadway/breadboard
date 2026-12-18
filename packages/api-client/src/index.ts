@@ -1047,6 +1047,53 @@ export interface AgentRosterEntry {
   /** Resolved orchestrator: the parent name first, then the parent session. */
   orchestrator?: string | null;
   orchestrator_session_id?: string | null;
+  /** Latest launch attempt for this name (BB-156), when launched from the form. */
+  launch_id?: number | null;
+  launch_machine?: string | null;
+  launch_area?: string | null;
+  launch_model?: string | null;
+  /** True when the latest launch marked this agent persistent. */
+  persistent: boolean;
+  restart_policy?: string | null;
+  /** `pending`, `launched` or `failed` for the latest attempt. */
+  launch_status?: string | null;
+  /** Why the latest launch failed; shown on the card. */
+  launch_error?: string | null;
+}
+
+/** `POST /api/agents/launch` body (BB-156). Operator only. */
+export interface AgentLaunchRequest {
+  agent_name: string;
+  machine: string;
+  area?: string;
+  model: string;
+  opening_prompt?: string;
+  persistent?: boolean;
+  /** `off`, `always` or `on-failure`; requires persistent unless off. */
+  restart_policy?: string;
+}
+
+/** One `agent_launches` row, as returned by the launch endpoint. */
+export interface AgentLaunchRecord {
+  launch_id: number;
+  agent_name: string;
+  machine: string;
+  area?: string;
+  model?: string;
+  persistent: boolean;
+  restart_policy: string;
+  status: "pending" | "launched" | "failed";
+  session_id?: string | null;
+  error?: string | null;
+  requested_by_login?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+/** One configured launch machine for the form. No URL or secret is exposed. */
+export interface AgentLaunchMachine {
+  name: string;
+  available: boolean;
 }
 
 /** One typed action in an agent's activity timeline. */
@@ -1460,6 +1507,15 @@ export class BreadboardClient {
   listAgentRoster = () => this.req<AgentRosterEntry[]>("GET", "/api/agents/roster");
   registerAgent = (body: AgentRegister = {}) =>
     this.req<AgentRegistration>("POST", "/api/agents/register", body);
+  /** Create and launch an agent on a chosen machine (BB-156). Operator only;
+   *  a recorded failure throws ApiError carrying the server's reason, and the
+   *  failed attempt is already visible on the roster. */
+  launchAgent = (body: AgentLaunchRequest) =>
+    this.req<AgentLaunchRecord>("POST", "/api/agents/launch", body);
+  listLaunchMachines = () =>
+    this.req<AgentLaunchMachine[]>("GET", "/api/agents/launch-machines");
+  launchNameSuggestions = () =>
+    this.req<{ names: string[] }>("GET", "/api/agents/launch-names");
   killAgent = (name: string) =>
     this.req<AgentRemoval>("POST", `/api/agents/${encodeURIComponent(name)}/kill`);
   pauseAgent = (name: string) =>

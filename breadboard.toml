@@ -142,3 +142,16 @@ enabled = false                             # BREADBOARD_APPROVALS_NOTIFICATIONS
 # url   = "http://127.0.0.1:7601"            # BREADBOARD_APPROVALS_NOTIFICATIONS_URL
 # token = ""                                # BREADBOARD_APPROVALS_NOTIFICATIONS_TOKEN
 app     = "breadboard"                      # BREADBOARD_APPROVALS_NOTIFICATIONS_APP
+
+# Agent launches (BB-156): machines that can start agents through their own
+# runner service. Each machine runs breadboard-agent-runner with the same
+# secret named here; the server sends a signed typed job and never runs shell.
+# With no machines configured, every launch fails closed with the reason
+# recorded on the agent card.
+# [launch]
+# timeout_secs = 30
+#
+# [[launch.machines]]
+# name       = "hermes"
+# url        = "http://127.0.0.1:7690"
+# secret_env = "BREADBOARD_LAUNCH_SECRET_HERMES"

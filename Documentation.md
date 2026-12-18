@@ -459,7 +459,11 @@ issues. Markdown imports use the same issue-creation rule.
 | `GET` | `/api/agents` | live agent claims (each joined with its issue key/title/status), exclusive first then intents, most-recent heartbeat first |
 | `GET` | `/api/agents/status` | server-side roll-up mirroring the opencode `bb-status` widget line: `{ total, live, stale, queued, done, active, review, verifying, blocked, remaining, line, claims[] }`. Counts cover exclusive work only; `queued` counts intents, and the line adds `N queued` when any exist |
 | `POST` | `/api/agents/register` | `{ agent_name?, session_id?, session_title?, host?, pid?, note?, parent_session_id?, orchestrator? }`: upsert this session and refresh `last_seen`. Omit `agent_name` for a unique curated name, or to reuse the name the session already holds (one name per session). An explicit `agent_name` different from that session's existing name is refused with `409` and `rename_required`; use the rename route. `session_title` is the human-readable OpenCode title (the chat plugin reports it); a trimmed non-empty value replaces the stored title, while an omitted or empty value never clears one. `parent_session_id` is the OpenCode parent (the chat plugin reports it); `orchestrator` is an optional known name stored as the explicit `parent_agent_name` edge, which wins on display and may point at a sessionless agent, while its registered session (when any) is kept for fallback. Returns `{ agent_name, alternatives[], live, paused, session_id, session_title, parent_session_id, parent_agent_name, orchestrator, orchestrator_session_id }`; registration refreshes a paused name without unpausing it. `200` |
-| `GET` | `/api/agents/roster` | the union of `agent_sessions`, `agent_profiles` and `agent_claims`, deduplicated by lowercased name: `{ agent_name, session_id, session_title, host, pid, note, first_seen, last_seen, live, paused, status, abandoned, abandoned_reason, message, state, claim_count, exclusive_count, intent_count, exclusive_limit, orchestrator_exclusive_count, orchestrator_exclusive_limit, user_id, login, paused_by, paused_by_login, paused_at, pinned, pinned_by, pinned_by_login, pinned_at, hidden, hidden_by, hidden_by_login, hidden_at, parent_session_id, parent_agent_name, orchestrator, orchestrator_session_id }`. `session_title` is the human-readable OpenCode title reported at registration and omitted when no title was ever supplied. `live` is a heartbeat inside 120 seconds on a name that is not paused; `status` is `live`, `stale` or `paused`. `abandoned` is true when the next maintenance pass would remove the row: no claims, no chat membership or DM, no open review request, not paused, not pinned, and a heartbeat older than `agents.ephemeral_prune_after_hours` for a sessionless row or `agents.prune_after_hours` for a row with a session id; `abandoned_reason` explains it. Hidden rows are still returned so clients can count and reveal them. `orchestrator` is resolved name-first from `parent_agent_name`, then from `parent_session_id` matched against another roster entry's `session_id`; when neither matches, the raw link stays populated and `orchestrator` is omitted so clients can show it. `exclusive_limit` is the per-agent claim cap and `orchestrator_exclusive_count` / `orchestrator_exclusive_limit` are the live usage and cap for the whole tree this name belongs to (an unlinked agent is its own one-name tree) |
+| `GET` | `/api/agents/roster` | the union of `agent_sessions`, `agent_profiles` and `agent_claims`, deduplicated by lowercased name: `{ agent_name, session_id, session_title, host, pid, note, first_seen, last_seen, live, paused, status, abandoned, abandoned_reason, message, state, claim_count, exclusive_count, intent_count, exclusive_limit, orchestrator_exclusive_count, orchestrator_exclusive_limit, user_id, login, paused_by, paused_by_login, paused_at, pinned, pinned_by, pinned_by_login, pinned_at, hidden, hidden_by, hidden_by_login, hidden_at, parent_session_id, parent_agent_name, orchestrator, orchestrator_session_id, launch_id, launch_machine, launch_area, launch_model, persistent, restart_policy, launch_status, launch_error }`. `session_title` is the human-readable OpenCode title reported at registration and omitted when no title was ever supplied. `live` is a heartbeat inside 120 seconds on a name that is not paused; `status` is `live`, `stale` or `paused`. `abandoned` is true when the next maintenance pass would remove the row: no claims, no chat membership or DM, no open review request, not paused, not pinned, and a heartbeat older than `agents.ephemeral_prune_after_hours` for a sessionless row or `agents.prune_after_hours` for a row with a session id; `abandoned_reason` explains it. Hidden rows are still returned so clients can count and reveal them. `orchestrator` is resolved name-first from `parent_agent_name`, then from `parent_session_id` matched against another roster entry's `session_id`; when neither matches, the raw link stays populated and `orchestrator` is omitted so clients can show it. `exclusive_limit` is the per-agent claim cap and `orchestrator_exclusive_count` / `orchestrator_exclusive_limit` are the live usage and cap for the whole tree this name belongs to (an unlinked agent is its own one-name tree). The `launch_*` fields come from the newest `agent_launches` row for the name (BB-156) and are present only for agents created through the launch form: `launch_machine` also wins over the registration-reported `host`; `persistent` marks a persistent launch (a successful one also pins the row); `launch_status` is `pending`, `launched` or `failed`, and `launch_error` carries the failure reason shown on the card. A name whose only trace is a failed launch still gets a roster entry, and it is never marked `abandoned` |
+
+| `POST` | `/api/agents/launch` | `{ agent_name, machine, area?, model, opening_prompt?, persistent?, restart_policy? }`: create and launch an agent on the chosen machine (BB-156). Operator only: requires a human principal on the instance owner account, so agent credentials are refused (403). Field validation failures are `400` with no row. Every later attempt is recorded in `agent_launches`: `200` with the launch record when the machine runner reports a session id, `409` when refused before the runner call (machine not configured or not launchable, name already live, another launch for the name still in flight), `502` when the runner call itself fails (unreachable, error response, or no session id reported); failures answer `{ error, launch }` and the reason shows on the agent card. The server sends a typed HMAC-signed job to the configured `[[launch.machines]]` runner and never executes shell; there is no fallback to another machine, and launching creates no claim. `restart_policy` is `off`, `always` or `on-failure` and requires `persistent` unless `off` |
+| `GET` | `/api/agents/launch-machines` | configured launch machines for the launch form: `[{ name, available }]`; `available` means the machine has a runner URL and a resolvable secret. URLs and secrets are never exposed. Operator only, like launch |
+| `GET` | `/api/agents/launch-names` | `{ names[] }`: up to 8 free curated agent names (known roster names excluded) for the launch form picker. Operator only, like launch |
 | `POST` | `/api/agents/{name}/kill` | remove the lowercased name: release every claim it holds (exclusive and intent), delete its session row, profile, hidden flag and chat push/subscription/read state, write one server-side `agent_removals` audit row, and emit `agent.removed`. Returns `{ agent_name, removed, claims_released, profile_removed }`. `404` for an unknown name, with no row created (BB-145) |
 | `POST` | `/api/agents/{name}/pause` | pause a known name: keep its claims, profile and roster row, set `paused_by`/`paused_at`, drop pending chat pushes and emit `agent.paused`. New claims are refused with `403`; heartbeats and registration still refresh the row. Idempotent. `404` for an unknown name |
 | `POST` | `/api/agents/{name}/resume` | clear the pause flag and emit `agent.resumed`. Idempotent. `404` for an unknown name |
@@ -553,6 +557,53 @@ full but prices only the cycle the allowance applies to.
 **IssuePatch**: every field optional; absent = unchanged. `title`, `body`,
 `status`, `priority` take a value. `estimate`, `assignee_id`, `epic_id`,
 `cycle_id` accept `null` to clear. `labels` and `links` replace the whole set.
+
+### Agent launches and runners (BB-156)
+
+`POST /api/agents/launch` creates an agent on a chosen machine. The server
+never executes shell and never chooses the machine itself: each machine in
+`[[launch.machines]]` runs its own allowlisted runner
+(`crates/breadboard-agent-runner`), and the server sends it one typed job per
+launch attempt. Every attempt past field validation is recorded in
+`agent_launches` (migration 0039); failures fail closed, stay on the agent
+card with their reason (`launch_error` on the roster entry), and never fall
+back to another machine. A name that is already live on a session, or has a
+launch still in flight, is refused before the runner is called, so launching
+cannot duplicate a session identity. Launching creates no claim: the started
+session registers and claims under the normal exclusivity and budget rules.
+
+Server configuration (every key optional; with no machines configured every
+launch fails closed with a recorded reason):
+
+```toml
+[launch]
+timeout_secs = 30             # runner answer deadline, clamped to 1..=120
+
+[[launch.machines]]
+name       = "hermes"
+url        = "http://127.0.0.1:7690"   # this machine's runner base URL
+secret_env = "BREADBOARD_LAUNCH_SECRET_HERMES"  # env var holding the HMAC secret
+```
+
+Runner contract: `POST {url}/v1/launch` with `x-breadboard-timestamp` (unix
+seconds, 300 second skew window) and `x-breadboard-signature` (hex
+HMAC-SHA256 of `{timestamp}.{body}` under the machine secret). The body is
+the typed job `{ launch_id, agent_name, machine, area, model,
+opening_prompt, persistent, restart_policy }` with strict decoding: unknown
+fields are refused, the machine must be the runner's own, and field bounds
+match the server. The runner executes only its own configured argv template
+(`BREADBOARD_RUNNER_COMMAND`, a JSON array with `{agent_name}`, `{machine}`,
+`{area}`, `{model}`, `{launch_id}` and `{prompt}` placeholders) and answers
+`{ session_id, machine, launch_id }`; command stderr is never echoed back.
+See `crates/breadboard-agent-runner/README.md` for runner environment
+configuration.
+
+A successful persistent launch pins the roster row (`pinned_by` set), which
+is what keeps automatic roster prune from removing a persistent agent, and
+records its `restart_policy` (`off`, `always` or `on-failure`) on the launch
+row and roster entry. Installing and configuring runners on real machines is
+operator deployment work: until a machine is configured here and its runner
+answers, launches to it fail closed with the reason on the card.
 
 ### Review requests
 

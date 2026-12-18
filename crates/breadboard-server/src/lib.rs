@@ -21,6 +21,7 @@ pub mod git;
 pub mod github;
 pub mod http;
 pub mod import;
+pub mod launch;
 pub mod names;
 pub mod notify;
 pub mod reviews;
