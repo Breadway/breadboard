@@ -3285,7 +3285,16 @@ pub async fn insert_claim(
                 message: input.message.clone().map(Some),
             };
             let claim = update_claim_row(db, id, &upd, &ts).await?;
-            crate::usage::link_session_issue(db, session_id.as_deref(), issue.id).await?;
+            // Same auxiliary-write rule as the insert path below (BB-122):
+            // the re-claim refresh already committed, so a busy failure in
+            // this usage link must not report the claim as failed.
+            if let Err(error) = crate::db::retry_transient(AppError::is_busy, || {
+                crate::usage::link_session_issue(db, session_id.as_deref(), issue.id)
+            })
+            .await
+            {
+                tracing::warn!(claim_id = id, error = %error, "usage session link after intent re-claim failed");
+            }
             return Ok(claim);
         }
     }
@@ -3420,7 +3429,16 @@ pub async fn insert_claim(
                         head_sha: input.head_sha.clone().map(Some),
                         message: input.message.clone().map(Some),
                     };
-                    crate::usage::link_session_issue(db, session_id.as_deref(), issue.id).await?;
+                    // Auxiliary usage link, as at the insert site (BB-122):
+                    // retry transient contention, then warn and proceed to
+                    // the claim update instead of failing the re-claim.
+                    if let Err(error) = crate::db::retry_transient(AppError::is_busy, || {
+                        crate::usage::link_session_issue(db, session_id.as_deref(), issue.id)
+                    })
+                    .await
+                    {
+                        tracing::warn!(claim_id = id, error = %error, "usage session link before intent loser update failed");
+                    }
                     return update_claim_row(db, id, &upd, &ts).await;
                 }
             }
