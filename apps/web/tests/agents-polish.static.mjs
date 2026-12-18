@@ -10,8 +10,12 @@ import { fileURLToPath } from "node:url";
 // row-wise in roster order instead of balancing CSS columns, and the
 // commits panel must not repeat "model unknown" in a header chip on top
 // of the per-row marker. Item 6 of the bundle (the missing space before
-// the hidden-claims parenthesis) was already fixed on main; the last
-// assertion pins that so it does not regress.
+// the hidden-claims parenthesis) was only claimed fixed on main: the
+// source pattern passed this check while compiled output still trimmed
+// the leading space inside the if block. BB-148 pins the explicit space
+// expression instead, plus the hidden-with-claims definition (all claim
+// modes, matching the hide toast) and the card role (group, not button,
+// so nested controls stay exposed to assistive tech).
 //
 // Run: node apps/web/tests/agents-polish.static.mjs (from apps/web)
 
@@ -41,8 +45,18 @@ assert.ok(
   "the card grid no longer balances CSS columns",
 );
 assert.ok(
-  agents.includes("{hiddenCount} hidden{#if hiddenWithClaims} ("),
-  "the hidden-claims parenthesis keeps its leading space",
+  agents.includes("{hiddenCount} hidden{#if hiddenWithClaims}{' '}("),
+  "the hidden-claims parenthesis keeps its leading space via an explicit space expression",
+);
+assert.ok(
+  agents.includes("hiddenGroups.filter((g) => g.claims.length > 0)"),
+  "hidden-with-claims counts all claim modes like the hide toast claim_count",
+);
+const cardStart = agents.indexOf("{#snippet agentCard");
+const cardHead = agents.slice(cardStart, agents.indexOf("<header", cardStart));
+assert.ok(
+  cardHead.includes('role="group"') && !cardHead.includes('role="button"'),
+  "agent cards are groups, not buttons, so nested controls stay exposed",
 );
 assert.ok(
   !commits.includes("warnchip") && !commits.includes(">models unknown<"),
@@ -53,4 +67,4 @@ assert.ok(
   "an unknown model is still marked once per affected row",
 );
 
-console.log("agents-polish static checks passed: 8 assertions over Agents and Commits");
+console.log("agents-polish static checks passed: 10 assertions over Agents and Commits");
