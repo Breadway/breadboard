@@ -4391,6 +4391,55 @@ fn alternatives_suffix(alternatives: &[String]) -> String {
     }
 }
 
+/// Bind an unbound agent credential to the identity it registered (BB-296).
+/// Only a token row still owned by the user and still unbound is updated, so
+/// a racing request cannot overwrite an existing binding. A repeated bind to
+/// the same canonical identity is idempotent; a competing identity is refused.
+pub async fn bind_unbound_agent_token(
+    db: &SqlitePool,
+    token_id: i64,
+    user_id: i64,
+    raw_agent_name: &str,
+) -> AppResult<()> {
+    let name = names::normalize(raw_agent_name);
+    let updated = sqlx::query(
+        "UPDATE api_tokens
+            SET principal_agent_name = ?1
+          WHERE id = ?2
+            AND user_id = ?3
+            AND principal_kind = 'agent'
+            AND (principal_agent_name IS NULL OR trim(principal_agent_name) = '')",
+    )
+    .bind(&name)
+    .bind(token_id)
+    .bind(user_id)
+    .execute(db)
+    .await?
+    .rows_affected();
+    if updated == 1 {
+        return Ok(());
+    }
+    let existing: Option<Option<String>> = sqlx::query_scalar(
+        "SELECT principal_agent_name FROM api_tokens
+          WHERE id = ?1 AND user_id = ?2 AND principal_kind = 'agent'",
+    )
+    .bind(token_id)
+    .bind(user_id)
+    .fetch_optional(db)
+    .await?;
+    match existing.flatten() {
+        Some(bound) if names::normalize(&bound).replace(' ', "-") == name.replace(' ', "-") => {
+            Ok(())
+        }
+        Some(_) => Err(AppError::forbidden_msg(
+            "agent_name does not match this credential's agent identity",
+        )),
+        None => Err(AppError::forbidden_msg(
+            "this agent credential cannot be bound to an identity",
+        )),
+    }
+}
+
 /// Register or refresh one session. No `agent_name` assigns a unique curated
 /// name; the response also carries a few alternatives.
 pub async fn register_agent(

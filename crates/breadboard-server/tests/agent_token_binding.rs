@@ -298,6 +298,221 @@ async fn unnamed_agent_token_fails_closed_on_claims() {
     assert_eq!(status, 403, "unnamed credential claim refused: {refused}");
 }
 
+/// BB-296: an unbound agent credential has no self-service path to an
+/// identity if registration refuses every presented name. name_agent
+/// registers with the chosen name, so that first registration must succeed
+/// and bind the token to the name; the follow-up agent message it sends then
+/// passes the bound rule.
+#[tokio::test]
+async fn unbound_agent_token_name_agent_bootstrap_binds_and_succeeds() {
+    let app = tu::spawn().await;
+    let c = reqwest::Client::new();
+    let base = format!("http://{}", app.addr);
+    let human = format!("Bearer {}", app.token);
+    ensure_project(&c, &base, &human).await;
+    let key = create_issue(&c, &base, &human, "bootstrap work").await;
+    let agent = install_agent_token(&app, "bootstrap-token-value", None).await;
+
+    let res = c
+        .post(format!("{base}/api/agents/register"))
+        .header("authorization", &agent)
+        .json(&json!({
+            "agent_name": "fresh-agent",
+            "session_id": "ses_fresh",
+            "host": "hermes",
+        }))
+        .send()
+        .await
+        .unwrap();
+    let status = res.status().as_u16();
+    let body: Value = res.json().await.unwrap();
+    assert_eq!(status, 200, "unbound name_agent registration: {body}");
+    assert_eq!(body["agent_name"], "fresh-agent");
+
+    let bound: Option<String> = sqlx::query_scalar(
+        "SELECT principal_agent_name FROM api_tokens WHERE token_hash = ?1",
+    )
+    .bind(sha256_hex("bootstrap-token-value"))
+    .fetch_one(&app.db)
+    .await
+    .unwrap();
+    assert_eq!(bound.as_deref(), Some("fresh-agent"));
+
+    let res = c
+        .put(format!("{base}/api/agents/message"))
+        .header("authorization", &agent)
+        .json(&json!({ "agent_name": "fresh-agent", "message": "named at last" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 200, "agent message after bootstrap");
+
+    let (status, claimed) = claim(&c, &base, &agent, &key, "fresh-agent", "ses_fresh").await;
+    assert_eq!(status, 201, "claim after bootstrap: {claimed}");
+}
+
+/// BB-296 boundary: before it registers a name the unbound credential still
+/// fails closed on ordinary agent writes, and none of those writes creates a
+/// binding behind its back.
+#[tokio::test]
+async fn unbound_agent_token_ordinary_writes_still_fail_closed() {
+    let app = tu::spawn().await;
+    let c = reqwest::Client::new();
+    let base = format!("http://{}", app.addr);
+    let human = format!("Bearer {}", app.token);
+    ensure_project(&c, &base, &human).await;
+    register(&c, &base, &human, "bound-agent", "ses_bound").await;
+    let key = create_issue(&c, &base, &human, "still closed").await;
+    let agent = install_agent_token(&app, "closed-token-value", None).await;
+
+    let (status, refused) = claim(&c, &base, &agent, &key, "bound-agent", "ses_bound").await;
+    assert_eq!(status, 403, "ordinary claim refused: {refused}");
+    assert!(
+        refused["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("carries no agent identity"),
+        "{refused}"
+    );
+
+    let res = c
+        .put(format!("{base}/api/agents/message"))
+        .header("authorization", &agent)
+        .json(&json!({ "agent_name": "bound-agent", "message": "not yet" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 403, "ordinary message write refused");
+
+    let still: Option<String> = sqlx::query_scalar(
+        "SELECT principal_agent_name FROM api_tokens WHERE token_hash = ?1",
+    )
+    .bind(sha256_hex("closed-token-value"))
+    .fetch_one(&app.db)
+    .await
+    .unwrap();
+    assert_eq!(still, None, "ordinary writes leave the token unbound");
+}
+
+/// BB-296: the bootstrap path must not weaken bound credentials. A bound
+/// token presenting another name, or omitting its name, still fails on
+/// registration and keeps its original binding.
+#[tokio::test]
+async fn bound_agent_token_mismatched_name_still_rejected() {
+    let app = tu::spawn().await;
+    let c = reqwest::Client::new();
+    let base = format!("http://{}", app.addr);
+    let human = format!("Bearer {}", app.token);
+    register(&c, &base, &human, "bound-agent", "ses_bound").await;
+    register(&c, &base, &human, "other-agent", "ses_other").await;
+    let agent = install_agent_token(&app, "bound-register-token", Some("bound-agent")).await;
+
+    let res = c
+        .post(format!("{base}/api/agents/register"))
+        .header("authorization", &agent)
+        .json(&json!({ "agent_name": "other-agent", "session_id": "ses_other" }))
+        .send()
+        .await
+        .unwrap();
+    let status = res.status().as_u16();
+    let body: Value = res.json().await.unwrap();
+    assert_eq!(status, 403, "mismatched registration refused: {body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("does not match"),
+        "{body}"
+    );
+
+    let res = c
+        .post(format!("{base}/api/agents/register"))
+        .header("authorization", &agent)
+        .json(&json!({ "session_id": "ses_bound" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        res.status().as_u16(),
+        403,
+        "bound registration omitting the name refused"
+    );
+
+    let bound: Option<String> = sqlx::query_scalar(
+        "SELECT principal_agent_name FROM api_tokens WHERE token_hash = ?1",
+    )
+    .bind(sha256_hex("bound-register-token"))
+    .fetch_one(&app.db)
+    .await
+    .unwrap();
+    assert_eq!(bound.as_deref(), Some("bound-agent"));
+}
+
+/// BB-296: suggest_agent_names in the MCP registers before returning names,
+/// and that registration is nameless when the process has no configured
+/// name. Under an unbound credential it must succeed instead of failing with
+/// binding_missing_proven, bind the server-assigned name, and keep the bound
+/// rename path open so the caller can still pick a suggested alternative.
+#[tokio::test]
+async fn unbound_agent_token_nameless_registration_for_suggestions_binds() {
+    let app = tu::spawn().await;
+    let c = reqwest::Client::new();
+    let base = format!("http://{}", app.addr);
+    let agent = install_agent_token(&app, "suggest-token-value", None).await;
+
+    let res = c
+        .post(format!("{base}/api/agents/register"))
+        .header("authorization", &agent)
+        .json(&json!({ "session_id": "ses_suggest", "host": "hermes" }))
+        .send()
+        .await
+        .unwrap();
+    let status = res.status().as_u16();
+    let body: Value = res.json().await.unwrap();
+    assert_eq!(status, 200, "unbound nameless registration: {body}");
+    let assigned = body["agent_name"].as_str().unwrap().to_string();
+    let alternatives: Vec<String> = body["alternatives"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect();
+    assert!(!assigned.is_empty(), "{body}");
+    assert!(!alternatives.is_empty(), "suggestions need alternatives: {body}");
+
+    let bound: Option<String> = sqlx::query_scalar(
+        "SELECT principal_agent_name FROM api_tokens WHERE token_hash = ?1",
+    )
+    .bind(sha256_hex("suggest-token-value"))
+    .fetch_one(&app.db)
+    .await
+    .unwrap();
+    assert_eq!(bound.as_deref(), Some(assigned.as_str()));
+
+    let chosen = &alternatives[0];
+    let res = c
+        .post(format!("{base}/api/agents/{assigned}/rename"))
+        .header("authorization", &agent)
+        .json(&json!({ "new_name": chosen, "session_id": "ses_suggest" }))
+        .send()
+        .await
+        .unwrap();
+    let status = res.status().as_u16();
+    let body: Value = res.json().await.unwrap();
+    assert_eq!(status, 200, "rename to suggested name: {body}");
+    assert_eq!(body["agent_name"], chosen.as_str());
+
+    let bound: Option<String> = sqlx::query_scalar(
+        "SELECT principal_agent_name FROM api_tokens WHERE token_hash = ?1",
+    )
+    .bind(sha256_hex("suggest-token-value"))
+    .fetch_one(&app.db)
+    .await
+    .unwrap();
+    assert_eq!(bound.as_deref(), Some(chosen.as_str()));
+}
+
 #[tokio::test]
 async fn token_binding_follows_a_rename_by_the_holding_session() {
     let app = tu::spawn().await;
