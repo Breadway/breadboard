@@ -638,3 +638,204 @@ async fn migration_0031_repairs_borrowed_commit_identity() {
     assert!(activity.contains("by buttered crumpet"), "{activity}");
     assert!(!activity.contains("ciabatta captain"), "{activity}");
 }
+
+/// BB-225: the two further attributions written under the same borrowed
+/// session are corrected to the claiming agent, and decoy rows in another
+/// repo or with another sha are not touched.
+#[tokio::test]
+async fn migration_0038_repairs_the_remaining_borrowed_commit_identities() {
+    let tmp = tempfile::tempdir().unwrap();
+    let pool = SqlitePool::connect(&format!(
+        "sqlite://{}?mode=rwc",
+        tmp.path().join("commit-identity-0038.db").display()
+    ))
+    .await
+    .unwrap();
+    for sql in migrations_before("0038") {
+        sqlx::raw_sql(&sql).execute(&pool).await.unwrap();
+    }
+
+    sqlx::query(
+        "INSERT INTO users (forgejo_id, login, display_name) VALUES (1, 'tester', 'Tester')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO projects (id, key, name, next_number) VALUES (1, 'COMMIT', 'Commit', 1)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    for (id, key) in [(1_i64, "BB-198"), (2_i64, "BB-206")] {
+        sqlx::query(
+            "INSERT INTO issues
+                (id, key, project_id, title, created_at, updated_at)
+             VALUES (?1, ?2, 1, 'borrowed identity', '2026-11-10T10:00:00Z',
+                     '2026-11-10T10:00:00Z')",
+        )
+        .bind(id)
+        .bind(key)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    let borrowed = "ses_e3af688a2ffeVHhZrE50ZBqNu6";
+    // (id, repo, sha, issue_id, issue_key, agent, model)
+    let rows = [
+        (
+            4_i64,
+            "Breadway/breadboard",
+            "9919ea3baf22b511b1f5a29ada7c9b6eababc8b1",
+            1_i64,
+            "BB-198",
+            "ciabatta captain",
+            "deepseek-v4.1-flash",
+        ),
+        (
+            5_i64,
+            "Breadway/breadboard",
+            "0d4f7cfe7112867e39f7ce8e340d23da65102c7b",
+            2_i64,
+            "BB-206",
+            "crumb cartographer",
+            "opencode-go/deepseek-v4.1-flash",
+        ),
+        // Decoys: right ids, but another repo, another sha, or another agent.
+        (
+            6_i64,
+            "Breadway/other",
+            "9919ea3baf22b511b1f5a29ada7c9b6eababc8b1",
+            1_i64,
+            "BB-198",
+            "ciabatta captain",
+            "deepseek-v4.1-flash",
+        ),
+        (
+            7_i64,
+            "Breadway/breadboard",
+            "11119ea3baf22b511b1f5a29ada7c9b6eababc8b1",
+            1_i64,
+            "BB-198",
+            "ciabatta captain",
+            "deepseek-v4.1-flash",
+        ),
+        (
+            8_i64,
+            "Breadway/breadboard",
+            "0d4f7cfe7112867e39f7ce8e340d23da65102c7c",
+            2_i64,
+            "BB-206",
+            "someone else",
+            "opencode-go/deepseek-v4.1-flash",
+        ),
+    ];
+    for (id, repo, sha, issue_id, issue_key, agent, model) in rows {
+        sqlx::query(
+            "INSERT INTO commit_attribution
+                (id, repo, sha, issue_id, issue_key, agent_name, session_id,
+                 orchestrator, orchestrator_session_id, model, provider,
+                 model_source, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'study steward',
+                     'ses_e40fdf71dffeMli12lMmM0XVAF',
+                     ?8, 'opencode-go', 'session',
+                     '2026-11-10T11:08:10Z', '2026-11-10T11:08:10Z')",
+        )
+        .bind(id)
+        .bind(repo)
+        .bind(sha)
+        .bind(issue_id)
+        .bind(issue_key)
+        .bind(agent)
+        .bind(borrowed)
+        .bind(model)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    for (issue_id, value) in [
+        (
+            1_i64,
+            "Breadway/breadboard@9919ea3baf by ciabatta captain (opencode-go/deepseek-v4.1-flash)",
+        ),
+        (
+            2_i64,
+            "Breadway/breadboard@0d4f7cfe71 by crumb cartographer (opencode-go/deepseek-v4.1-flash)",
+        ),
+    ] {
+        sqlx::query(
+            "INSERT INTO sync_log (issue_id, field, old_value, new_value, source, at)
+             VALUES (?1, 'commit', NULL, ?2, 'breadboard', '2026-11-10T11:08:10Z')",
+        )
+        .bind(issue_id)
+        .bind(value)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    sqlx::raw_sql(include_str!(
+        "../../../migrations/0038_repair_commit_attribution_rows.sql"
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    for (id, model) in [
+        (4_i64, "deepseek-v4.1-flash"),
+        (5_i64, "opencode-go/deepseek-v4.1-flash"),
+    ] {
+        let identity: (String, Option<String>, Option<String>, Option<String>, Option<String>) =
+            sqlx::query_as(
+                "SELECT agent_name, session_id, orchestrator, orchestrator_session_id, model
+                   FROM commit_attribution WHERE id = ?1",
+            )
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(identity.0, "buttered crumpet", "row {id} agent");
+        assert_eq!(
+            identity.1.as_deref(),
+            Some("ses_e3afa697affepTJpGLIu9XZcvz"),
+            "row {id} session"
+        );
+        assert_eq!(identity.2, None, "row {id}: borrowed orchestrator cleared");
+        assert_eq!(identity.3, None, "row {id}: borrowed orchestrator session cleared");
+        assert_eq!(
+            identity.4.as_deref(),
+            Some(model),
+            "row {id}: the model was correct and must survive"
+        );
+    }
+
+    for (id, agent) in [
+        (6_i64, "ciabatta captain"),
+        (7_i64, "ciabatta captain"),
+        (8_i64, "someone else"),
+    ] {
+        let decoy: (String, Option<String>) = sqlx::query_as(
+            "SELECT agent_name, orchestrator FROM commit_attribution WHERE id = ?1",
+        )
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(decoy.0, agent, "decoy row {id} must not be repaired");
+        assert_eq!(decoy.1.as_deref(), Some("study steward"), "decoy row {id}");
+    }
+
+    let activities: Vec<String> = sqlx::query_scalar(
+        "SELECT new_value FROM sync_log WHERE field = 'commit' ORDER BY issue_id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(activities.len(), 2);
+    for activity in &activities {
+        assert!(activity.contains("by buttered crumpet"), "{activity}");
+        assert!(!activity.contains("ciabatta captain"), "{activity}");
+        assert!(!activity.contains("crumb cartographer"), "{activity}");
+    }
+}
