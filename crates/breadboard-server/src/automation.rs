@@ -333,6 +333,41 @@ pub async fn try_acquire(
     }
     let detail = bound_detail(detail);
     let mut tx = crate::db::begin_write(db).await?;
+    // Backstop for slots stranded by a process death mid-run, where no error
+    // return ever ran the finish calls at the acquire call sites (BB-285):
+    // a started slot older than a day is reaped to failed inside this same
+    // transaction, before cap accounting. Holders in process are synchronous
+    // and short lived, and a day old started row belongs to a daily capped
+    // trigger, so no live holder is reaped here; the finish-first ordering
+    // at the call sites is what closes slots promptly, this only cleans up
+    // after a crash. Disabled triggers never reach here, so the disabled
+    // path still writes nothing.
+    let stale_cutoff = (Utc::now() - chrono::Duration::days(1)).to_rfc3339();
+    let reaped = sqlx::query(
+        "UPDATE automation_runs
+            SET status = 'failed',
+                detail = substr(
+                    CASE WHEN detail = ''
+                        THEN 'reaped: started slot never finished'
+                        ELSE detail || '; reaped: started slot never finished'
+                    END,
+                    1, 500),
+                updated_at = ?3
+          WHERE trigger_key = ?1 AND status = 'started'
+            AND julianday(created_at) < julianday(?2)",
+    )
+    .bind(key)
+    .bind(&stale_cutoff)
+    .bind(now_rfc3339())
+    .execute(&mut *tx)
+    .await?;
+    if reaped.rows_affected() > 0 {
+        tracing::warn!(
+            trigger_key = key,
+            reaped = reaped.rows_affected(),
+            "reaped stale started automation slots"
+        );
+    }
     let today = runs_today(&mut tx, key).await?;
     let refusal = if row.max_runs_per_day > 0 && today >= row.max_runs_per_day {
         Some(("skipped_cap", AcquireDecision::CapReached))
@@ -400,7 +435,10 @@ pub async fn try_acquire(
 
 /// Close out an acquired run. Detail stays bounded and secret-free by
 /// construction at the call sites; it is never echoed into settings APIs
-/// beyond the runs list the operator owns.
+/// beyond the runs list the operator owns. Only a row still in `started`
+/// transitions: a late, duplicate or racing finish reports NotFound instead
+/// of rewriting a terminal row, so an error path that finishes a slot the
+/// happy path already closed cannot corrupt the accounting (BB-285).
 pub async fn finish_run(
     db: &SqlitePool,
     run_id: i64,
@@ -408,7 +446,8 @@ pub async fn finish_run(
     detail: &str,
 ) -> AppResult<()> {
     let updated = sqlx::query(
-        "UPDATE automation_runs SET status = ?2, detail = ?3, updated_at = ?4 WHERE id = ?1",
+        "UPDATE automation_runs SET status = ?2, detail = ?3, updated_at = ?4
+          WHERE id = ?1 AND status = 'started'",
     )
     .bind(run_id)
     .bind(if success { "ran" } else { "failed" })
