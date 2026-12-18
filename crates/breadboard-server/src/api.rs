@@ -2463,13 +2463,19 @@ pub async fn heartbeat_claim(
     if let Some(name) = body.agent_name.as_deref() {
         // A claim rename is still a claim under the target name; use the same
         // session identity so a live name held elsewhere is refused here too.
-        store::ensure_agent_writable(
-            &app.db,
-            user.0.id,
-            name,
-            session.or(existing.session_id.as_deref()),
-        )
-        .await?;
+        // Naming the agent that already owns the claim (what every MCP
+        // heartbeat sends) needs no second gate: the call above already
+        // refreshed that session row, and repeating its write on every
+        // heartbeat in a renewal burst only adds lock contention (BB-122).
+        if !name.trim().eq_ignore_ascii_case(&existing.agent_name) {
+            store::ensure_agent_writable(
+                &app.db,
+                user.0.id,
+                name,
+                session.or(existing.session_id.as_deref()),
+            )
+            .await?;
+        }
     }
     if let (Some(Some(want_inner)), Some(have)) = (&body.session_id, &existing.session_id) {
         // Outer Some = field present, inner Some = set (not clear). A present

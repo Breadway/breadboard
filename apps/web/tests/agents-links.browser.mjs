@@ -9,7 +9,13 @@ import { chromium } from "playwright";
 //   node apps/web/tests/agents-links.browser.mjs
 //
 // The fixture creates its own project, tall orchestrator and subagents, so it
-// does not depend on the production board.
+// does not depend on the production board. The orchestrator claims 95
+// issues, so the scratch server must run with raised claim caps:
+// BREADBOARD_CLAIMS_MAX_EXCLUSIVE_PER_AGENT=500 and
+// BREADBOARD_CLAIMS_MAX_EXCLUSIVE_PER_ORCHESTRATOR=2000 (the defaults are 10
+// and 100, and the fixture otherwise hits the per-agent cap at claim 11).
+// The production limit is not lifted for tests; only the scratch server's
+// config is raised.
 
 const base = process.env.BREADBOARD_TEST_URL ?? "http://127.0.0.1:7290";
 const session = process.env.BREADBOARD_TEST_SESSION;
@@ -55,7 +61,13 @@ try {
           headers,
           body: body === undefined ? undefined : JSON.stringify(body),
         });
-        if (!response.ok) throw new Error(`${method} ${path}: ${response.status} ${await response.text()}`);
+        if (!response.ok) {
+          const text = await response.text();
+          const hint = text.includes("live exclusive claims")
+            ? " (fixture needs 95 claims on one agent: restart the scratch server with BREADBOARD_CLAIMS_MAX_EXCLUSIVE_PER_AGENT=500 BREADBOARD_CLAIMS_MAX_EXCLUSIVE_PER_ORCHESTRATOR=2000)"
+            : "";
+          throw new Error(`${method} ${path}: ${response.status} ${text}${hint}`);
+        }
         return response.status === 204 ? undefined : response.json();
       };
       const project = await api("POST", "/api/projects", { key: `O${stamp}`, name: `Orchestrators ${stamp}` });

@@ -39,6 +39,40 @@ pub async fn begin_write(pool: &SqlitePool) -> Result<Transaction<'static, Sqlit
     Err(last_error.expect("a busy attempt is recorded before retrying"))
 }
 
+/// Retry a write operation through transient errors with a short bounded
+/// backoff, returning the last outcome once the budget runs out.
+/// `is_transient` decides which errors are worth retrying so callers keeping
+/// their own error type can reuse this instead of open-coding a loop.
+///
+/// The retry matters most for the claim heartbeat chain: a renewal burst
+/// (a resuming agent replaying dozens of claims while live keepalives fire)
+/// serializes on the single SQLite writer, and one statement that loses the
+/// race must not fail the whole heartbeat. See BB-122.
+pub async fn retry_transient<T, E, F, Fut>(
+    is_transient: impl Fn(&E) -> bool,
+    mut operation: F,
+) -> Result<T, E>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, E>>,
+{
+    const ATTEMPTS: u32 = 4;
+    let mut delay = std::time::Duration::from_millis(25);
+    for attempt in 0..ATTEMPTS {
+        match operation().await {
+            Ok(value) => return Ok(value),
+            Err(error) => {
+                if attempt + 1 >= ATTEMPTS || !is_transient(&error) {
+                    return Err(error);
+                }
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(std::time::Duration::from_millis(250));
+            }
+        }
+    }
+    unreachable!("the final attempt always returns")
+}
+
 /// SQLite reports writer contention as SQLITE_BUSY (5) or SQLITE_LOCKED (6),
 /// including extended codes such as SQLITE_BUSY_SNAPSHOT (517).
 pub(crate) fn is_busy(error: &sqlx::Error) -> bool {

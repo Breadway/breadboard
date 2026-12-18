@@ -55,6 +55,13 @@ pub enum AppError {
 pub type AppResult<T> = Result<T, AppError>;
 
 impl AppError {
+    /// True for writer contention (the 503 case below) that a caller may
+    /// retry. Used to ride out lock bursts on writes that must not fail the
+    /// request they follow (BB-122).
+    pub fn is_busy(&self) -> bool {
+        matches!(self, AppError::Db(e) if crate::db::is_busy(e))
+    }
+
     pub fn bad_request(msg: impl Into<String>) -> Self {
         AppError::BadRequest(msg.into())
     }

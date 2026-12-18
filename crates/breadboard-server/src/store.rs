@@ -12,7 +12,7 @@ use breadboard_core::{
     IssueType, LinkKind, Priority, Project, Status, SyncSource, User,
 };
 use chrono::{DateTime, Utc};
-use sqlx::{FromRow, SqlitePool};
+use sqlx::{FromRow, SqliteConnection, SqlitePool};
 
 use crate::config::ClaimLimits;
 use crate::dto::{
@@ -2957,11 +2957,18 @@ fn agent_claim_join() -> String {
 
 /// True when the issue currently has an exclusive claim.
 pub async fn has_exclusive_claim(db: &SqlitePool, issue_id: i64) -> AppResult<bool> {
+    let mut conn = db.acquire().await?;
+    has_exclusive_claim_conn(&mut conn, issue_id).await
+}
+
+/// [`has_exclusive_claim`] on a caller-held connection, so the claim
+/// transaction can re-check exclusivity under its write lock (BB-176).
+async fn has_exclusive_claim_conn(conn: &mut SqliteConnection, issue_id: i64) -> AppResult<bool> {
     let n: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM agent_claims WHERE issue_id = ?1 AND mode = 'exclusive'",
     )
     .bind(issue_id)
-    .fetch_one(db)
+    .fetch_one(&mut *conn)
     .await?;
     Ok(n > 0)
 }
@@ -3021,13 +3028,20 @@ fn tree_root(name: &str, parents: &HashMap<String, String>) -> String {
 
 /// Snapshot exclusive claim counts and the orchestrator forest in one pass.
 pub async fn claim_usage(db: &SqlitePool) -> AppResult<ClaimUsage> {
+    let mut conn = db.acquire().await?;
+    claim_usage_conn(&mut conn).await
+}
+
+/// [`claim_usage`] on a caller-held connection, so the claim transaction
+/// reads the budget counts under its write lock (BB-176).
+async fn claim_usage_conn(conn: &mut SqliteConnection) -> AppResult<ClaimUsage> {
     let count_rows: Vec<(String, i64)> = sqlx::query_as(
         "SELECT lower(agent_name) AS name, COUNT(*) AS n
            FROM agent_claims
           WHERE mode = 'exclusive'
           GROUP BY lower(agent_name)",
     )
-    .fetch_all(db)
+    .fetch_all(&mut *conn)
     .await?;
     let counts: HashMap<String, i64> = count_rows.into_iter().collect();
 
@@ -3035,7 +3049,7 @@ pub async fn claim_usage(db: &SqlitePool) -> AppResult<ClaimUsage> {
         "SELECT lower(agent_name), session_id, parent_agent_name, parent_session_id
            FROM agent_sessions",
     )
-    .fetch_all(db)
+    .fetch_all(&mut *conn)
     .await?;
     let by_session: HashMap<String, String> = sessions
         .iter()
@@ -3100,7 +3114,19 @@ pub async fn ensure_claim_budget(
     agent_name: &str,
     limits: &ClaimLimits,
 ) -> AppResult<()> {
-    let usage = claim_usage(db).await?;
+    let mut conn = db.acquire().await?;
+    ensure_claim_budget_conn(&mut conn, agent_name, limits).await
+}
+
+/// [`ensure_claim_budget`] on a caller-held connection. The check is only
+/// as strong as the transaction around it: callers that pair it with an
+/// INSERT must hold the write lock across both (BB-176).
+async fn ensure_claim_budget_conn(
+    conn: &mut SqliteConnection,
+    agent_name: &str,
+    limits: &ClaimLimits,
+) -> AppResult<()> {
+    let usage = claim_usage_conn(conn).await?;
     let name = agent_name.trim().to_lowercase();
     let own = usage.own_count(&name);
     if own >= limits.per_agent {
@@ -3193,7 +3219,16 @@ pub async fn insert_claim(
         None => crate::usage::session_for_agent(db, claimed_by, &input.agent_name).await?,
     };
 
-    if mode == ClaimMode::Exclusive && has_exclusive_claim(db, issue.id).await? {
+    // The exclusivity check, the live-budget check, the intent cleanup and
+    // the INSERT below are one atomic unit (BB-176). As separate autocommit
+    // statements, two concurrent claims under one agent could both pass
+    // the budget reads and both insert, exceeding the cap by the number in
+    // flight. BEGIN IMMEDIATE takes the writer lock before the first read,
+    // so rival claimants queue behind this transaction and only re-read
+    // the counts after it commits (or rolls back when a check refuses).
+    let mut tx = crate::db::begin_write(db).await?;
+
+    if mode == ClaimMode::Exclusive && has_exclusive_claim_conn(&mut tx, issue.id).await? {
         return Err(AppError::Conflict("issue is already claimed".into()));
     }
 
@@ -3201,7 +3236,7 @@ pub async fn insert_claim(
     // exclusive claim: both arrive here as `mode = exclusive`. The intent is
     // still in place, so a refusal leaves the soft reservation untouched.
     if mode == ClaimMode::Exclusive {
-        ensure_claim_budget(db, &input.agent_name, limits).await?;
+        ensure_claim_budget_conn(&mut tx, &input.agent_name, limits).await?;
     }
 
     // Taking the work makes the same agent's queued intent redundant, and
@@ -3215,7 +3250,7 @@ pub async fn insert_claim(
         .bind(issue.id)
         .bind(claimed_by)
         .bind(input.agent_name.trim())
-        .execute(db)
+        .execute(&mut *tx)
         .await?;
     }
 
@@ -3228,9 +3263,13 @@ pub async fn insert_claim(
         .bind(issue.id)
         .bind(claimed_by)
         .bind(input.agent_name.trim())
-        .fetch_optional(db)
+        .fetch_optional(&mut *tx)
         .await?;
         if let Some(id) = existing {
+            // End this transaction before update_claim_row opens its own
+            // BEGIN IMMEDIATE on another pooled connection; holding the
+            // write lock across that call would stall it on busy_timeout.
+            tx.commit().await?;
             // A re-claim refreshes the fields it carries and leaves the rest.
             let upd = crate::dto::ClaimUpdate {
                 agent_name: Some(input.agent_name.trim().to_string()),
@@ -3246,7 +3285,16 @@ pub async fn insert_claim(
                 message: input.message.clone().map(Some),
             };
             let claim = update_claim_row(db, id, &upd, &ts).await?;
-            crate::usage::link_session_issue(db, session_id.as_deref(), issue.id).await?;
+            // Same auxiliary-write rule as the insert path below (BB-122):
+            // the re-claim refresh already committed, so a busy failure in
+            // this usage link must not report the claim as failed.
+            if let Err(error) = crate::db::retry_transient(AppError::is_busy, || {
+                crate::usage::link_session_issue(db, session_id.as_deref(), issue.id)
+            })
+            .await
+            {
+                tracing::warn!(claim_id = id, error = %error, "usage session link after intent re-claim failed");
+            }
             return Ok(claim);
         }
     }
@@ -3272,28 +3320,48 @@ pub async fn insert_claim(
     .bind(input.head_sha.clone())
     .bind(issue.status.as_str())
     .bind(&ts)
-    .execute(db)
+    .execute(&mut *tx)
     .await;
     match res {
         Ok(done) => {
+            tx.commit().await?;
+            // The claim row is already written. The message and session
+            // links below are auxiliary refreshes, so a lock-contention
+            // failure there must not report the claim as failed: the
+            // caller would skip arming its keepalive for a claim that
+            // exists, and it goes stale (BB-122). Retry transient
+            // contention, then warn and continue.
+            let claim_id = done.last_insert_rowid();
             if let Some(message) = &input.message {
                 let normalized = breadboard_core::dto::normalize_agent_message(message)
                     .map_err(AppError::BadRequest)?;
-                set_agent_message(
-                    db,
-                    claimed_by,
-                    &input.agent_name.trim().to_lowercase(),
-                    normalized.as_deref(),
-                )
-                .await?;
+                let agent_key = input.agent_name.trim().to_lowercase();
+                if let Err(error) = crate::db::retry_transient(AppError::is_busy, || {
+                    set_agent_message(db, claimed_by, &agent_key, normalized.as_deref())
+                })
+                .await
+                {
+                    tracing::warn!(claim_id, error = %error, "agent message write after claim insert failed");
+                }
             }
-            crate::usage::link_session_issue(db, session_id.as_deref(), issue.id).await?;
-            let claim = get_claim_by_id(db, done.last_insert_rowid())
+            if let Err(error) = crate::db::retry_transient(AppError::is_busy, || {
+                crate::usage::link_session_issue(db, session_id.as_deref(), issue.id)
+            })
+            .await
+            {
+                tracing::warn!(claim_id, error = %error, "usage session link after claim insert failed");
+            }
+            let claim = get_claim_by_id(db, claim_id)
                 .await?
                 .ok_or(AppError::NotFound)?;
             if let Some(session) = claim.session_id.as_deref() {
-                link_issue_session(db, issue.id, session, &claim.agent_name, claim.state, &ts)
-                    .await?;
+                if let Err(error) = crate::db::retry_transient(AppError::is_busy, || {
+                    link_issue_session(db, issue.id, session, &claim.agent_name, claim.state, &ts)
+                })
+                .await
+                {
+                    tracing::warn!(claim_id, error = %error, "session link write after claim insert failed");
+                }
             }
             // Timeline: a new claim (not an intent re-claim, which returns
             // through update_claim_row above).
@@ -3329,6 +3397,11 @@ pub async fn insert_claim(
             Ok(claim)
         }
         Err(sqlx::Error::Database(dbe)) if dbe.is_unique_violation() => {
+            // Roll the claim transaction back before the loser path reads
+            // and updates through the pool: update_claim_row opens its own
+            // BEGIN IMMEDIATE, which cannot proceed while this transaction
+            // still holds the write lock.
+            drop(tx);
             // Two concurrent intent claims: the loser updates the winner's
             // row instead of surfacing a conflict for a soft reservation.
             if mode == ClaimMode::Intent {
@@ -3356,7 +3429,16 @@ pub async fn insert_claim(
                         head_sha: input.head_sha.clone().map(Some),
                         message: input.message.clone().map(Some),
                     };
-                    crate::usage::link_session_issue(db, session_id.as_deref(), issue.id).await?;
+                    // Auxiliary usage link, as at the insert site (BB-122):
+                    // retry transient contention, then warn and proceed to
+                    // the claim update instead of failing the re-claim.
+                    if let Err(error) = crate::db::retry_transient(AppError::is_busy, || {
+                        crate::usage::link_session_issue(db, session_id.as_deref(), issue.id)
+                    })
+                    .await
+                    {
+                        tracing::warn!(claim_id = id, error = %error, "usage session link before intent loser update failed");
+                    }
                     return update_claim_row(db, id, &upd, &ts).await;
                 }
             }
@@ -3462,25 +3544,37 @@ async fn update_claim_row(
     .await?;
     tx.commit().await?;
 
+    // The heartbeat and field updates committed above. The roster-message
+    // and session-link writes below are auxiliary: they refresh display
+    // state that the next heartbeat rewrites anyway. Failing the request
+    // when one of them loses a lock race (a renewal burst serializes on
+    // the single writer) would tell a resuming client its heartbeat did
+    // not persist, so it never re-arms its keepalive and the claim goes
+    // stale for real. Retry transient contention, then warn and move on
+    // (BB-122).
     if let Some(message) = &input.message {
         let normalized =
             breadboard_core::dto::normalize_agent_message(message.as_deref().unwrap_or_default())
                 .map_err(AppError::BadRequest)?;
-        set_agent_message(db, claimed_by, &agent_name, normalized.as_deref()).await?;
+        if let Err(error) = crate::db::retry_transient(AppError::is_busy, || {
+            set_agent_message(db, claimed_by, &agent_name, normalized.as_deref())
+        })
+        .await
+        {
+            tracing::warn!(claim_id = id, error = %error, "agent message write after heartbeat commit failed");
+        }
     }
 
     let claim = get_claim_by_id(db, id).await?.ok_or(AppError::NotFound)?;
 
     if let Some(session) = claim.session_id.as_deref() {
-        link_issue_session(
-            db,
-            claim.issue_id,
-            session,
-            &claim.agent_name,
-            claim.state,
-            ts,
-        )
-        .await?;
+        if let Err(error) = crate::db::retry_transient(AppError::is_busy, || {
+            link_issue_session(db, claim.issue_id, session, &claim.agent_name, claim.state, ts)
+        })
+        .await
+        {
+            tracing::warn!(claim_id = id, error = %error, "session link write after heartbeat commit failed");
+        }
     }
 
     if claim.state.as_str() != before_state {
