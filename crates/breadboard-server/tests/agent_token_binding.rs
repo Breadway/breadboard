@@ -625,6 +625,114 @@ async fn unbound_bootstrap_cannot_bind_name_held_by_another_token() {
     assert_eq!(res.status().as_u16(), 200, "existing bound token still works");
 }
 
+/// BB-296: nameless bootstrap must skip a curated name that is only bound on
+/// another agent token (no identity row) and still choose a fresh name. A
+/// conflict for an explicit unavailable name must also exclude that bound
+/// curated name from its alternatives.
+#[tokio::test]
+async fn unbound_nameless_bootstrap_skips_token_bound_curated_name() {
+    let app = tu::spawn().await;
+    let c = reqwest::Client::new();
+    let base = format!("http://{}", app.addr);
+    let user_id: i64 = sqlx::query_scalar("SELECT id FROM users WHERE login = 'tester'")
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+    let now = Utc::now().to_rfc3339();
+    for name in breadboard_server::names::CURATED
+        .iter()
+        .filter(|name| **name != "crumb-marshal")
+    {
+        sqlx::query(
+            "INSERT INTO agent_profiles (user_id, agent_name, message, updated_at)
+             VALUES (?1, ?2, 'taken', ?3)",
+        )
+        .bind(user_id)
+        .bind(*name)
+        .bind(&now)
+        .execute(&app.db)
+        .await
+        .unwrap();
+    }
+    let _holder = install_agent_token(&app, "bound-curated-token", Some("crumb-marshal")).await;
+    let unbound = install_agent_token(&app, "nameless-curated-token", None).await;
+
+    // Explicit unavailable name: refused, and alternatives exclude the
+    // token-bound curated name.
+    let res = c
+        .post(format!("{base}/api/agents/register"))
+        .header("authorization", &unbound)
+        .json(&json!({ "agent_name": "crumb-marshal" }))
+        .send()
+        .await
+        .unwrap();
+    let status = res.status().as_u16();
+    let body: Value = res.json().await.unwrap();
+    assert_eq!(status, 409, "token-bound curated name refused: {body}");
+    let alternatives: Vec<String> = body["alternatives"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect();
+    assert!(
+        !alternatives.iter().any(|name| name == "crumb-marshal"),
+        "conflict alternatives must exclude token-bound curated name: {alternatives:?}"
+    );
+    assert_eq!(bound_name(&app, "nameless-curated-token").await, None);
+
+    // Nameless registration must pick a fresh fallback name, not fail on the
+    // token-bound curated candidate.
+    let res = c
+        .post(format!("{base}/api/agents/register"))
+        .header("authorization", &unbound)
+        .json(&json!({ "session_id": "ses_curated" }))
+        .send()
+        .await
+        .unwrap();
+    let status = res.status().as_u16();
+    let body: Value = res.json().await.unwrap();
+    assert_eq!(status, 200, "nameless bootstrap skips bound curated names: {body}");
+    let assigned = body["agent_name"].as_str().unwrap().to_string();
+    assert_ne!(assigned, "crumb-marshal", "{body}");
+    assert!(
+        !breadboard_server::names::CURATED.contains(&assigned.as_str()),
+        "assigned name must be fresh when every curated name is unavailable: {assigned}"
+    );
+    let alternatives: Vec<String> = body["alternatives"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect();
+    assert!(
+        !alternatives.iter().any(|name| name == "crumb-marshal"),
+        "response alternatives exclude token-bound curated name: {alternatives:?}"
+    );
+    assert!(
+        !alternatives.iter().any(|name| name == &assigned),
+        "response alternatives exclude assigned name: {alternatives:?}"
+    );
+    assert_eq!(
+        bound_name(&app, "nameless-curated-token").await.as_deref(),
+        Some(assigned.as_str())
+    );
+    assert_eq!(
+        bound_name(&app, "bound-curated-token").await.as_deref(),
+        Some("crumb-marshal"),
+        "holder token binding unchanged"
+    );
+    let holder_rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM agent_sessions WHERE agent_name = 'crumb-marshal'",
+    )
+    .fetch_one(&app.db)
+    .await
+    .unwrap();
+    assert_eq!(holder_rows, 0, "bound-only name gained no identity row");
+}
+
 /// BB-296 atomicity under contention: two unbound tokens racing the same
 /// fresh name produce exactly one binding and one 409, with no side effects
 /// from the loser. Both omit session_id to also exercise the old collision

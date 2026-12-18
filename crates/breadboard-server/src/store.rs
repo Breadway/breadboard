@@ -4395,22 +4395,45 @@ fn canonical_agent_identity(name: &str) -> String {
     names::normalize(name).replace(' ', "-")
 }
 
-async fn known_agent_names_conn(conn: &mut SqliteConnection) -> AppResult<HashSet<String>> {
+async fn unavailable_agent_names_conn(
+    conn: &mut SqliteConnection,
+) -> AppResult<HashSet<String>> {
     let mut out = HashSet::new();
-    let sessions: Vec<String> = sqlx::query_scalar("SELECT lower(agent_name) FROM agent_sessions")
+    let sessions: Vec<String> = sqlx::query_scalar("SELECT agent_name FROM agent_sessions")
         .fetch_all(&mut *conn)
         .await?;
-    let profiles: Vec<String> = sqlx::query_scalar("SELECT lower(agent_name) FROM agent_profiles")
+    let profiles: Vec<String> = sqlx::query_scalar("SELECT agent_name FROM agent_profiles")
         .fetch_all(&mut *conn)
         .await?;
     let claims: Vec<String> =
-        sqlx::query_scalar("SELECT DISTINCT lower(agent_name) FROM agent_claims")
+        sqlx::query_scalar("SELECT DISTINCT agent_name FROM agent_claims")
             .fetch_all(&mut *conn)
             .await?;
-    out.extend(sessions);
-    out.extend(profiles);
-    out.extend(claims);
+    let bound_tokens: Vec<String> = sqlx::query_scalar(
+        "SELECT principal_agent_name FROM api_tokens
+          WHERE principal_kind = 'agent'
+            AND principal_agent_name IS NOT NULL
+            AND trim(principal_agent_name) <> ''",
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    for name in sessions
+        .into_iter()
+        .chain(profiles)
+        .chain(claims)
+        .chain(bound_tokens)
+    {
+        let canonical = canonical_agent_identity(&name);
+        if !canonical.is_empty() {
+            out.insert(canonical);
+        }
+    }
     Ok(out)
+}
+
+async fn unavailable_agent_names(db: &SqlitePool) -> AppResult<HashSet<String>> {
+    let mut conn = db.acquire().await?;
+    unavailable_agent_names_conn(&mut conn).await
 }
 
 async fn session_registered_names_conn(
@@ -4435,7 +4458,7 @@ async fn session_registered_names_conn(
 async fn bootstrap_name_conflict(
     conn: &mut SqliteConnection,
     name: &str,
-    known: &HashSet<String>,
+    unavailable: &HashSet<String>,
 ) -> AppError {
     let canonical = canonical_agent_identity(name);
     let holder: Option<(Option<String>, String)> = sqlx::query_as(
@@ -4454,7 +4477,7 @@ async fn bootstrap_name_conflict(
             None
         }
     });
-    let alternatives = names::pick_names(known, 3);
+    let alternatives = names::pick_names(unavailable, 3);
     let message = match holder_session.as_deref() {
         Some(session) => format!(
             "agent name '{name}' is already in use on session {session}; bootstrap registration requires a fresh unclaimed name{}",
@@ -4568,15 +4591,7 @@ pub async fn register_bootstrap_agent(
         Some(session) => session_registered_names_conn(&mut tx, session).await?,
         None => Vec::new(),
     };
-    let known = known_agent_names_conn(&mut tx).await?;
-    let bound_names: Vec<String> = sqlx::query_scalar(
-        "SELECT principal_agent_name FROM api_tokens
-          WHERE principal_kind = 'agent'
-            AND principal_agent_name IS NOT NULL
-            AND trim(principal_agent_name) <> ''",
-    )
-    .fetch_all(&mut *tx)
-    .await?;
+    let unavailable = unavailable_agent_names_conn(&mut tx).await?;
 
     let (name, mut alternatives) = match explicit {
         Some(name) => {
@@ -4594,7 +4609,7 @@ pub async fn register_bootstrap_agent(
         None => match existing_names.into_iter().next() {
             Some(name) => (name, Vec::new()),
             None => {
-                let picks = names::pick_names(&known, 4);
+                let picks = names::pick_names(&unavailable, 4);
                 let mut picks = picks.into_iter();
                 let name = picks.next().ok_or_else(|| {
                     AppError::Other(anyhow::anyhow!("no curated agent names are available"))
@@ -4605,14 +4620,8 @@ pub async fn register_bootstrap_agent(
     };
     validate_agent_name(&name)?;
     let canonical = canonical_agent_identity(&name);
-    let name_exists = known
-        .iter()
-        .any(|known_name| canonical_agent_identity(known_name) == canonical)
-        || bound_names
-            .iter()
-            .any(|bound| canonical_agent_identity(bound) == canonical);
-    if name_exists {
-        return Err(bootstrap_name_conflict(&mut tx, &name, &known).await);
+    if unavailable.contains(&canonical) {
+        return Err(bootstrap_name_conflict(&mut tx, &name, &unavailable).await);
     }
 
     let parent_agent_name = match input
@@ -4621,7 +4630,11 @@ pub async fn register_bootstrap_agent(
         .map(names::normalize)
         .filter(|candidate| !candidate.is_empty() && candidate != &name)
     {
-        Some(orchestrator) if known.contains(&orchestrator) => Some(orchestrator),
+        Some(orchestrator)
+            if unavailable.contains(&canonical_agent_identity(&orchestrator)) =>
+        {
+            Some(orchestrator)
+        }
         _ => None,
     };
     let parent_session_id = match raw_parent_session {
@@ -4699,8 +4712,8 @@ pub async fn register_bootstrap_agent(
 
     record_registration_event(db, &name, user_id, input).await;
     if alternatives.is_empty() {
-        let known = known_agent_names(db).await?;
-        alternatives = names::pick_names(&known, 3);
+        let unavailable = unavailable_agent_names(db).await?;
+        alternatives = names::pick_names(&unavailable, 3);
     }
     let entry = roster_entry(db, &name, limits)
         .await?
