@@ -601,3 +601,89 @@ async fn pushes_acknowledge() {
     let beta = pushes(&c, &base, &auth, Some("Beta")).await;
     assert_eq!(beta.as_array().unwrap().len(), 0);
 }
+
+/// Seed one session row per agent plus a second human, so an `@everyone`
+/// fanout has an active, an idle, an idle-but-pinned agent and another human
+/// to reach.
+async fn seed_everyone(app: &tu::TestApp, agents: &[(&str, i64, bool)]) {
+    let user_id: i64 = sqlx::query_scalar("SELECT id FROM users LIMIT 1")
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+    for (name, idle_minutes, pinned) in agents {
+        let last_seen = chrono::Utc::now() - chrono::Duration::minutes(*idle_minutes);
+        sqlx::query(
+            "INSERT INTO agent_sessions
+                (agent_name, session_id, user_id, first_seen, last_seen, pinned)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )
+        .bind(name)
+        .bind(format!("ses_{}", name.replace(' ', "_")))
+        .bind(user_id)
+        .bind(last_seen.to_rfc3339())
+        .bind(last_seen.to_rfc3339())
+        .bind(i64::from(*pinned))
+        .execute(&app.db)
+        .await
+        .unwrap();
+    }
+    sqlx::query("INSERT INTO users (forgejo_id, login, display_name) VALUES (77, 'other', 'Other')")
+        .execute(&app.db)
+        .await
+        .unwrap();
+}
+
+async fn everyone_push_members(app: &tu::TestApp) -> Vec<String> {
+    let c = reqwest::Client::new();
+    let base = format!("http://{}", app.addr);
+    let auth = format!("Bearer {}", app.token);
+    setup(&c, &base, &auth).await;
+    seed_everyone(
+        app,
+        &[
+            ("active-agent", 2, false),
+            ("idle-agent", 120, false),
+            ("idle-pinned", 120, true),
+        ],
+    )
+    .await;
+    let posted = c
+        .post(format!("{base}/api/chat/messages"))
+        .header("authorization", &auth)
+        .json(&json!({ "body": "@everyone standup" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(posted.status(), 201);
+    sqlx::query_scalar("SELECT member FROM chat_pushes ORDER BY member")
+        .fetch_all(&app.db)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn everyone_pings_only_active_or_pinned_agents() {
+    let app = tu::spawn_with_config(|c| c.chat.everyone_active_minutes = 15).await;
+    let members = everyone_push_members(&app).await;
+    // The idle unpinned agent is skipped: it reads the message from history
+    // when it wakes. Humans always get the ping, and the pin beats idleness.
+    assert_eq!(
+        members,
+        vec!["agent:active-agent", "agent:idle-pinned", "human:other"]
+    );
+}
+
+#[tokio::test]
+async fn zero_everyone_window_pings_every_agent() {
+    let app = tu::spawn_with_config(|c| c.chat.everyone_active_minutes = 0).await;
+    let members = everyone_push_members(&app).await;
+    assert_eq!(
+        members,
+        vec![
+            "agent:active-agent",
+            "agent:idle-agent",
+            "agent:idle-pinned",
+            "human:other"
+        ]
+    );
+}

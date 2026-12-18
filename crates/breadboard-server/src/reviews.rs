@@ -541,7 +541,14 @@ async fn notify_agent(
         from.id,
     )
     .await?;
-    store::create_chat_pushes(&app.db, &room, &message, &author).await?;
+    store::create_chat_pushes(
+        &app.db,
+        &room,
+        &message,
+        &author,
+        app.config.chat.everyone_active_minutes,
+    )
+    .await?;
     app.bus.publish(BoardEvent::ChatMessage {
         room_id: room.id,
         id: message.id,

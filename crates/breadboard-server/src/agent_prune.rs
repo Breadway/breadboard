@@ -17,10 +17,12 @@
 //! - not pinned by hand,
 //! - no heartbeat inside the row's idle window.
 //!
-//! The idle window depends on whether the row has an OpenCode session id. A
-//! sessionless row is a one-shot identity, so it goes after
-//! `agents.ephemeral_prune_after_hours` (default 2) unless that is `0`. A
-//! session-bound row keeps its history and parent links for
+//! The idle window depends on the row. A finished subagent (a row with
+//! `parent_session_id` or `parent_agent_name`) is owned by the parent
+//! conversation, so it goes after `agents.subagent_prune_after_hours`
+//! (default 2) unless that is `0`. A sessionless row is a one-shot identity,
+//! so it goes after `agents.ephemeral_prune_after_hours` (default 2) unless
+//! that is `0`. A session-bound row keeps its history and parent links for
 //! `agents.prune_after_hours` (default 24). When the OpenCode database is
 //! readable, the audit reason also records whether the row's session id still
 //! exists there. Every removal writes one `agent_removals` row with the name
@@ -52,6 +54,7 @@ struct Candidate {
     agent_name: String,
     session_id: Option<String>,
     last_seen: String,
+    has_parent: i64,
 }
 
 fn parse_ts(value: &str) -> Option<DateTime<Utc>> {
@@ -65,16 +68,22 @@ fn parse_ts(value: &str) -> Option<DateTime<Utc>> {
 /// combination of enabled windows.
 const NEVER_CUTOFF: &str = "0001-01-01T00:00:00Z";
 
-/// Rows with an OpenCode session id use the long window, because subagent
-/// history and parent links are worth keeping. Sessionless rows use the short
-/// ephemeral window. Each window is independent: `0` disables removal for its
-/// category, and `None` means this row can never be pruned.
+/// Rows with a parent are finished subagents and use the short subagent
+/// window. Sessionless rows use the short ephemeral window. Every other row
+/// keeps the long session window. Each window is independent: `0` disables its
+/// fast path (a subagent then falls back to the normal ephemeral or session
+/// window, and a sessionless row is never removed), and `None` means this row
+/// can never be pruned.
 pub fn prune_window_hours(
     sessionless: bool,
+    has_parent: bool,
     prune_after_hours: u64,
     ephemeral_prune_after_hours: u64,
+    subagent_prune_after_hours: u64,
 ) -> Option<u64> {
-    let hours = if sessionless {
+    let hours = if has_parent && subagent_prune_after_hours > 0 {
+        subagent_prune_after_hours
+    } else if sessionless {
         ephemeral_prune_after_hours
     } else {
         prune_after_hours
@@ -97,17 +106,23 @@ pub fn is_abandoned(
     has_chat: bool,
     has_open_review: bool,
     sessionless: bool,
+    has_parent: bool,
     last_seen: Option<DateTime<Utc>>,
     prune_after_hours: u64,
     ephemeral_prune_after_hours: u64,
+    subagent_prune_after_hours: u64,
     now: DateTime<Utc>,
 ) -> bool {
     if paused || pinned || claim_count > 0 || has_chat || has_open_review {
         return false;
     }
-    let Some(window_hours) =
-        prune_window_hours(sessionless, prune_after_hours, ephemeral_prune_after_hours)
-    else {
+    let Some(window_hours) = prune_window_hours(
+        sessionless,
+        has_parent,
+        prune_after_hours,
+        ephemeral_prune_after_hours,
+        subagent_prune_after_hours,
+    ) else {
         return false;
     };
     let window = (window_hours as i64).saturating_mul(3600);
@@ -123,9 +138,10 @@ pub async fn prune_abandoned_agents(
     db: &SqlitePool,
     prune_after_hours: u64,
     ephemeral_prune_after_hours: u64,
+    subagent_prune_after_hours: u64,
     opencode_sessions: Option<&HashSet<String>>,
 ) -> AppResult<Vec<PrunedAgent>> {
-    if prune_after_hours == 0 && ephemeral_prune_after_hours == 0 {
+    if prune_after_hours == 0 && ephemeral_prune_after_hours == 0 && subagent_prune_after_hours == 0 {
         return Ok(Vec::new());
     }
     let now = Utc::now();
@@ -139,13 +155,27 @@ pub async fn prune_abandoned_agents(
     } else {
         NEVER_CUTOFF.to_string()
     };
+    let subagent_cutoff = if subagent_prune_after_hours > 0 {
+        (now - chrono::Duration::hours(subagent_prune_after_hours as i64)).to_rfc3339()
+    } else {
+        NEVER_CUTOFF.to_string()
+    };
+    // A disabled subagent window must fall back to the normal window, not keep
+    // subagent rows forever, so the CASE branch itself is switched off.
+    let subagent_enabled = i64::from(subagent_prune_after_hours > 0);
 
     let candidates: Vec<Candidate> = sqlx::query_as(
-        "SELECT s.agent_name, s.session_id, s.last_seen
+        "SELECT s.agent_name, s.session_id, s.last_seen,
+                (s.parent_session_id IS NOT NULL OR s.parent_agent_name IS NOT NULL)
+                    AS has_parent
            FROM agent_sessions s
           WHERE s.paused = 0
             AND s.pinned = 0
             AND julianday(s.last_seen) < CASE
+                  WHEN ?4 = 1
+                       AND (s.parent_session_id IS NOT NULL
+                            OR s.parent_agent_name IS NOT NULL)
+                    THEN julianday(?3)
                   WHEN s.session_id IS NULL THEN julianday(?1)
                   ELSE julianday(?2)
                 END
@@ -166,6 +196,8 @@ pub async fn prune_abandoned_agents(
     )
     .bind(&ephemeral_cutoff)
     .bind(&prune_cutoff)
+    .bind(&subagent_cutoff)
+    .bind(subagent_enabled)
     .fetch_all(db)
     .await?;
 
@@ -174,8 +206,14 @@ pub async fn prune_abandoned_agents(
         let idle_hours = parse_ts(&candidate.last_seen)
             .map(|at| (now - at).num_hours().max(0))
             .unwrap_or(0);
+        let subagent_removal = candidate.has_parent != 0 && subagent_prune_after_hours > 0;
         let ephemeral_removal = candidate.session_id.is_none() && ephemeral_prune_after_hours > 0;
-        let reason = if ephemeral_removal {
+        let reason = if subagent_removal {
+            format!(
+                "prune: subagent fast-prune removal ({}h window); no claims, chat or reviews; idle {idle_hours}h",
+                subagent_prune_after_hours
+            )
+        } else if ephemeral_removal {
             format!(
                 "prune: ephemeral sessionless removal; no claims, chat or reviews; idle {idle_hours}h"
             )
@@ -196,12 +234,16 @@ pub async fn prune_abandoned_agents(
         let mut tx = crate::db::begin_write(db).await?;
         let deleted = sqlx::query(
             "DELETE FROM agent_sessions
-              WHERE agent_name = ?1
+              WHERE agent_name = ?5
                 AND paused = 0
                 AND pinned = 0
                 AND julianday(last_seen) < CASE
-                      WHEN session_id IS NULL THEN julianday(?2)
-                      ELSE julianday(?3)
+                      WHEN ?4 = 1
+                           AND (parent_session_id IS NOT NULL
+                                OR parent_agent_name IS NOT NULL)
+                        THEN julianday(?3)
+                      WHEN session_id IS NULL THEN julianday(?1)
+                      ELSE julianday(?2)
                     END
                 AND NOT EXISTS (
                     SELECT 1 FROM agent_claims c
@@ -217,9 +259,11 @@ pub async fn prune_abandoned_agents(
                        AND r.state != 'approved'
                 )",
         )
-        .bind(&candidate.agent_name)
         .bind(&ephemeral_cutoff)
         .bind(&prune_cutoff)
+        .bind(&subagent_cutoff)
+        .bind(subagent_enabled)
+        .bind(&candidate.agent_name)
         .execute(&mut *tx)
         .await?
         .rows_affected();
@@ -459,12 +503,20 @@ pub async fn run_maintenance(state: &AppState, reason: &str) {
 async fn prune_once(state: &AppState, reason: &str) {
     let prune_window = state.config.agents.prune_after_hours;
     let ephemeral_window = state.config.agents.ephemeral_prune_after_hours;
-    if prune_window == 0 && ephemeral_window == 0 {
+    let subagent_window = state.config.agents.subagent_prune_after_hours;
+    if prune_window == 0 && ephemeral_window == 0 && subagent_window == 0 {
         tracing::info!(reason, "abandoned agent pruning disabled");
         return;
     }
     let sessions = opencode_session_ids(state).await;
-    match prune_abandoned_agents(&state.db, prune_window, ephemeral_window, sessions.as_ref()).await
+    match prune_abandoned_agents(
+        &state.db,
+        prune_window,
+        ephemeral_window,
+        subagent_window,
+        sessions.as_ref(),
+    )
+    .await
     {
         Ok(pruned) if pruned.is_empty() => {}
         Ok(pruned) => {
@@ -472,6 +524,7 @@ async fn prune_once(state: &AppState, reason: &str) {
                 count = pruned.len(),
                 window_hours = prune_window,
                 ephemeral_window_hours = ephemeral_window,
+                subagent_window_hours = subagent_window,
                 reason,
                 "pruned abandoned agents"
             );
@@ -491,73 +544,173 @@ mod tests {
         Some(now - TimeDelta::hours(hours) - TimeDelta::minutes(minutes))
     }
 
+    /// The three windows in prune order: session, ephemeral, subagent.
+    type Windows = (u64, u64, u64);
+    const DEFAULTS: Windows = (24, 2, 2);
+
+    #[allow(clippy::too_many_arguments)]
+    fn abandoned_with(
+        claim: i64,
+        paused: bool,
+        pinned: bool,
+        chat: bool,
+        review: bool,
+        sessionless: bool,
+        has_parent: bool,
+        last_seen: Option<DateTime<Utc>>,
+        windows: Windows,
+        now: DateTime<Utc>,
+    ) -> bool {
+        is_abandoned(
+            claim,
+            paused,
+            pinned,
+            chat,
+            review,
+            sessionless,
+            has_parent,
+            last_seen,
+            windows.0,
+            windows.1,
+            windows.2,
+            now,
+        )
+    }
+
+    fn abandoned(
+        sessionless: bool,
+        has_parent: bool,
+        last_seen: Option<DateTime<Utc>>,
+    ) -> bool {
+        abandoned_with(
+            0,
+            false,
+            false,
+            false,
+            false,
+            sessionless,
+            has_parent,
+            last_seen,
+            DEFAULTS,
+            Utc::now(),
+        )
+    }
+
     #[test]
     fn ephemeral_boundary_is_two_hours_exactly() {
         let now = Utc::now();
         // Exactly 2h qualifies; one second inside does not.
-        assert!(is_abandoned(
+        assert!(abandoned_with(
             0,
             false,
             false,
             false,
             false,
             true,
+            false,
             idle(now, 2, 0),
-            24,
-            2,
+            DEFAULTS,
             now
         ));
-        assert!(!is_abandoned(
+        assert!(!abandoned_with(
             0,
             false,
             false,
             false,
             false,
             true,
+            false,
             Some(now - TimeDelta::hours(2) + TimeDelta::seconds(1)),
-            24,
-            2,
+            DEFAULTS,
             now
         ));
-        assert!(!is_abandoned(
+        assert!(!abandoned_with(
             0,
             false,
             false,
             false,
             false,
             true,
+            false,
             idle(now, 1, 0),
-            24,
-            2,
+            DEFAULTS,
             now
         ));
     }
 
     #[test]
     fn session_bound_rows_use_the_long_window() {
+        assert!(!abandoned(false, false, idle(Utc::now(), 2, 0)));
+        assert!(abandoned(false, false, idle(Utc::now(), 24, 0)));
+    }
+
+    #[test]
+    fn a_parented_row_uses_the_subagent_window() {
         let now = Utc::now();
-        assert!(!is_abandoned(
+        // Inside the 2h subagent window: kept even though the session window
+        // would keep it anyway.
+        assert!(!abandoned(true, true, idle(now, 1, 0)));
+        assert!(!abandoned(false, true, idle(now, 1, 0)));
+        // At 2h exactly the fast path removes it, even with a live session id.
+        assert!(abandoned(true, true, idle(now, 2, 0)));
+        assert!(abandoned(false, true, idle(now, 2, 0)));
+        // Without a parent the same rows follow the normal windows.
+        assert!(!abandoned(true, false, idle(now, 1, 0)));
+        assert!(!abandoned(false, false, idle(now, 2, 0)));
+    }
+
+    #[test]
+    fn zero_subagent_window_falls_back_to_the_normal_window() {
+        let now = Utc::now();
+        let windows: Windows = (24, 2, 0);
+        // A parented session-bound row is no longer fast-pruned at 2h.
+        assert!(!abandoned_with(
             0,
             false,
             false,
             false,
             false,
             false,
+            true,
             idle(now, 2, 0),
-            24,
-            2,
+            windows,
             now
         ));
-        assert!(is_abandoned(
+        assert!(abandoned_with(
             0,
             false,
             false,
             false,
             false,
             false,
+            true,
             idle(now, 24, 0),
-            24,
-            2,
+            windows,
+            now
+        ));
+        // A parented sessionless row falls back to the ephemeral window.
+        assert!(!abandoned_with(
+            0,
+            false,
+            false,
+            false,
+            false,
+            true,
+            true,
+            idle(now, 1, 0),
+            windows,
+            now
+        ));
+        assert!(abandoned_with(
+            0,
+            false,
+            false,
+            false,
+            false,
+            true,
+            true,
+            idle(now, 2, 0),
+            windows,
             now
         ));
     }
@@ -572,28 +725,32 @@ mod tests {
             (0, false, true, false),
             (0, false, false, true),
         ] {
-            assert!(!is_abandoned(
-                claim, paused, false, chat, review, true, very_old, 24, 2, now
-            ));
+            for has_parent in [false, true] {
+                assert!(!abandoned_with(
+                    claim, paused, false, chat, review, true, has_parent, very_old, DEFAULTS, now
+                ));
+            }
         }
     }
 
     #[test]
-    fn a_pin_protects_both_windows_at_any_idle_time() {
+    fn a_pin_protects_every_window_at_any_idle_time() {
         let now = Utc::now();
         for sessionless in [true, false] {
-            assert!(!is_abandoned(
-                0,
-                false,
-                true,
-                false,
-                false,
-                sessionless,
-                very_old(),
-                24,
-                2,
-                now
-            ));
+            for has_parent in [true, false] {
+                assert!(!abandoned_with(
+                    0,
+                    false,
+                    true,
+                    false,
+                    false,
+                    sessionless,
+                    has_parent,
+                    very_old(),
+                    DEFAULTS,
+                    now
+                ));
+            }
         }
     }
 
@@ -601,55 +758,19 @@ mod tests {
     fn disabled_windows_never_remove_their_category() {
         let now = Utc::now();
         // ephemeral 0 disables removal of sessionless rows at any age.
-        assert!(!is_abandoned(
-            0,
-            false,
-            false,
-            false,
-            false,
-            true,
-            idle(now, 5, 0),
-            24,
-            0,
-            now
+        assert!(!abandoned_with(
+            0, false, false, false, false, true, false, idle(now, 5, 0), (24, 0, 2), now
         ));
-        assert!(!is_abandoned(
-            0,
-            false,
-            false,
-            false,
-            false,
-            true,
-            idle(now, 25, 0),
-            24,
-            0,
-            now
+        assert!(!abandoned_with(
+            0, false, false, false, false, true, false, idle(now, 25, 0), (24, 0, 2), now
         ));
         // prune 0 means a session-bound row is never removed.
-        assert!(!is_abandoned(
-            0,
-            false,
-            false,
-            false,
-            false,
-            false,
-            very_old(),
-            0,
-            2,
-            now
+        assert!(!abandoned_with(
+            0, false, false, false, false, false, false, very_old(), (0, 2, 2), now
         ));
-        // both 0 removes nothing.
-        assert!(!is_abandoned(
-            0,
-            false,
-            false,
-            false,
-            false,
-            true,
-            very_old(),
-            0,
-            0,
-            now
+        // all 0 removes nothing.
+        assert!(!abandoned_with(
+            0, false, false, false, false, true, true, very_old(), (0, 0, 0), now
         ));
     }
 

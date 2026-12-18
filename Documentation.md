@@ -81,8 +81,12 @@ prune, so a released agent can be removed in the same pass.
 A row is abandoned only when it has no exclusive or intent claim, no chat room
 membership or DM, no open review request as the reviewer, is not paused by
 hand, is not pinned, and has not heartbeated for its idle window. The window
-depends on whether the row has an OpenCode session id:
+depends on the row:
 
+- A row with a parent (`parent_session_id` or `parent_agent_name`) is a
+  finished subagent: the parent owns the conversation and keeps its own row, so
+  the child is removed after `agents.subagent_prune_after_hours` (default 2,
+  `0` disables the fast path and falls back to the normal window below).
 - A sessionless row is a one-shot identity: it is removed after
   `agents.ephemeral_prune_after_hours` (default 2, `0` disables the short
   window). This is what clears ghosts left by an MCP client that cannot report
@@ -93,9 +97,10 @@ depends on whether the row has an OpenCode session id:
 Rows whose OpenCode session no longer exists remain covered by the long
 window. When the matching window is `0`, those rows are never removed. The pin
 check is applied in the candidate query and again in the write transaction, so
-a pin that lands mid-pass still saves the row, and it protects both windows.
+a pin that lands mid-pass still saves the row, and it protects every window.
 Each removal writes one `agent_removals` audit row holding the name and the
-reason; an ephemeral removal says so in the reason along with the idle hours.
+reason; an ephemeral removal says so in the reason along with the idle hours,
+and a subagent fast-prune removal names its window.
 The name is free for a fresh registration. The Agents header shows an abandoned
 count; the default view hides those rows, and "Show abandoned" reveals what the
 next pass would remove without touching live agents. Pruning also detaches the
@@ -278,7 +283,9 @@ Roster maintenance is lifecycle hygiene, not pause or kill. At startup and then
 every `agents.maintenance_interval_mins` (default 60, `0` disables only the
 periodic passes), it first reaps claims and then deletes `agent_sessions` rows
 that have no claims, no chat membership or DM, no open review request, are not
-paused, and have been idle longer than their window. A sessionless row uses
+paused, and have been idle longer than their window. A row with a parent uses
+`agents.subagent_prune_after_hours` (default 2, `0` disables the fast path and
+uses the normal window); a sessionless row uses
 `agents.ephemeral_prune_after_hours` (default 2, `0` disables removal of
 sessionless rows); a row with a `session_id` uses `agents.prune_after_hours`
 (default 24, `0` disables removal of session-bound rows). A claim is reaped when its own
@@ -291,14 +298,15 @@ session id no longer exists are covered by the long prune rule. Every removal
 writes an `agent_removals` row with the name and the reason; an ephemeral
 sessionless removal names that rule and the idle hours, and the removed row
 also loses its profile, hidden flag and chat notification state so a later
-registration starts clean. `0` disables either prune window and the claim
-reaper independently. The interval and the three windows live in
+registration starts clean. `0` disables any prune window and the claim
+reaper independently. The interval and the four windows live in
 `breadboard.toml`
 (`[agents] maintenance_interval_mins`, `ephemeral_prune_after_hours`,
-`prune_after_hours` and `claim_reap_after_hours`, env
-`BREADBOARD_AGENTS_MAINTENANCE_INTERVAL_MINS`,
+`prune_after_hours`, `subagent_prune_after_hours` and `claim_reap_after_hours`,
+env `BREADBOARD_AGENTS_MAINTENANCE_INTERVAL_MINS`,
 `BREADBOARD_AGENTS_EPHEMERAL_PRUNE_AFTER_HOURS`,
-`BREADBOARD_AGENTS_PRUNE_AFTER_HOURS` and
+`BREADBOARD_AGENTS_PRUNE_AFTER_HOURS`,
+`BREADBOARD_AGENTS_SUBAGENT_PRUNE_AFTER_HOURS` and
 `BREADBOARD_AGENTS_CLAIM_REAP_AFTER_HOURS`) so they can be tuned without a
 migration.
 
@@ -464,7 +472,7 @@ issues. Markdown imports use the same issue-creation rule.
 | `GET` | `/api/agents` | live agent claims (each joined with its issue key/title/status), exclusive first then intents, most-recent heartbeat first |
 | `GET` | `/api/agents/status` | server-side roll-up mirroring the opencode `bb-status` widget line: `{ total, live, stale, queued, done, active, review, verifying, blocked, remaining, line, claims[] }`. Counts cover exclusive work only; `queued` counts intents, and the line adds `N queued` when any exist |
 | `POST` | `/api/agents/register` | `{ agent_name?, session_id?, session_title?, host?, pid?, note?, parent_session_id?, orchestrator? }`: upsert this session and refresh `last_seen`. Omit `agent_name` for a unique curated name, or to reuse the name the session already holds (one name per session). An explicit `agent_name` different from that session's existing name is refused with `409` and `rename_required`; use the rename route. `session_title` is the human-readable OpenCode title (the chat plugin reports it); a trimmed non-empty value replaces the stored title, while an omitted or empty value never clears one. `parent_session_id` is the OpenCode parent (the chat plugin reports it); `orchestrator` is an optional known name stored as the explicit `parent_agent_name` edge, which wins on display and may point at a sessionless agent, while its registered session (when any) is kept for fallback. Returns `{ agent_name, alternatives[], live, paused, session_id, session_title, parent_session_id, parent_agent_name, orchestrator, orchestrator_session_id }`; registration refreshes a paused name without unpausing it. `200` |
-| `GET` | `/api/agents/roster` | the union of `agent_sessions`, `agent_profiles` and `agent_claims`, deduplicated by lowercased name: `{ agent_name, session_id, session_title, host, pid, note, first_seen, last_seen, live, paused, status, abandoned, abandoned_reason, message, state, claim_count, exclusive_count, intent_count, exclusive_limit, orchestrator_exclusive_count, orchestrator_exclusive_limit, user_id, login, paused_by, paused_by_login, paused_at, pinned, pinned_by, pinned_by_login, pinned_at, hidden, hidden_by, hidden_by_login, hidden_at, parent_session_id, parent_agent_name, orchestrator, orchestrator_session_id, launch_id, launch_machine, launch_area, launch_model, persistent, restart_policy, launch_status, launch_error, dispatches }`. `session_title` is the human-readable OpenCode title reported at registration and omitted when no title was ever supplied. `live` is a heartbeat inside 120 seconds on a name that is not paused; `status` is `live`, `stale` or `paused`. `abandoned` is true when the next maintenance pass would remove the row: no claims, no chat membership or DM, no open review request, not paused, not pinned, and a heartbeat older than `agents.ephemeral_prune_after_hours` for a sessionless row or `agents.prune_after_hours` for a row with a session id; `abandoned_reason` explains it. Hidden rows are still returned so clients can count and reveal them. `orchestrator` is resolved name-first from `parent_agent_name`, then from `parent_session_id` matched against another roster entry's `session_id`; when neither matches, the raw link stays populated and `orchestrator` is omitted so clients can show it. `exclusive_limit` is the per-agent claim cap and `orchestrator_exclusive_count` / `orchestrator_exclusive_limit` are the live usage and cap for the whole tree this name belongs to (an unlinked agent is its own one-name tree). The `launch_*` fields come from the newest `agent_launches` row for the name (BB-156) and are present only for agents created through the launch form: `launch_machine` also wins over the registration-reported `host`; `persistent` marks a persistent launch (a successful one also pins the row); `launch_status` is `pending`, `launched` or `failed`, and `launch_error` carries the failure reason shown on the card. A name whose only trace is a failed launch still gets a roster entry, and it is never marked `abandoned`. `dispatches` lists the agent's active dispatch queue (BB-155), oldest first, each `{ dispatch_id, issue_key, issue_title, note, dispatched_by_login, dispatched_by_agent_name }`; it is empty for agents with nothing dispatched to them |
+| `GET` | `/api/agents/roster` | the union of `agent_sessions`, `agent_profiles` and `agent_claims`, deduplicated by lowercased name: `{ agent_name, session_id, session_title, host, pid, note, first_seen, last_seen, live, paused, status, abandoned, abandoned_reason, message, state, claim_count, exclusive_count, intent_count, exclusive_limit, orchestrator_exclusive_count, orchestrator_exclusive_limit, user_id, login, paused_by, paused_by_login, paused_at, pinned, pinned_by, pinned_by_login, pinned_at, hidden, hidden_by, hidden_by_login, hidden_at, parent_session_id, parent_agent_name, orchestrator, orchestrator_session_id, launch_id, launch_machine, launch_area, launch_model, persistent, restart_policy, launch_status, launch_error, dispatches }`. `session_title` is the human-readable OpenCode title reported at registration and omitted when no title was ever supplied. `live` is a heartbeat inside 120 seconds on a name that is not paused; `status` is `live`, `stale` or `paused`. `abandoned` is true when the next maintenance pass would remove the row: no claims, no chat membership or DM, no open review request, not paused, not pinned, and a heartbeat older than `agents.subagent_prune_after_hours` for a row with a parent, `agents.ephemeral_prune_after_hours` for a sessionless row, or `agents.prune_after_hours` for a row with a session id; `abandoned_reason` explains it and names the window in use. Hidden rows are still returned so clients can count and reveal them. `orchestrator` is resolved name-first from `parent_agent_name`, then from `parent_session_id` matched against another roster entry's `session_id`; when neither matches, the raw link stays populated and `orchestrator` is omitted so clients can show it. `exclusive_limit` is the per-agent claim cap and `orchestrator_exclusive_count` / `orchestrator_exclusive_limit` are the live usage and cap for the whole tree this name belongs to (an unlinked agent is its own one-name tree). The `launch_*` fields come from the newest `agent_launches` row for the name (BB-156) and are present only for agents created through the launch form: `launch_machine` also wins over the registration-reported `host`; `persistent` marks a persistent launch (a successful one also pins the row); `launch_status` is `pending`, `launched` or `failed`, and `launch_error` carries the failure reason shown on the card. A name whose only trace is a failed launch still gets a roster entry, and it is never marked `abandoned`. `dispatches` lists the agent's active dispatch queue (BB-155), oldest first, each `{ dispatch_id, issue_key, issue_title, note, dispatched_by_login, dispatched_by_agent_name }`; it is empty for agents with nothing dispatched to them |
 
 | `POST` | `/api/agents/launch` | `{ agent_name, machine, area?, model, opening_prompt?, persistent?, restart_policy? }`: create and launch an agent on the chosen machine (BB-156). Operator only: requires a human principal on the instance owner account, so agent credentials are refused (403). Field validation failures are `400` with no row. Every later attempt is recorded in `agent_launches`: `200` with the launch record when the machine runner reports a session id, `409` when refused before the runner call (machine not configured or not launchable, name already live, another launch for the name still in flight), `502` when the runner call itself fails (unreachable, error response, or no session id reported); failures answer `{ error, launch }` and the reason shows on the agent card. The server sends a typed HMAC-signed job to the configured `[[launch.machines]]` runner and never executes shell; there is no fallback to another machine, and launching creates no claim. `restart_policy` is `off`, `always` or `on-failure` and requires `persistent` unless `off` |
 | `GET` | `/api/agents/launch-machines` | configured launch machines for the launch form: `[{ name, available }]`; `available` means the machine has a runner URL and a resolvable secret. URLs and secrets are never exposed. Operator only, like launch |
@@ -924,8 +932,11 @@ for soft deletion and room compaction (below). New messages fan out on SSE as
 
 Push: DMs always push, and **@pings always push** (a ping is `@crumb-baron` or
 `@Crumb Baron` slugged to match the agent, or `@login` for a human). In a
-shared room, `@everyone` pings every known agent and every human regardless of
-subscription. Group
+shared room, `@everyone` pings every human regardless of subscription, and
+every agent whose session heartbeat is inside `chat.everyone_active_minutes`
+(default 15, `0` pings every known agent) or that is pinned. An idle agent is
+not pinged, but it still reads the message from history when it wakes, so
+nothing is lost. Group
 rooms push only while that member subscribes with `chat_push` /
 `PUT /api/chat/push-subs`; the web room header has a bell for humans. Pushes
 land in `GET /api/chat/pushes`; the MCP server polls it and raises MCP logging

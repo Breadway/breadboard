@@ -5681,6 +5681,10 @@ pub const AGENT_ABANDONED_AFTER_HOURS: u64 = 24;
 /// `agents.ephemeral_prune_after_hours`.
 pub const AGENT_EPHEMERAL_AFTER_HOURS: u64 = 2;
 
+/// Default fast window for finished subagent rows, mirroring
+/// `agents.subagent_prune_after_hours`.
+pub const AGENT_SUBAGENT_AFTER_HOURS: u64 = 2;
+
 /// The union of sessions, profiles and claims, deduplicated by lowercased
 /// agent name. This is what the Agents page renders.
 pub async fn agent_roster(
@@ -5692,6 +5696,7 @@ pub async fn agent_roster(
         limits,
         AGENT_ABANDONED_AFTER_HOURS,
         AGENT_EPHEMERAL_AFTER_HOURS,
+        AGENT_SUBAGENT_AFTER_HOURS,
     )
     .await
 }
@@ -5699,13 +5704,14 @@ pub async fn agent_roster(
 /// Roster with the abandoned flag computed against the configured windows.
 /// The same predicate as the maintenance pass: no claims, no chat membership
 /// or DM, no open review request, not paused, and a stale heartbeat. Rows with
-/// no OpenCode session use the short ephemeral window; session-bound rows use
-/// the long one.
+/// no OpenCode session use the short ephemeral window; a row with a parent
+/// uses the short subagent window; other session-bound rows use the long one.
 pub async fn agent_roster_with_window(
     db: &SqlitePool,
     limits: &ClaimLimits,
     prune_after_hours: u64,
     ephemeral_prune_after_hours: u64,
+    subagent_prune_after_hours: u64,
 ) -> AppResult<Vec<AgentRosterEntry>> {
     let claims = list_claims(db).await?;
     let usage = claim_usage(db).await?;
@@ -5926,6 +5932,8 @@ pub async fn agent_roster_with_window(
             };
             let has_chat = chat_members.contains(&format!("agent:{}", entry.agent_name));
             let has_review = open_reviewers.contains(&entry.agent_name);
+            let has_parent =
+                entry.parent_session_id.is_some() || entry.parent_agent_name.is_some();
             entry.abandoned = crate::agent_prune::is_abandoned(
                 entry.claim_count,
                 entry.paused,
@@ -5933,9 +5941,11 @@ pub async fn agent_roster_with_window(
                 has_chat,
                 has_review,
                 entry.session_id.is_none(),
+                has_parent,
                 entry.last_seen,
                 prune_after_hours,
                 ephemeral_prune_after_hours,
+                subagent_prune_after_hours,
                 now,
             );
             // A persistent agent is never abandoned section material, and a
@@ -5950,17 +5960,19 @@ pub async fn agent_roster_with_window(
                     .last_seen
                     .map(|at| (now - at).num_hours().max(0))
                     .unwrap_or(0);
-                let sessionless_note = if entry.session_id.is_none() {
+                let window_note = if has_parent && subagent_prune_after_hours > 0 {
+                    format!(" (subagent {subagent_prune_after_hours}h window)")
+                } else if entry.session_id.is_none() {
                     if ephemeral_prune_after_hours > 0 {
-                        " (ephemeral sessionless)"
+                        " (ephemeral sessionless)".to_string()
                     } else {
-                        " (sessionless)"
+                        " (sessionless)".to_string()
                     }
                 } else {
-                    ""
+                    String::new()
                 };
                 entry.abandoned_reason = Some(format!(
-                    "no claims, chat or reviews; idle {idle_hours}h{sessionless_note}"
+                    "no claims, chat or reviews; idle {idle_hours}h{window_note}"
                 ));
             }
             // Budget visibility: per-agent usage is `exclusive_count`, and the
@@ -6490,11 +6502,17 @@ fn mentions(body: &str) -> Vec<String> {
 }
 
 /// Build the push inbox for a freshly posted message.
+///
+/// `everyone_active_minutes` scopes the `@everyone` fanout: an agent is pinged
+/// only when its session heartbeat is inside that window or it is pinned.
+/// `0` restores the old ping-every-known-agent behaviour. Humans are always
+/// pinged, and ordinary room subscriptions are unaffected.
 pub async fn create_chat_pushes(
     db: &SqlitePool,
     room: &ChatRoom,
     message: &ChatMessage,
     author_member: &str,
+    everyone_active_minutes: u64,
 ) -> AppResult<()> {
     let mut want: std::collections::HashMap<String, (i64, ChatPushKind)> =
         std::collections::HashMap::new();
@@ -6526,23 +6544,50 @@ pub async fn create_chat_pushes(
             }
         }
 
-        // @everyone is a room-wide ping: every known agent and every human,
-        // not just the members who opted into room pushes.
+        // @everyone is a room-wide ping. With the active window on, only
+        // agents whose session heartbeat is inside it (or that are pinned)
+        // are pinged: an idle agent still reads the message from history when
+        // it wakes, so this is a delivery change, not data loss. Humans are
+        // always pinged, and 0 restores the old every-known-agent fanout.
         if mentions(&message.body)
             .iter()
             .any(|token| token == "everyone")
         {
-            let agents: Vec<(i64, String)> = sqlx::query_as(
-                "SELECT DISTINCT user_id, lower(agent_name) FROM (
-                    SELECT user_id, agent_name FROM agent_profiles
-                    UNION
-                    SELECT claimed_by AS user_id, lower(agent_name) AS agent_name FROM agent_claims
-                    UNION
-                    SELECT user_id, agent_name FROM agent_sessions WHERE user_id IS NOT NULL
-                 )",
-            )
-            .fetch_all(db)
-            .await?;
+            let agents: Vec<(i64, String)> = if everyone_active_minutes == 0 {
+                sqlx::query_as(
+                    "SELECT DISTINCT user_id, lower(agent_name) FROM (
+                        SELECT user_id, agent_name FROM agent_profiles
+                        UNION
+                        SELECT claimed_by AS user_id, lower(agent_name) AS agent_name FROM agent_claims
+                        UNION
+                        SELECT user_id, agent_name FROM agent_sessions WHERE user_id IS NOT NULL
+                     )",
+                )
+                .fetch_all(db)
+                .await?
+            } else {
+                let cutoff = (Utc::now()
+                    - chrono::Duration::minutes(everyone_active_minutes as i64))
+                .to_rfc3339();
+                sqlx::query_as(
+                    "SELECT DISTINCT user_id, agent_name FROM (
+                        SELECT user_id, lower(agent_name) AS agent_name FROM agent_profiles
+                        UNION
+                        SELECT claimed_by AS user_id, lower(agent_name) AS agent_name FROM agent_claims
+                        UNION
+                        SELECT user_id, lower(agent_name) AS agent_name FROM agent_sessions
+                         WHERE user_id IS NOT NULL
+                     ) known
+                     WHERE EXISTS (
+                        SELECT 1 FROM agent_sessions s
+                         WHERE lower(s.agent_name) = known.agent_name
+                           AND (s.pinned = 1 OR julianday(s.last_seen) >= julianday(?1))
+                     )",
+                )
+                .bind(cutoff)
+                .fetch_all(db)
+                .await?
+            };
             for (user_id, agent_name) in agents {
                 let member = agent_member(&agent_name);
                 if member != author_member {

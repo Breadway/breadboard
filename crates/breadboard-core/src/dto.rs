@@ -624,8 +624,8 @@ pub struct AgentRosterEntry {
     /// True when the next maintenance pass would remove this row: no claims,
     /// no chat membership or DM, no open review request, not paused, not
     /// pinned, and a heartbeat older than the row's configured window (the
-    /// short ephemeral window when it has no session id, the long prune window
-    /// otherwise).
+    /// short subagent window when it has a parent, the short ephemeral window
+    /// when it has no session id, the long prune window otherwise).
     pub abandoned: bool,
     /// Human-readable explanation when `abandoned` is true.
     #[serde(default, skip_serializing_if = "Option::is_none")]

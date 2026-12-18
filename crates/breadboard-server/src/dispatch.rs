@@ -151,7 +151,14 @@ pub(crate) async fn notify_dispatch(
             actor.user_id,
         )
         .await?;
-        store::create_chat_pushes(&app.db, &room, &message, &author).await?;
+        store::create_chat_pushes(
+            &app.db,
+            &room,
+            &message,
+            &author,
+            app.config.chat.everyone_active_minutes,
+        )
+        .await?;
         Ok::<_, AppError>((room.id, message.id))
     }
     .await;
