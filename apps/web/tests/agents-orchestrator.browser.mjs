@@ -192,13 +192,71 @@ try {
     // The card menu is the non-drag path.
     await card(names.child).locator(".card-menu-btn").click();
     await page.locator(`#card-orchestrator-${names.child}`).selectOption(names.other);
-    await card(names.child).getByRole("menuitem", { name: "Apply" }).click();
+    await card(names.child).getByRole("button", { name: "Apply" }).click();
     await page.waitForTimeout(400);
     assert.equal(
       (await rosterRow(names.child)).parent_session_id,
       names.otherSession,
       `${width}: card menu sets the orchestrator`,
     );
+
+    // BB-210: keyboard-open moves focus into the menu, the current parent is
+    // shown as text, and Escape closes the menu and returns focus to the
+    // menu button instead of leaving it behind the popover.
+    await card(names.child).locator(".card-menu-btn").focus();
+    await page.keyboard.press("Enter");
+    await page.waitForSelector(".card-menu");
+    assert.equal(
+      await page.locator(".card-menu").getAttribute("role"),
+      "dialog",
+      `${width}: the card popover is a dialog, not a menu wrapping a select`,
+    );
+    assert.match(
+      await page.locator(".card-menu .menu-current").innerText(),
+      new RegExp(names.other, "i"),
+      `${width}: the menu names the current orchestrator`,
+    );
+    assert.ok(
+      await page.evaluate(() => document.activeElement?.classList.contains("menu-filter")),
+      `${width}: opening the menu moves focus to its filter`,
+    );
+    await page.keyboard.press("Escape");
+    await page.waitForTimeout(150);
+    assert.equal(
+      await page.locator(".card-menu").count(),
+      0,
+      `${width}: Escape closes the card menu`,
+    );
+    assert.ok(
+      await card(names.child)
+        .locator(".card-menu-btn")
+        .evaluate((el) => document.activeElement === el),
+      `${width}: Escape returns focus to the menu button`,
+    );
+
+    // BB-210: the filter narrows the option list, the current parent stays
+    // listed, and hidden or paused targets sit in their own labelled group.
+    await card(names.child).locator(".card-menu-btn").click();
+    await page.locator(".card-menu .menu-filter").fill("no-such-agent");
+    const filteredValues = await page
+      .locator(`#card-orchestrator-${names.child} option`)
+      .evaluateAll((els) => els.map((el) => el.value));
+    assert.deepEqual(
+      filteredValues,
+      ["", names.other],
+      `${width}: filtering keeps only Top level and the current orchestrator`,
+    );
+    await page.locator(".card-menu .menu-filter").fill("");
+    const groupLabels = await page
+      .locator(`#card-orchestrator-${names.child} optgroup`)
+      .evaluateAll((els) => els.map((el) => el.label));
+    assert.ok(
+      groupLabels.includes("Available") && groupLabels.includes("Hidden or paused"),
+      `${width}: menu options are grouped available versus hidden or paused (${groupLabels})`,
+    );
+    await page.keyboard.press("Escape");
+    await page.waitForTimeout(150);
+    assert.equal(await page.locator(".card-menu").count(), 0, `${width}: menu closed after filter check`);
 
     // Drop on the root target to clear it.
     await dragCard(names.child, '[data-drop-root="true"]');

@@ -31,6 +31,8 @@
   let dragReason = $state<string | null>(null);
   let menuFor = $state<string | null>(null);
   let menuChoice = $state<string>("");
+  let menuFilter = $state<string>("");
+  let menuFilterEl: HTMLInputElement | undefined = $state();
 
   onMount(() => {
     void store.loadAgents();
@@ -656,18 +658,73 @@
       .sort((a, b) => a.name.localeCompare(b.name));
   }
 
+  /** Menu choices split so the agents someone most likely wants come first:
+   *  available targets (not hidden, not paused) in the first group, the rest
+   *  still listed under a labelled group instead of silently vanishing. The
+   *  filter narrows by name, but the current parent always stays listed so
+   *  applying an unfiltered-looking menu can never drop it by accident. */
+  function orchestratorOptionGroups(g: Group): Array<{ label: string; options: Group[] }> {
+    const query = menuFilter.trim().toLowerCase();
+    const currentId = parentById.get(g.id) ?? "";
+    const candidates = orchestratorOptions(g).filter(
+      (o) => !query || o.name.includes(query) || o.id === currentId,
+    );
+    const groups: Array<{ label: string; options: Group[] }> = [
+      { label: "Available", options: candidates.filter((o) => !o.hidden && !o.paused) },
+      { label: "Hidden or paused", options: candidates.filter((o) => o.hidden || o.paused) },
+    ];
+    return groups.filter((group) => group.options.length > 0);
+  }
+
+  function orchestratorOptionLabel(option: Group, currentId: string): string {
+    const suffixes: string[] = [];
+    if (option.id === currentId) suffixes.push("current");
+    if (option.hidden) suffixes.push("hidden");
+    if (option.paused) suffixes.push("paused");
+    return suffixes.length ? `${option.name} (${suffixes.join(", ")})` : option.name;
+  }
+
+  function focusMenuButton(g: Group) {
+    document
+      .querySelector<HTMLElement>(`[data-agent="${g.id}"] .card-menu-btn`)
+      ?.focus();
+  }
+
+  /** Close the card menu and give focus back to the button that opened it.
+   *  Used by Escape, Cancel, Apply and Clear alike, so keyboard focus never
+   *  falls to the page body when the popover unmounts under it. */
+  function closeMenu(g: Group, returnFocus = true) {
+    menuFor = null;
+    menuFilter = "";
+    if (returnFocus) {
+      void tick().then(() => focusMenuButton(g));
+    }
+  }
+
+  function onMenuKeydown(e: KeyboardEvent, g: Group) {
+    e.stopPropagation();
+    if (e.key === "Escape") {
+      e.preventDefault();
+      closeMenu(g);
+    }
+  }
+
   function openMenu(g: Group) {
     if (menuFor === g.id) {
-      menuFor = null;
+      closeMenu(g, false);
       return;
     }
     menuFor = g.id;
     menuChoice = parentById.get(g.id) ?? "";
+    menuFilter = "";
+    // Move focus into the popover: the filter first, so a keyboard user can
+    // type to narrow a long roster before needing the select at all.
+    void tick().then(() => menuFilterEl?.focus());
   }
 
   function applyMenu(g: Group) {
     const target = menuChoice || null;
-    menuFor = null;
+    closeMenu(g);
     void moveAgent(g.id, target);
   }
 
@@ -675,7 +732,7 @@
    *  page-top target: make this card top level. Works with mouse, keyboard and
    *  touch because it is a menu button, not a drag. */
   function clearMenuParent(g: Group) {
-    menuFor = null;
+    closeMenu(g);
     void moveAgent(g.id, null);
   }
 
@@ -1101,37 +1158,54 @@
           class="btn ghost sm card-menu-btn"
           aria-label="Actions for {g.name}"
           aria-expanded={menuFor === g.id}
+          aria-haspopup="dialog"
+          aria-controls="card-menu-{g.id}"
           title="Card actions"
           onclick={(e) => {
             e.stopPropagation();
             openMenu(g);
           }}
-          onkeydown={(e) => e.stopPropagation()}
+          onkeydown={(e) => onMenuKeydown(e, g)}
         >⋮</button>
         {#if menuFor === g.id}
           <div
             class="card-menu"
-            role="menu"
+            id="card-menu-{g.id}"
+            role="dialog"
             tabindex="-1"
-            aria-label="Actions for {g.name}"
+            aria-label="Actions for {g.name}: set orchestrator"
             onclick={(e) => e.stopPropagation()}
-            onkeydown={(e) => e.stopPropagation()}
+            onkeydown={(e) => onMenuKeydown(e, g)}
           >
             <label class="menu-label" for="card-orchestrator-{g.id}">Set orchestrator</label>
+            <p class="menu-current">
+              Current: {parent ? parent.name : "top level"}
+            </p>
+            <input
+              class="menu-filter"
+              type="search"
+              placeholder="Filter agents"
+              aria-label="Filter agents by name"
+              bind:value={menuFilter}
+              bind:this={menuFilterEl}
+            />
             <select id="card-orchestrator-{g.id}" class="menu-select" bind:value={menuChoice}>
               <option value="">Top level</option>
-              {#each orchestratorOptions(g) as option (option.id)}
-                <option value={option.id}>{option.name}</option>
+              {#each orchestratorOptionGroups(g) as group (group.label)}
+                <optgroup label={group.label}>
+                  {#each group.options as option (option.id)}
+                    <option value={option.id}>{orchestratorOptionLabel(option, parentId ?? "")}</option>
+                  {/each}
+                </optgroup>
               {/each}
             </select>
             <span class="menu-actions">
-              <button class="btn sm" role="menuitem" onclick={() => applyMenu(g)}>Apply</button>
-              <button class="btn ghost sm" role="menuitem" onclick={() => (menuFor = null)}>Cancel</button>
+              <button class="btn sm" onclick={() => applyMenu(g)}>Apply</button>
+              <button class="btn ghost sm" onclick={() => closeMenu(g)}>Cancel</button>
             </span>
             {#if parentId}
               <button
                 class="btn ghost sm menu-clear"
-                role="menuitem"
                 title="Clear the orchestrator and make {g.name} top level"
                 onclick={() => clearMenuParent(g)}
               >Clear orchestrator</button>
@@ -2829,6 +2903,23 @@
   .menu-label {
     font: 600 11px/1.2 var(--font-body);
     color: var(--ink-2);
+  }
+  .menu-current {
+    margin: 0;
+    font: 400 10.5px/1.3 var(--font-mono);
+    color: var(--ink-3);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .menu-filter {
+    width: 100%;
+    padding: 5px 6px;
+    border: 1px solid var(--line);
+    border-radius: 7px;
+    background: var(--surface);
+    color: var(--ink);
+    font: inherit;
   }
   .menu-select {
     width: 100%;
