@@ -232,8 +232,7 @@ pub fn router(state: AppState) -> Router {
     if let Some(dir) = &state.config.web_dir {
         if dir.is_dir() {
             let index = dir.join("index.html");
-            router = router
-                .fallback_service(ServeDir::new(dir).not_found_service(ServeFile::new(index)));
+            router = router.fallback_service(ServeDir::new(dir).fallback(ServeFile::new(index)));
             tracing::info!(dir = %dir.display(), "serving web SPA");
         } else {
             tracing::warn!(dir = %dir.display(), "web_dir does not exist: not serving SPA");

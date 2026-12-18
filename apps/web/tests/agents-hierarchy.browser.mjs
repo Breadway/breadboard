@@ -15,7 +15,10 @@ import { chromium } from "playwright";
 //   node apps/web/tests/agents-hierarchy.browser.mjs
 //
 // The fixture creates its own project and agents, so it is safe on a scratch
-// database and does not depend on the production board.
+// database and does not depend on the production board. The tall-card fixture
+// agent claims 95 issues, so the scratch server must run with
+// BREADBOARD_CLAIMS_MAX_EXCLUSIVE_PER_AGENT raised above 95 (the default cap
+// is 10 and the fixture otherwise hits the claim cap).
 
 const base = process.env.BREADBOARD_TEST_URL ?? "http://127.0.0.1:7290";
 const session = process.env.BREADBOARD_TEST_SESSION;
@@ -306,7 +309,7 @@ try {
     assert.ok((await statValue("orchestrators")) >= 5, `${width}: header counts orchestrators`);
     assert.ok((await statValue("subagents")) >= 33, `${width}: header counts subagents`);
     assert.ok((await statValue("unlinked")) >= 2, `${width}: header counts unlinked agents`);
-    assert.ok((await statValue("live sessions")) >= 2, `${width}: header keeps the live-session count`);
+    assert.ok((await statValue("live")) >= 2, `${width}: header keeps the live-session count`);
     assert.ok((await statValue("claim holders")) >= 2, `${width}: header keeps the claim-holder count`);
 
     const rootChildren = cards.filter((c) => c.section === rootSection.key);
