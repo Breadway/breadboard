@@ -1043,11 +1043,7 @@ tool(
             (c) => c.key.toLowerCase() === key.toLowerCase() && c.mode === mode,
           );
           if (mine) {
-            const resumed = await client.heartbeatClaim(
-              key,
-              { agent_name: name, session_id: callSessionId() },
-              name,
-            );
+            const resumed = await heartbeatWithRetry(key, name);
             startKeepalive(key, resumed.agent_name);
             ensureChatPoller(resumed.agent_name);
             const issue = await client.getIssue(key).catch(() => null);
@@ -1199,6 +1195,32 @@ tool(
     }),
 );
 
+/**
+ * Heartbeat one claim, retrying transient failures with backoff.
+ *
+ * A resume burst replays every owned claim while other live agents'
+ * keepalives fire, so requests serialize on the server's single SQLite
+ * writer and contention comes back as 503 "database is busy; retry the
+ * request" (or a dropped connection). Giving up on the first such error
+ * left the claim without a keepalive, so it went stale for real even
+ * though nothing was wrong with it (BB-122). Definitive answers fail
+ * fast: 404 means the claim is gone, and 409 (session mismatch, budget)
+ * will not change by waiting.
+ */
+async function heartbeatWithRetry(key: string, name: string) {
+  const delays = [200, 600, 1500];
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await client.heartbeatClaim(key, { agent_name: name, session_id: callSessionId() }, name);
+    } catch (e) {
+      const transient =
+        !(e instanceof ApiError) || e.status === 429 || e.status === 503 || e.status >= 500;
+      if (!transient || attempt >= delays.length) throw e;
+      await new Promise((resolve) => setTimeout(resolve, delays[attempt]));
+    }
+  }
+}
+
 tool(
   "resume_claims",
   "Re-attach to work you already own after a restart. Heartbeats every claim owned by you under " +
@@ -1226,11 +1248,7 @@ tool(
       const failed: string[] = [];
       for (const c of mine) {
         try {
-          await client.heartbeatClaim(
-            c.key,
-            { agent_name: name, session_id: callSessionId() },
-            name,
-          );
+          await heartbeatWithRetry(c.key, name);
           startKeepalive(c.key, name);
           const issue = await client.getIssue(c.key).catch(() => null);
           resumed.push({ key: c.key, last_handoff: issue?.last_handoff ?? null });

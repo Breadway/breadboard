@@ -18,10 +18,10 @@ import { chromium } from "playwright";
 // database and does not depend on the production board. The tall card fixture
 // agent claims 95 issues and its tree holds more than 100 claims in total, so
 // the scratch server must run with
-// BREADBOARD_CLAIMS_MAX_EXCLUSIVE_PER_AGENT raised above 95 and
-// BREADBOARD_CLAIMS_MAX_EXCLUSIVE_PER_ORCHESTRATOR raised above the tree
-// total (the defaults are 10 and 100, and the fixture otherwise hits the
-// claim caps).
+// BREADBOARD_CLAIMS_MAX_EXCLUSIVE_PER_AGENT=500 and
+// BREADBOARD_CLAIMS_MAX_EXCLUSIVE_PER_ORCHESTRATOR=2000 (the defaults are 10
+// and 100, and the fixture otherwise hits the claim caps). The production
+// limit is not lifted for tests; only the scratch server's config is raised.
 
 const base = process.env.BREADBOARD_TEST_URL ?? "http://127.0.0.1:7290";
 const session = process.env.BREADBOARD_TEST_SESSION;
@@ -75,7 +75,13 @@ try {
           headers,
           body: body === undefined ? undefined : JSON.stringify(body),
         });
-        if (!response.ok) throw new Error(`${method} ${path}: ${response.status} ${await response.text()}`);
+        if (!response.ok) {
+          const text = await response.text();
+          const hint = text.includes("live exclusive claims")
+            ? " (fixture needs 95 claims on one agent: restart the scratch server with BREADBOARD_CLAIMS_MAX_EXCLUSIVE_PER_AGENT=500 BREADBOARD_CLAIMS_MAX_EXCLUSIVE_PER_ORCHESTRATOR=2000)"
+            : "";
+          throw new Error(`${method} ${path}: ${response.status} ${text}${hint}`);
+        }
         return response.status === 204 ? undefined : response.json();
       };
       const project = await api("POST", "/api/projects", { key: `H${stamp}`, name: `Hierarchy ${stamp}` });
