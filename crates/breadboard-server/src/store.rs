@@ -16,8 +16,9 @@ use sqlx::{FromRow, SqliteConnection, SqlitePool};
 
 use crate::config::ClaimLimits;
 use crate::dto::{
-    AgentRegister, AgentRegistration, AgentRemoval, AgentRosterEntry, ChatIdentityCounts,
-    ChatIdentityRepair, IssueFilter, IssuePatch, NewCycle, NewEpic, NewIssue, NewProject,
+    AgentLaunchRecord, AgentRegister, AgentRegistration, AgentRemoval, AgentRosterEntry,
+    ChatIdentityCounts, ChatIdentityRepair, IssueFilter, IssuePatch, NewCycle, NewEpic, NewIssue,
+    NewProject,
 };
 use crate::error::{AppError, AppResult};
 use crate::names;
@@ -3913,6 +3914,14 @@ fn empty_roster_entry(name: &str) -> AgentRosterEntry {
         parent_agent_name: None,
         orchestrator: None,
         orchestrator_session_id: None,
+        launch_id: None,
+        launch_machine: None,
+        launch_area: None,
+        launch_model: None,
+        persistent: false,
+        restart_policy: None,
+        launch_status: None,
+        launch_error: None,
     }
 }
 
@@ -4279,6 +4288,239 @@ pub async fn register_agent(
         orchestrator: entry.orchestrator,
         orchestrator_session_id: entry.orchestrator_session_id,
     })
+}
+
+/// One `agent_launches` row mapped to the API record. Applied to every launch
+/// mutation so the response is the stored row, not a reconstruction.
+#[derive(Debug, Clone, FromRow)]
+struct AgentLaunchRow {
+    id: i64,
+    agent_name: String,
+    machine: String,
+    area: String,
+    model: String,
+    persistent: i64,
+    restart_policy: String,
+    status: String,
+    session_id: Option<String>,
+    error: Option<String>,
+    requested_by_login: Option<String>,
+    created_at: String,
+    updated_at: String,
+}
+
+impl From<AgentLaunchRow> for AgentLaunchRecord {
+    fn from(row: AgentLaunchRow) -> Self {
+        Self {
+            launch_id: row.id,
+            agent_name: row.agent_name,
+            machine: row.machine,
+            area: row.area,
+            model: row.model,
+            persistent: row.persistent != 0,
+            restart_policy: row.restart_policy,
+            status: row.status,
+            session_id: row.session_id,
+            error: row.error,
+            requested_by_login: row.requested_by_login,
+            created_at: parse_ts(&row.created_at),
+            updated_at: parse_ts(&row.updated_at),
+        }
+    }
+}
+
+pub(crate) async fn agent_launch_by_id(db: &SqlitePool, id: i64) -> AppResult<AgentLaunchRecord> {
+    let row: AgentLaunchRow = sqlx::query_as(
+        "SELECT id, agent_name, machine, area, model, persistent, restart_policy, status,
+                session_id, error, requested_by_login, created_at, updated_at
+           FROM agent_launches WHERE id = ?1",
+    )
+    .bind(id)
+    .fetch_one(db)
+    .await?;
+    Ok(row.into())
+}
+
+/// Insert a pending launch attempt and return its record.
+#[allow(clippy::too_many_arguments)] // one column per explicit argument
+pub async fn insert_agent_launch(
+    db: &SqlitePool,
+    user_id: i64,
+    login: &str,
+    agent_name: &str,
+    machine: &str,
+    area: &str,
+    model: &str,
+    opening_prompt: &str,
+    persistent: bool,
+    restart_policy: &str,
+) -> AppResult<AgentLaunchRecord> {
+    let ts = now_rfc3339();
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO agent_launches
+            (agent_name, machine, area, model, opening_prompt, persistent, restart_policy,
+             status, requested_by, requested_by_login, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8, ?9, ?10, ?10)
+         RETURNING id",
+    )
+    .bind(agent_name)
+    .bind(machine)
+    .bind(area)
+    .bind(model)
+    .bind(opening_prompt)
+    .bind(i64::from(persistent))
+    .bind(restart_policy)
+    .bind(user_id)
+    .bind(login)
+    .bind(&ts)
+    .fetch_one(db)
+    .await?;
+    agent_launch_by_id(db, id).await
+}
+
+/// Mark a launch failed with its reason. The reason is what the agent card
+/// shows, so callers keep it short, secret-free and actionable.
+pub async fn fail_agent_launch(
+    db: &SqlitePool,
+    launch_id: i64,
+    reason: &str,
+) -> AppResult<AgentLaunchRecord> {
+    sqlx::query(
+        "UPDATE agent_launches SET status = 'failed', error = ?2, updated_at = ?3 WHERE id = ?1",
+    )
+    .bind(launch_id)
+    .bind(reason)
+    .bind(now_rfc3339())
+    .execute(db)
+    .await?;
+    agent_launch_by_id(db, launch_id).await
+}
+
+/// The oldest launch attempt for a name that is still pending inside the
+/// in-flight window, if any. A pending row older than the window is stale
+/// bookkeeping from a crashed attempt and does not block a fresh launch. The
+/// oldest wins so a concurrent duplicate sees the attempt that started first,
+/// never itself (its own row is the newest pending row for the name).
+pub async fn pending_agent_launch(
+    db: &SqlitePool,
+    agent_name: &str,
+    within_secs: i64,
+) -> AppResult<Option<AgentLaunchRecord>> {
+    let since = (Utc::now() - chrono::Duration::seconds(within_secs)).to_rfc3339();
+    let row: Option<AgentLaunchRow> = sqlx::query_as(
+        "SELECT id, agent_name, machine, area, model, persistent, restart_policy, status,
+                session_id, error, requested_by_login, created_at, updated_at
+           FROM agent_launches
+          WHERE agent_name = ?1 AND status = 'pending'
+            AND julianday(created_at) > julianday(?2)
+          ORDER BY id ASC LIMIT 1",
+    )
+    .bind(agent_name)
+    .bind(&since)
+    .fetch_optional(db)
+    .await?;
+    Ok(row.map(Into::into))
+}
+
+/// Whether the name currently holds a live session heartbeat. Launch refuses
+/// a live name outright: starting a second session under it would break the
+/// one-name-per-session identity the roster relies on.
+pub async fn agent_name_is_live(db: &SqlitePool, agent_name: &str) -> AppResult<bool> {
+    let last_seen: Option<String> = sqlx::query_scalar(
+        "SELECT last_seen FROM agent_sessions WHERE agent_name = ?1",
+    )
+    .bind(agent_name)
+    .fetch_optional(db)
+    .await?
+    .flatten();
+    Ok(match last_seen {
+        Some(at) => (Utc::now() - parse_ts(&at)).num_seconds() < AGENT_LIVE_SECS,
+        None => false,
+    })
+}
+
+/// Record a successful launch on the roster: upsert the session row with the
+/// runner-reported session id and the chosen machine as host, so the session
+/// exists before its first registration. A persistent launch also pins the
+/// row, which is what keeps automatic prune from removing a persistent
+/// agent. Returns false when the name moved under a different live session
+/// between the pre-check and here; the caller then fails the launch.
+pub async fn complete_agent_launch(
+    db: &SqlitePool,
+    user_id: i64,
+    launch: &AgentLaunchRecord,
+    session_id: &str,
+    persistent: bool,
+) -> AppResult<bool> {
+    let ts = now_rfc3339();
+    let note = format!("launched on {} · {}", launch.machine, launch.model);
+    let applied = upsert_agent_session(
+        db,
+        user_id,
+        &launch.agent_name,
+        Some(session_id),
+        None,
+        None,
+        None,
+        Some(&launch.machine),
+        None,
+        Some(&note),
+        &ts,
+    )
+    .await?;
+    if !applied {
+        return Ok(false);
+    }
+    if persistent {
+        sqlx::query(
+            "UPDATE agent_sessions SET pinned = 1, pinned_by = ?2, pinned_at = ?3
+              WHERE agent_name = ?1",
+        )
+        .bind(&launch.agent_name)
+        .bind(user_id)
+        .bind(&ts)
+        .execute(db)
+        .await?;
+    }
+    sqlx::query(
+        "UPDATE agent_launches SET status = 'launched', session_id = ?2, error = NULL,
+            updated_at = ?3 WHERE id = ?1",
+    )
+    .bind(launch.launch_id)
+    .bind(session_id)
+    .bind(&ts)
+    .execute(db)
+    .await?;
+    Ok(true)
+}
+
+/// The newest launch row per agent name, for the roster merge. Ordered by id
+/// descending so the caller keeps the first row seen per name.
+#[derive(Debug, Clone, FromRow)]
+struct LatestLaunchRow {
+    agent_name: String,
+    id: i64,
+    machine: String,
+    area: String,
+    model: String,
+    persistent: i64,
+    restart_policy: String,
+    status: String,
+    error: Option<String>,
+    requested_by: Option<i64>,
+    requested_by_login: Option<String>,
+    created_at: String,
+}
+
+async fn latest_agent_launches(db: &SqlitePool) -> AppResult<Vec<LatestLaunchRow>> {
+    let rows = sqlx::query_as(
+        "SELECT agent_name, id, machine, area, model, persistent, restart_policy, status,
+                error, requested_by, requested_by_login, created_at
+           FROM agent_launches ORDER BY id DESC",
+    )
+    .fetch_all(db)
+    .await?;
+    Ok(rows)
 }
 
 /// Auto-register an unknown name. Every agent-scoped write goes through this:
@@ -5250,6 +5492,42 @@ pub async fn agent_roster_with_window(
         }
     }
 
+    // Latest launch per name (BB-156): machine, area, model and persistence
+    // travel with the roster entry, and a name whose only trace is a failed
+    // launch still gets a card so the failure is visible where the operator
+    // looks for the agent.
+    {
+        let launches = latest_agent_launches(db).await?;
+        let mut seen: HashSet<String> = HashSet::new();
+        for launch in &launches {
+            let key = launch.agent_name.to_lowercase();
+            if !seen.insert(key.clone()) {
+                continue;
+            }
+            let entry = map.entry(key).or_insert_with(|| {
+                let mut fresh = empty_roster_entry(&launch.agent_name);
+                fresh.first_seen = Some(parse_ts(&launch.created_at));
+                fresh
+            });
+            entry.launch_id = Some(launch.id);
+            entry.launch_machine = Some(launch.machine.clone());
+            entry.launch_area = Some(launch.area.clone());
+            entry.launch_model = Some(launch.model.clone());
+            entry.persistent = launch.persistent != 0;
+            entry.restart_policy = Some(launch.restart_policy.clone());
+            entry.launch_status = Some(launch.status.clone());
+            entry.launch_error = launch.error.clone();
+            // The chosen machine wins over the registration-reported host:
+            // acceptance is that the roster shows where the agent was
+            // launched to.
+            entry.host = Some(launch.machine.clone());
+            if entry.user_id.is_none() {
+                entry.user_id = launch.requested_by;
+                entry.login = launch.requested_by_login.clone();
+            }
+        }
+    }
+
     // Hiding is display-only, so it is applied last and never changes counts.
     for hide in &hidden {
         let key = hide.agent_name.to_lowercase();
@@ -5291,6 +5569,13 @@ pub async fn agent_roster_with_window(
                 ephemeral_prune_after_hours,
                 now,
             );
+            // A persistent agent is never abandoned section material, and a
+            // failed latest launch must stay visible with no toggle hiding
+            // the card that carries the failure.
+            if entry.persistent || entry.launch_status.as_deref() == Some("failed") {
+                entry.abandoned = false;
+                entry.abandoned_reason = None;
+            }
             if entry.abandoned {
                 let idle_hours = entry
                     .last_seen

@@ -24,15 +24,15 @@ assert.ok(
   "the Stale claims segment implies Show stale instead of fighting the default",
 );
 assert.ok(
-  agents.includes('if (g.abandoned && !showAbandoned && !staleVisible && !g.pinned && g.name !== focus) continue;'),
-  "the abandoned toggle stays independent, and Show stale can reveal abandoned too",
+  agents.includes('if (g.abandoned && !showAbandoned && !staleVisible && !g.pinned && !g.launchError && g.name !== focus) continue;'),
+  "the abandoned toggle stays independent, Show stale can reveal abandoned too, and a failed-launch card (BB-156) always stays visible so its error is not hidden",
 );
 assert.ok(
-  agents.includes('if (g.presence === "stale" && !g.abandoned && !staleVisible && !g.pinned && g.name !== focus) continue;'),
+  agents.includes('if (g.presence === "stale" && !g.abandoned && !staleVisible && !g.pinned && !g.launchError && g.name !== focus) continue;'),
   "the default view filters non-abandoned stale roster presence unless stale is visible",
 );
 assert.ok(
-  agents.includes('if (g.presence === "stale" && !g.abandoned && !staleVisible && !g.pinned && g.name !== focus) return false;'),
+  agents.includes('if (g.presence === "stale" && !g.abandoned && !staleVisible && !g.pinned && !g.launchError && g.name !== focus) return false;'),
   "stale cards cannot render while hidden by default",
 );
 assert.ok(

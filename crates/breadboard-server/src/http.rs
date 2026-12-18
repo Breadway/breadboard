@@ -116,6 +116,12 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/agents", get(api::list_agents))
         .route("/agents/register", post(api::register_agent))
+        .route("/agents/launch", post(crate::launch::launch_handler))
+        .route(
+            "/agents/launch-machines",
+            get(crate::launch::machines_handler),
+        )
+        .route("/agents/launch-names", get(crate::launch::names_handler))
         .route("/agents/roster", get(api::agent_roster))
         .route("/agents/message", put(api::set_agent_message))
         .route("/agents/{name}/kill", post(api::kill_agent))
