@@ -1100,6 +1100,8 @@ tool(
     "fight the lock, check agent_status and pick other work), and it moves backlog/todo to doing and " +
     "assigns the card to you. Exclusive claims are budgeted (10 per agent name, 100 per orchestrator " +
     "tree); a refusal names the limit and the claim to release, and intents are never capped. " +
+    "If the issue is dispatched to a named agent (dispatch_issue), only that name can claim it " +
+    "exclusively while the dispatch stands; the refusal names the dispatched agent. " +
     "mode=intent is a soft reservation for work you plan to take later: it " +
     "never moves the card and never blocks anyone. " +
     "The MCP server auto-heartbeats your claim every 60s while this process is alive, so it stays live; " +
@@ -1195,6 +1197,69 @@ tool(
           ? null
           : update.session_id?.trim() || callSessionId();
       return client.heartbeatClaim(key, { ...update, session_id } as never);
+    }),
+);
+
+tool(
+  "dispatch_issue",
+  "Dispatch an issue to a named agent (BB-155): deterministic assignment instead of the claiming " +
+    "race. While the dispatch stands, only that agent name can take the exclusive claim; every other " +
+    "claim is refused naming the dispatched agent. The target agent is woken with a chat DM naming " +
+    "the issue, and the work queues on its agent card. The target must be a known roster name, not " +
+    "paused, and below its live claim budgets; a paused, unknown or full agent is refused (409) and " +
+    "the issue does NOT fall back to first-come claiming. Dispatching again to a different agent " +
+    "replaces the assignment (the old one is kept as cleared history). You dispatch as yourself: " +
+    "from_agent_name defaults to this session's agent name. Under an agent credential the server " +
+    "binds it to the token's proven identity and refuses a mismatch; under a human user token it " +
+    "is attribution, the same trust level as claim agent_name.",
+  {
+    key: z.string().describe("issue key, e.g. BREAD-42"),
+    agent_name: z.string().describe("the agent being assigned the issue (must be a known roster name, not paused, below budget)"),
+    from_agent_name: z
+      .string()
+      .optional()
+      .describe("dispatching agent name; defaults to this session's name. Omit only when dispatching as the signed-in human"),
+    note: z.string().optional().describe("one-line context sent to the dispatched agent with the wake-up DM"),
+  },
+  ({ key, agent_name, from_agent_name, note }) =>
+    run(async () => {
+      const from = from_agent_name?.trim() || identityFor().name || undefined;
+      return client.dispatchIssue(key, {
+        agent_name,
+        ...(from ? { from_agent_name: from } : {}),
+        ...(note ? { note } : {}),
+      });
+    }),
+);
+
+tool(
+  "clear_dispatch",
+  "Unassign a dispatched issue (BB-155), returning it to the normal first-come claim pool. A human " +
+    "with issue-edit rights may always clear; an agent may clear only its own dispatch or one " +
+    "dispatched to it. from_agent_name defaults to this session's agent name.",
+  {
+    key: z.string().describe("issue key, e.g. BREAD-42"),
+    from_agent_name: z.string().optional().describe("clearing agent name; defaults to this session's name"),
+  },
+  ({ key, from_agent_name }) =>
+    run(async () => {
+      const from = from_agent_name?.trim() || identityFor().name || undefined;
+      return client.clearIssueDispatch(key, from);
+    }),
+);
+
+tool(
+  "list_agent_dispatches",
+  "List the active dispatch queue for an agent (BB-155), oldest first: work assigned to that name " +
+    "that only it can claim. agent_name defaults to this session's name.",
+  {
+    agent_name: z.string().optional().describe("agent whose queue to list; defaults to this session's name"),
+  },
+  ({ agent_name }) =>
+    run(async () => {
+      const name = agent_name?.trim() || identityFor().name;
+      if (!name) throw new Error("no agent name yet: pass agent_name or call name_agent first");
+      return client.listAgentDispatches(name);
     }),
 );
 

@@ -12,6 +12,7 @@
     type IssueLink,
     type IssuePatch,
     type LinkKind,
+    type IssueDispatchRecord,
   } from "@breadboard/api-client";
   import { ago, api, claimStale, errMsg, store, statusName } from "./store.svelte";
   import { renderMarkdown } from "./markdown";
@@ -50,6 +51,13 @@
   let confirmingDelete = $state(false);
   let addingLink = $state(false);
   let claiming = $state(false);
+  // BB-155 dispatch state, loaded with the issue thread.
+  let dispatchRecord = $state<IssueDispatchRecord | null>(null);
+  let dispatching = $state(false);
+  let dispatchAgent = $state("");
+  let dispatchNote = $state("");
+  let dispatchBusy = $state(false);
+  let dispatchError = $state<string | null>(null);
   let claimAgent = $state("");
   let claimNote = $state("");
   let claimMode = $state<"exclusive" | "intent">("exclusive");
@@ -71,13 +79,18 @@
   async function load(key: string) {
     loading = true;
     try {
-      const [d, a] = await Promise.all([api.getIssue(key), api.getActivity(key).catch(() => [] as ActivityEntry[])]);
+      const [d, a, disp] = await Promise.all([
+        api.getIssue(key),
+        api.getActivity(key).catch(() => [] as ActivityEntry[]),
+        api.getIssueDispatch(key).catch(() => ({ dispatch: null })),
+      ]);
       // A slower response for an issue you've already left must not land
       // in this panel.
       if (store.selectedKey !== key) return;
       fetched = d;
       comments = d.comments;
       activity = a;
+      dispatchRecord = disp.dispatch;
       loadedKey = key;
     } catch {
       if (store.selectedKey === key) store.flash(`Couldn't load ${key}`);
@@ -92,6 +105,8 @@
     editingBody = false;
     confirmingDelete = false;
     addingLink = false;
+    dispatching = false;
+    dispatchError = null;
     labelDraft = "";
     if (!key) {
       comments = [];
@@ -183,6 +198,52 @@
   );
   const claimStaleFlag = $derived(claim ? claimStale(claim.last_heartbeat, store.clock) : false);
   const claimAge = $derived(claim ? ago(claim.last_heartbeat, store.clock) : "");
+
+  /** Roster rows as dispatch targets: paused or budget-full names stay
+   *  selectable here only as disabled options so the refusal reason is
+   *  visible where the choice is made (the server still enforces). */
+  const dispatchTargets = $derived(
+    store.roster
+      .map((r) => ({
+        name: r.agent_name,
+        disabled: r.paused || (r.exclusive_limit > 0 && r.exclusive_count >= r.exclusive_limit),
+        why: r.paused ? "paused" : "at claim budget",
+      }))
+      .sort((x, y) => x.name.localeCompare(y.name)),
+  );
+
+  async function doDispatch() {
+    if (!issue || !dispatchAgent) return;
+    dispatchBusy = true;
+    dispatchError = null;
+    try {
+      dispatchRecord = await api.dispatchIssue(issue.key, {
+        agent_name: dispatchAgent,
+        note: dispatchNote.trim() || undefined,
+      });
+      dispatching = false;
+      dispatchNote = "";
+      void store.loadAgents();
+    } catch (e) {
+      dispatchError = errMsg(e);
+    } finally {
+      dispatchBusy = false;
+    }
+  }
+
+  async function doClearDispatch() {
+    if (!issue) return;
+    dispatchBusy = true;
+    dispatchError = null;
+    try {
+      dispatchRecord = await api.clearIssueDispatch(issue.key);
+      void store.loadAgents();
+    } catch (e) {
+      dispatchError = errMsg(e);
+    } finally {
+      dispatchBusy = false;
+    }
+  }
 
   async function doClaim() {
     if (!issue) return;
@@ -600,6 +661,48 @@
                 </span>
               {/each}
             </div>
+          {/if}
+          {#if dispatchRecord?.status === "active"}
+            <div class="dispatch-active" role="status">
+              <span>
+                Dispatched to <b>{dispatchRecord.agent_name}</b>
+                by {dispatchRecord.dispatched_by_agent_name ?? dispatchRecord.dispatched_by_login ?? "someone"}
+                · {ago(dispatchRecord.created_at, store.clock)}
+                {#if dispatchRecord.note}· {dispatchRecord.note}{/if}
+              </span>
+              <button disabled={dispatchBusy} onclick={() => void doClearDispatch()}>Unassign</button>
+            </div>
+            <p class="dim small">Only {dispatchRecord.agent_name} can claim this while dispatched. Unassigning returns it to the claim pool.</p>
+          {:else if dispatchRecord?.status === "claimed"}
+            <p class="dim small">Dispatched to {dispatchRecord.agent_name} and claimed.</p>
+          {:else if !claim}
+            {#if dispatching}
+              <div class="claim-form">
+                <select class="field" bind:value={dispatchAgent} aria-label="Dispatch target agent">
+                  <option value="" disabled>Choose an agent</option>
+                  {#each dispatchTargets as t (t.name)}
+                    <option value={t.name} disabled={t.disabled}>{t.name}{t.disabled ? ` (${t.why})` : ""}</option>
+                  {/each}
+                </select>
+                <input
+                  class="field"
+                  placeholder="Why this agent? (optional note, sent with the wake-up)"
+                  bind:value={dispatchNote}
+                  aria-label="Dispatch note"
+                  maxlength="2000"
+                />
+                <button class="btn primary" disabled={dispatchBusy || !dispatchAgent} onclick={() => void doDispatch()}>
+                  {dispatchBusy ? "Dispatching…" : `Dispatch ${issue.key}`}
+                </button>
+                <button onclick={() => (dispatching = false)}>Cancel</button>
+              </div>
+            {:else}
+              <button onclick={() => (dispatching = true)}>Dispatch to agent…</button>
+            {/if}
+            <p class="dim small">Dispatch assigns this to one agent: only they can claim it while assigned, and they get a chat wake-up naming it.</p>
+          {/if}
+          {#if dispatchError}
+            <p class="dispatch-error" role="alert">{dispatchError}</p>
           {/if}
         </section>
 
@@ -1055,6 +1158,24 @@
     display: flex;
     flex-direction: column;
     gap: 6px;
+  }
+  .dispatch-active {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-top: 8px;
+    padding: 8px 10px;
+    border: 1px solid color-mix(in srgb, var(--accent) 40%, var(--line));
+    border-radius: 8px;
+    background: var(--accent-soft);
+    font-size: 12.5px;
+    overflow-wrap: anywhere;
+  }
+  .dispatch-error {
+    margin: 6px 0 0;
+    font-size: 12px;
+    color: var(--bad, #c0392b);
   }
   .mode-seg {
     display: inline-flex;

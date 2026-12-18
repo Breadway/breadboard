@@ -5,9 +5,10 @@
     STATUSES,
     safeHttpUrl,
     type AgentClaim,
+    type AgentDispatchQueueEntry,
     type AgentState,
   } from "@breadboard/api-client";
-  import { ago, claimStale, store, statusName } from "./store.svelte";
+  import { ago, api, claimStale, errMsg, store, statusName } from "./store.svelte";
   import StatusGlyph from "./ui/StatusGlyph.svelte";
   import Ring from "./ui/Ring.svelte";
   import UsageStats from "./UsageStats.svelte";
@@ -33,6 +34,34 @@
   let menuChoice = $state<string>("");
   let menuFilter = $state<string>("");
   let menuFilterEl: HTMLInputElement | undefined = $state();
+  // BB-155 dispatch from the agent panel: issue key + note -> that agent.
+  let panelDispatchKey = $state("");
+  let panelDispatchNote = $state("");
+  let panelDispatchBusy = $state(false);
+  let panelDispatchMsg = $state<string | null>(null);
+
+  async function submitPanelDispatch(event: SubmitEvent) {
+    event.preventDefault();
+    const target = allGroups.find((g) => g.id === openAgentId);
+    const key = panelDispatchKey.trim().toUpperCase();
+    if (!target || !key) return;
+    panelDispatchBusy = true;
+    panelDispatchMsg = null;
+    try {
+      await api.dispatchIssue(key, {
+        agent_name: target.name,
+        note: panelDispatchNote.trim() || undefined,
+      });
+      panelDispatchMsg = `Dispatched ${key} to ${target.name}.`;
+      panelDispatchKey = "";
+      panelDispatchNote = "";
+      void store.loadAgents();
+    } catch (e) {
+      panelDispatchMsg = errMsg(e);
+    } finally {
+      panelDispatchBusy = false;
+    }
+  }
 
   onMount(() => {
     void store.loadAgents();
@@ -109,6 +138,8 @@
     treeExclusive: number;
     /** Live exclusive claim budget for one orchestrator tree. */
     treeLimit: number;
+    /** Active dispatches queueing work for this agent (BB-155), oldest first. */
+    dispatches: AgentDispatchQueueEntry[];
   }
 
   // The roster is the union of sessions, profiles and claims, so a name with
@@ -158,6 +189,7 @@
           exclusiveLimit: 10,
           treeExclusive: 0,
           treeLimit: 100,
+          dispatches: [],
         };
         map.set(id, g);
       }
@@ -213,6 +245,7 @@
       g.exclusiveLimit = r.exclusive_limit;
       g.treeExclusive = r.orchestrator_exclusive_count;
       g.treeLimit = r.orchestrator_exclusive_limit;
+      g.dispatches = r.dispatches ?? [];
       if (r.last_seen && (!g.lastHeartbeat || r.last_seen > g.lastHeartbeat)) {
         g.lastHeartbeat = r.last_seen;
       }
@@ -254,9 +287,11 @@
   // Pinned cards always render, so the toggles count only the rows they can
   // still reveal. Otherwise "Show stale (N)" would advertise cards already on
   // screen and never change the count.
-  const staleToggleCount = $derived(staleGroups.filter((g) => !g.pinned).length);
+  const staleToggleCount = $derived(
+    staleGroups.filter((g) => !g.pinned && g.dispatches.length === 0).length,
+  );
   const abandonedToggleCount = $derived(
-    allGroups.filter((g) => g.abandoned && !g.pinned).length,
+    allGroups.filter((g) => g.abandoned && !g.pinned && g.dispatches.length === 0).length,
   );
   // Choosing the Stale segment is an explicit request to see stale cards, so
   // it implies the Show stale toggle. Without this the hide-stale default
@@ -379,8 +414,8 @@
       // its own toggle, but let "Show stale" reveal it too so neither toggle
       // is dead when every abandoned row is also stale. Pin overrides both
       // hide rules: a pinned row must stay on the roster and stay visible.
-      if (g.abandoned && !showAbandoned && !staleVisible && !g.pinned && g.name !== focus) continue;
-      if (g.presence === "stale" && !g.abandoned && !staleVisible && !g.pinned && g.name !== focus) continue;
+      if (g.abandoned && !showAbandoned && !staleVisible && !g.pinned && g.dispatches.length === 0 && g.name !== focus) continue;
+      if (g.presence === "stale" && !g.abandoned && !staleVisible && !g.pinned && g.dispatches.length === 0 && g.name !== focus) continue;
       if (focus && !focusTreeIds.has(g.id)) continue;
       if (staleOnly && g.stale === 0 && g.name !== focus) continue;
       ids.add(g.id);
@@ -407,8 +442,8 @@
   function canRenderCard(g: Group): boolean {
     if (!keptIds.has(g.id)) return false;
     if (g.hidden && !showHidden && g.name !== focus) return false;
-    if (g.abandoned && !showAbandoned && !staleVisible && !g.pinned && g.name !== focus) return false;
-    if (g.presence === "stale" && !g.abandoned && !staleVisible && !g.pinned && g.name !== focus) return false;
+    if (g.abandoned && !showAbandoned && !staleVisible && !g.pinned && g.dispatches.length === 0 && g.name !== focus) return false;
+    if (g.presence === "stale" && !g.abandoned && !staleVisible && !g.pinned && g.dispatches.length === 0 && g.name !== focus) return false;
     return true;
   }
 
@@ -1055,6 +1090,20 @@
       </span>
     </header>
 
+    {#if g.dispatches.length}
+      <div class="dispatch-queue" aria-label="Dispatched work queue">
+        <span class="dq-label">queued dispatch</span>
+        {#each g.dispatches as d (d.dispatch_id)}
+          <button
+            type="button"
+            class="dq-chip"
+            title="{d.issue_key}: {d.issue_title}{d.note ? ` · ${d.note}` : ''} (dispatched by {d.dispatched_by_agent_name ?? d.dispatched_by_login ?? 'someone'})"
+            onclick={(e) => { e.stopPropagation(); openIssue(d.issue_key); }}
+          >{d.issue_key}</button>
+        {/each}
+      </div>
+    {/if}
+
     {#if unlinkedParent}
       <span class="rel-raw" title="Parent session {unlinkedParent} is not a registered roster entry">
         parent <code>{unlinkedParent}</code>
@@ -1629,6 +1678,45 @@
             Claims are kept; new claims are blocked until resumed.
           </div>
         {/if}
+        <div class="dispatch-panel">
+          <span class="slabel">dispatch work</span>
+          {#if selected.dispatches.length}
+            <div class="dispatch-queue" aria-label="Dispatched work queue">
+              {#each selected.dispatches as d (d.dispatch_id)}
+                <button
+                  type="button"
+                  class="dq-chip"
+                  title="{d.issue_key}: {d.issue_title}{d.note ? ` · ${d.note}` : ''}"
+                  onclick={() => openIssue(d.issue_key)}
+                >{d.issue_key}</button>
+              {/each}
+            </div>
+          {/if}
+          <form class="dispatch-form" onsubmit={submitPanelDispatch}>
+            <input
+              class="dispatch-input"
+              bind:value={panelDispatchKey}
+              required
+              maxlength="32"
+              placeholder="Issue key, e.g. BB-155"
+              aria-label="Issue key to dispatch to {selected.name}"
+            />
+            <input
+              class="dispatch-input"
+              bind:value={panelDispatchNote}
+              maxlength="2000"
+              placeholder="Note (optional)"
+              aria-label="Dispatch note to {selected.name}"
+            />
+            <button type="submit" class="btn ghost sm" disabled={panelDispatchBusy}>
+              {panelDispatchBusy ? "Dispatching…" : "Dispatch"}
+            </button>
+          </form>
+          {#if panelDispatchMsg}
+            <p class="dispatch-msg" role="status">{panelDispatchMsg}</p>
+          {/if}
+          <p class="dispatch-hint">Only {selected.name} can claim a dispatched issue while it stands; they get a chat wake-up naming it.</p>
+        </div>
         {#if selected.pinned}
           <div class="pinned-note">
             Pinned{selected.pinnedBy ? ` by ${selected.pinnedBy}` : ""}{selected.pinnedAt ? ` ${ago(selected.pinnedAt, now)}` : ""}.
@@ -2579,6 +2667,77 @@
   .pinned-note {
     color: var(--accent);
     font-size: 11px;
+  }
+  /* BB-155 dispatch queue chips and the panel dispatch form. */
+  .dispatch-queue {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px;
+    margin-top: 7px;
+  }
+  .dq-label {
+    font: 500 9.5px var(--font-mono);
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+    color: var(--ink-3);
+  }
+  .dq-chip {
+    padding: 2px 8px;
+    border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--line));
+    border-radius: 99px;
+    background: var(--accent-soft);
+    color: var(--accent);
+    font: 600 10.5px var(--font-mono);
+    cursor: pointer;
+  }
+  .dq-chip:hover {
+    border-color: var(--accent);
+  }
+  .dq-chip:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+  }
+  .dispatch-panel {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin-top: 10px;
+    padding-top: 10px;
+    border-top: 1px solid var(--line);
+  }
+  .dispatch-panel .dispatch-queue {
+    margin-top: 0;
+  }
+  .dispatch-form {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    align-items: center;
+  }
+  .dispatch-input {
+    padding: 6px 8px;
+    border: 1px solid var(--line);
+    border-radius: 7px;
+    background: var(--bg);
+    color: var(--ink);
+    font: 400 12px var(--font-ui);
+    min-width: 0;
+  }
+  .dispatch-input:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+  }
+  .dispatch-msg {
+    margin: 0;
+    font-size: 11.5px;
+    color: var(--ink-dim);
+    overflow-wrap: anywhere;
+  }
+  .dispatch-hint {
+    margin: 0;
+    font-size: 11px;
+    color: var(--ink-3);
   }
   .no-claims {
     padding: 22px 16px;

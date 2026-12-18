@@ -1047,6 +1047,44 @@ export interface AgentRosterEntry {
   /** Resolved orchestrator: the parent name first, then the parent session. */
   orchestrator?: string | null;
   orchestrator_session_id?: string | null;
+  /** Active dispatches queueing work for this agent (BB-155), oldest first. */
+  dispatches: AgentDispatchQueueEntry[];
+}
+
+/** One active dispatch in an agent's queue (BB-155). */
+export interface AgentDispatchQueueEntry {
+  dispatch_id: number;
+  issue_key: string;
+  issue_title: string;
+  note?: string;
+  dispatched_by_login?: string | null;
+  dispatched_by_agent_name?: string | null;
+}
+
+/** `POST /api/issues/{key}/dispatch` body (BB-155). */
+export interface IssueDispatchRequest {
+  /** Agent being assigned the issue. */
+  agent_name: string;
+  /** Dispatching agent name, when an agent dispatches. For an agent
+   *  credential this must match the token identity (403 otherwise); under a
+   *  human bearer token it is attribution. Omit when a human dispatches. */
+  from_agent_name?: string;
+  note?: string;
+}
+
+/** One `issue_dispatches` row. */
+export interface IssueDispatchRecord {
+  dispatch_id: number;
+  issue_id: number;
+  issue_key: string;
+  agent_name: string;
+  note?: string;
+  status: "active" | "claimed" | "cleared";
+  dispatched_by_login?: string | null;
+  dispatched_by_agent_name?: string | null;
+  cleared_reason?: string | null;
+  created_at: string;
+  updated_at: string;
 }
 
 /** One typed action in an agent's activity timeline. */
@@ -1460,6 +1498,26 @@ export class BreadboardClient {
   listAgentRoster = () => this.req<AgentRosterEntry[]>("GET", "/api/agents/roster");
   registerAgent = (body: AgentRegister = {}) =>
     this.req<AgentRegistration>("POST", "/api/agents/register", body);
+  /** Dispatch an issue to a named agent (BB-155). Refusals (paused, unknown,
+   *  budget-full, already claimed) throw ApiError with the server reason. */
+  dispatchIssue = (key: string, body: IssueDispatchRequest) =>
+    this.req<IssueDispatchRecord>("POST", `/api/issues/${encodeURIComponent(key)}/dispatch`, body);
+  getIssueDispatch = (key: string) =>
+    this.req<{ dispatch: IssueDispatchRecord | null }>(
+      "GET",
+      `/api/issues/${encodeURIComponent(key)}/dispatch`,
+    );
+  clearIssueDispatch = (key: string, fromAgentName?: string) =>
+    this.req<IssueDispatchRecord>(
+      "POST",
+      `/api/issues/${encodeURIComponent(key)}/dispatch/clear`,
+      fromAgentName ? { from_agent_name: fromAgentName } : {},
+    );
+  listAgentDispatches = (name: string) =>
+    this.req<IssueDispatchRecord[]>(
+      "GET",
+      `/api/agents/${encodeURIComponent(name)}/dispatches`,
+    );
   killAgent = (name: string) =>
     this.req<AgentRemoval>("POST", `/api/agents/${encodeURIComponent(name)}/kill`);
   pauseAgent = (name: string) =>
