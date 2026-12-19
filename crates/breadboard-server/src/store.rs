@@ -2516,16 +2516,24 @@ pub async fn github_installation_for_repo(db: &SqlitePool, repo: &str) -> AppRes
     Ok(id)
 }
 
-pub async fn delete_issue(db: &SqlitePool, key: &str) -> AppResult<()> {
-    let affected = sqlx::query("DELETE FROM issues WHERE key = ?1")
+pub async fn delete_issue(db: &SqlitePool, key: &str) -> AppResult<Vec<String>> {
+    let mut tx = crate::db::begin_write(db).await?;
+    let issue_id: Option<i64> = sqlx::query_scalar("SELECT id FROM issues WHERE key = ?1")
         .bind(key)
-        .execute(db)
-        .await?
-        .rows_affected();
-    if affected == 0 {
-        return Err(AppError::NotFound);
-    }
-    Ok(())
+        .fetch_optional(&mut *tx)
+        .await?;
+    let issue_id = issue_id.ok_or(AppError::NotFound)?;
+    let paths: Vec<String> =
+        sqlx::query_scalar("SELECT path FROM issue_artifacts WHERE issue_id = ?1")
+            .bind(issue_id)
+            .fetch_all(&mut *tx)
+            .await?;
+    sqlx::query("DELETE FROM issues WHERE id = ?1")
+        .bind(issue_id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(paths)
 }
 
 pub async fn list_comments(db: &SqlitePool, issue_id: i64) -> AppResult<Vec<Comment>> {
@@ -6637,13 +6645,26 @@ pub async fn chat_room_by_name(db: &SqlitePool, name: &str) -> AppResult<Option<
     }
 }
 
-pub async fn delete_chat_room(db: &SqlitePool, id: i64) -> AppResult<bool> {
+pub async fn delete_chat_room(db: &SqlitePool, id: i64) -> AppResult<Option<Vec<String>>> {
+    let mut tx = crate::db::begin_write(db).await?;
+    let paths: Vec<String> = sqlx::query_scalar(
+        "SELECT cu.path FROM chat_uploads cu
+           JOIN chat_messages m ON m.id = cu.message_id
+          WHERE m.room_id = ?1",
+    )
+    .bind(id)
+    .fetch_all(&mut *tx)
+    .await?;
     let changed = sqlx::query("DELETE FROM chat_rooms WHERE id = ?1")
         .bind(id)
-        .execute(db)
+        .execute(&mut *tx)
         .await?
         .rows_affected();
-    Ok(changed > 0)
+    if changed == 0 {
+        return Ok(None);
+    }
+    tx.commit().await?;
+    Ok(Some(paths))
 }
 
 pub async fn create_chat_room(
@@ -7527,8 +7548,13 @@ pub async fn get_chat_message(
     }
 }
 
-/// Soft-delete one message and drop any pushes that referenced it.
-pub async fn delete_chat_message(db: &SqlitePool, id: i64, deleted_by: &str) -> AppResult<bool> {
+/// Soft-delete one message, drop any pushes that referenced it and delete
+/// its attachment rows (returning their stored paths for file cleanup).
+pub async fn delete_chat_message(
+    db: &SqlitePool,
+    id: i64,
+    deleted_by: &str,
+) -> AppResult<Option<Vec<String>>> {
     let mut tx = crate::db::begin_write(db).await?;
     let changed = sqlx::query(
         "UPDATE chat_messages SET deleted_at = ?1, deleted_by = ?2
@@ -7541,14 +7567,23 @@ pub async fn delete_chat_message(db: &SqlitePool, id: i64, deleted_by: &str) -> 
     .await?
     .rows_affected();
     if changed == 0 {
-        return Ok(false);
+        return Ok(None);
     }
+    let paths: Vec<String> =
+        sqlx::query_scalar("SELECT path FROM chat_uploads WHERE message_id = ?1")
+            .bind(id)
+            .fetch_all(&mut *tx)
+            .await?;
+    sqlx::query("DELETE FROM chat_uploads WHERE message_id = ?1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("DELETE FROM chat_pushes WHERE message_id = ?1")
         .bind(id)
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
-    Ok(true)
+    Ok(Some(paths))
 }
 
 /// Insert a summary message and hide every visible message below it.

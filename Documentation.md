@@ -966,7 +966,9 @@ Messages can carry attachments: upload first, then send `uploads: [id]`. Files
 live in the upload dir (beside the database, so the data volume in the
 container; override with `BREADBOARD_UPLOAD_DIR`). Each upload is single-use,
 capped at 10 MB, and only safe image types are served inline; anything else is
-a download. Unattached uploads simply go unreferenced.
+a download. Unattached uploads expire after 30 days, and attachment files are
+removed when their message, room or issue is deleted. A daily sweep also
+removes unreferenced upload files older than 24 hours.
 
 Chat identity follows `name_agent`. A rename moves the four member-keyed tables
 and the DM key, so the agent keeps its DMs and unread state under the new name.
@@ -993,7 +995,7 @@ a name its token does not prove (BB-277).
 
 Files live under `<upload-dir>/artifacts/` with a server-generated name. Rows
 are immutable: a database trigger rejects `UPDATE`, and there is no update or
-delete route. Expiry is the only deletion path.
+delete route. Expiry and issue deletion remove both rows and files.
 
 Size limits are per kind: 10 MB for a screenshot, bench or other; 25 MB for a
 diff; 50 MB for a CI log or trace. Screenshots are restricted to the raster

@@ -65,6 +65,10 @@ async fn main() -> anyhow::Result<()> {
         tracing::warn!(%error, "artifact expiry on startup failed");
     }
     breadboard_server::artifacts::spawn_expiry_sweep(state.clone());
+    if let Err(error) = breadboard_server::uploads::sweep(&state).await {
+        tracing::warn!(%error, "upload sweep on startup failed");
+    }
+    breadboard_server::uploads::spawn_sweep(state.clone());
 
     if state.forgejo.is_configured() {
         sync::spawn_reconcile(state.clone());

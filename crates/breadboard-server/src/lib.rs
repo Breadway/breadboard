@@ -30,6 +30,7 @@ pub mod reviews;
 pub mod store;
 pub mod summary;
 pub mod sync;
+pub mod uploads;
 pub mod usage;
 pub mod webhook;
 

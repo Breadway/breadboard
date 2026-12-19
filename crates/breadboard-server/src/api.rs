@@ -611,7 +611,8 @@ pub async fn delete_issue(
     Path(key): Path<String>,
 ) -> AppResult<StatusCode> {
     let issue = access::require_issue_edit(&app.db, user.0.id, &key).await?;
-    store::delete_issue(&app.db, &key).await?;
+    let paths = store::delete_issue(&app.db, &key).await?;
+    crate::uploads::remove_stored(&app.config.uploads_dir(), &paths).await;
     app.bus.publish(BoardEvent::CardDeleted {
         id: issue.id,
         key: issue.key.clone(),
@@ -1526,9 +1527,10 @@ pub async fn delete_chat_room(
             "the lobby cannot be deleted",
         ));
     }
-    if !store::delete_chat_room(&app.db, id).await? {
+    let Some(paths) = store::delete_chat_room(&app.db, id).await? else {
         return Err(crate::error::AppError::NotFound);
-    }
+    };
+    crate::uploads::remove_stored(&app.config.uploads_dir(), &paths).await;
     app.bus.publish(BoardEvent::ChatRoomDeleted { id });
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1659,9 +1661,10 @@ pub async fn delete_chat_message(
         }
     };
 
-    if !store::delete_chat_message(&app.db, id, &actor).await? {
+    let Some(paths) = store::delete_chat_message(&app.db, id, &actor).await? else {
         return Err(crate::error::AppError::NotFound);
-    }
+    };
+    crate::uploads::remove_stored(&app.config.uploads_dir(), &paths).await;
     app.bus.publish(BoardEvent::ChatMessage {
         room_id: message.room_id,
         id,
@@ -1812,7 +1815,7 @@ async fn save_upload(
     tokio::fs::write(dir.join(&stored), bytes)
         .await
         .map_err(|e| AppError::Other(anyhow::anyhow!("writing upload: {e}")))?;
-    let upload = store::insert_chat_upload(
+    match store::insert_chat_upload(
         &app.db,
         user_id,
         &display,
@@ -1820,8 +1823,14 @@ async fn save_upload(
         bytes.len() as i64,
         &stored,
     )
-    .await?;
-    Ok(Json(upload))
+    .await
+    {
+        Ok(upload) => Ok(Json(upload)),
+        Err(error) => {
+            let _ = tokio::fs::remove_file(dir.join(&stored)).await;
+            Err(error)
+        }
+    }
 }
 
 pub async fn upload_chat_file(
