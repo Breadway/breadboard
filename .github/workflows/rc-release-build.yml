@@ -9,7 +9,6 @@ name: beta release build
 on:
   push:
     tags: ["v*-rc.*"]
-    branches: ['fix/infra-327-breadboard-builds']
   workflow_dispatch:
     inputs:
       version:
