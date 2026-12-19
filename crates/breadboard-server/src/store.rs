@@ -8,8 +8,9 @@ use std::collections::{HashMap, HashSet};
 
 use anyhow::Context;
 use breadboard_core::{
-    Comment, Cycle, Epic, ForgejoRef, GitProvider, HandoffNote, Issue, IssueLink, IssueSession,
-    IssueType, LinkKind, Priority, Project, Status, SyncSource, User,
+    CheckRun, Comment, Cycle, Epic, ForgejoRef, GitProvider, HandoffNote, Issue, IssueLink,
+    IssueSession, IssueType, LinkKind, Priority, Project, ProjectRemote, PrCiState, RemoteRole,
+    Status, SyncSource, User,
 };
 use chrono::{DateTime, Utc};
 use sqlx::{FromRow, SqliteConnection, SqlitePool};
@@ -302,6 +303,10 @@ struct ProjectRow {
     visibility: String,
     #[sqlx(default)]
     member_count: i64,
+    #[sqlx(default)]
+    mirror_comments: i64,
+    #[sqlx(default)]
+    mirror_labels: i64,
     next_number: i64,
     archived: i64,
 }
@@ -317,19 +322,29 @@ impl From<ProjectRow> for Project {
             owner_id: r.owner_id,
             visibility: r.visibility,
             member_count: r.member_count,
+            remotes: Vec::new(),
+            mirror_comments: r.mirror_comments != 0,
+            mirror_labels: r.mirror_labels != 0,
             next_number: r.next_number,
             archived: r.archived != 0,
         }
     }
 }
 
-const PROJECT_COLS: &str =
-    "id, key, name, forgejo_repo, provider, owner_id, visibility, next_number, archived";
+const PROJECT_COLS: &str = "id, key, name, forgejo_repo, provider, owner_id, visibility, \
+    mirror_comments, mirror_labels, next_number, archived";
 
 /// Project columns plus the share count used by the UI.
 const PROJECT_SELECT: &str = "p.id, p.key, p.name, p.forgejo_repo, p.provider, p.owner_id, \
-    p.visibility, p.next_number, p.archived, \
+    p.visibility, p.next_number, p.archived, p.mirror_comments, p.mirror_labels, \
     (SELECT COUNT(*) FROM project_shares s WHERE s.project_id = p.id) AS member_count";
+
+/// Attach a project's remotes (BB-366 §1) to a row-mapped project. Projects
+/// are few, so the per-project query is fine.
+async fn hydrate_project(db: &SqlitePool, mut project: Project) -> AppResult<Project> {
+    project.remotes = list_project_remotes(db, project.id).await?;
+    Ok(project)
+}
 
 pub async fn list_projects(db: &SqlitePool) -> AppResult<Vec<Project>> {
     let rows: Vec<ProjectRow> = sqlx::query_as(&format!(
@@ -337,7 +352,11 @@ pub async fn list_projects(db: &SqlitePool) -> AppResult<Vec<Project>> {
     ))
     .fetch_all(db)
     .await?;
-    Ok(rows.into_iter().map(Into::into).collect())
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        out.push(hydrate_project(db, row.into()).await?);
+    }
+    Ok(out)
 }
 
 /// Projects the user can read: public ones plus private ones they own or are
@@ -352,7 +371,11 @@ pub async fn list_projects_for(db: &SqlitePool, user_id: i64) -> AppResult<Vec<P
     .bind(user_id)
     .fetch_all(db)
     .await?;
-    Ok(rows.into_iter().map(Into::into).collect())
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        out.push(hydrate_project(db, row.into()).await?);
+    }
+    Ok(out)
 }
 
 /// True when the user owns or has been explicitly shared into at least one
@@ -378,7 +401,7 @@ pub async fn get_project(db: &SqlitePool, id: i64) -> AppResult<Project> {
     .fetch_optional(db)
     .await?
     .ok_or(AppError::NotFound)?;
-    Ok(row.into())
+    hydrate_project(db, row.into()).await
 }
 
 pub async fn get_project_by_key(db: &SqlitePool, key: &str) -> AppResult<Project> {
@@ -389,7 +412,7 @@ pub async fn get_project_by_key(db: &SqlitePool, key: &str) -> AppResult<Project
     .fetch_optional(db)
     .await?
     .ok_or(AppError::NotFound)?;
-    Ok(row.into())
+    hydrate_project(db, row.into()).await
 }
 
 /// Resolve a project by numeric id or by key, same convention as
@@ -408,15 +431,434 @@ pub async fn get_project_by_repo(
     provider: GitProvider,
     repo: &str,
 ) -> AppResult<Project> {
-    let row: ProjectRow = sqlx::query_as(&format!(
+    let row: Option<ProjectRow> = sqlx::query_as(&format!(
         "SELECT {PROJECT_SELECT} FROM projects p WHERE p.forgejo_repo = ?1 AND p.provider = ?2"
+    ))
+    .bind(repo)
+    .bind(provider.as_str())
+    .fetch_optional(db)
+    .await?;
+    if let Some(row) = row {
+        return hydrate_project(db, row.into()).await;
+    }
+    // BB-366: a mirror remote's repo resolves its project too, so mirror
+    // webhooks/reconcile land on the primary card instead of being dropped.
+    let row: ProjectRow = sqlx::query_as(&format!(
+        "SELECT {PROJECT_SELECT} FROM projects p \
+         JOIN project_remotes r ON r.project_id = p.id AND r.provider = ?2 AND r.repo = ?1 AND r.enabled = 1 \
+         LIMIT 1"
     ))
     .bind(repo)
     .bind(provider.as_str())
     .fetch_optional(db)
     .await?
     .ok_or(AppError::NotFound)?;
-    Ok(row.into())
+    hydrate_project(db, row.into()).await
+}
+
+/// The project a `(provider, repo)` remote belongs to, if any (BB-366 §1).
+pub async fn get_project_by_remote(
+    db: &SqlitePool,
+    provider: GitProvider,
+    repo: &str,
+) -> AppResult<Project> {
+    let remote = get_remote(db, provider, repo)
+        .await?
+        .ok_or(AppError::NotFound)?;
+    get_project(db, remote.project_id).await
+}
+
+// --- project remotes (BB-366 §1) ------------------------------------------
+
+#[derive(FromRow)]
+struct ProjectRemoteRow {
+    id: i64,
+    project_id: i64,
+    provider: String,
+    repo: String,
+    role: String,
+    base_branch: Option<String>,
+    enabled: i64,
+}
+
+impl From<ProjectRemoteRow> for ProjectRemote {
+    fn from(r: ProjectRemoteRow) -> Self {
+        ProjectRemote {
+            id: r.id,
+            project_id: r.project_id,
+            provider: GitProvider::parse(&r.provider).unwrap_or_default(),
+            repo: r.repo,
+            role: RemoteRole::parse(&r.role).unwrap_or(RemoteRole::Primary),
+            base_branch: r.base_branch,
+            enabled: r.enabled != 0,
+        }
+    }
+}
+
+const REMOTE_COLS: &str = "id, project_id, provider, repo, role, base_branch, enabled";
+
+pub async fn list_project_remotes(
+    db: &SqlitePool,
+    project_id: i64,
+) -> AppResult<Vec<ProjectRemote>> {
+    let rows: Vec<ProjectRemoteRow> = sqlx::query_as(&format!(
+        "SELECT {REMOTE_COLS} FROM project_remotes WHERE project_id = ?1 ORDER BY provider, repo"
+    ))
+    .bind(project_id)
+    .fetch_all(db)
+    .await?;
+    Ok(rows.into_iter().map(Into::into).collect())
+}
+
+pub async fn get_remote(
+    db: &SqlitePool,
+    provider: GitProvider,
+    repo: &str,
+) -> AppResult<Option<ProjectRemote>> {
+    let row: Option<ProjectRemoteRow> = sqlx::query_as(&format!(
+        "SELECT {REMOTE_COLS} FROM project_remotes WHERE provider = ?1 AND repo = ?2"
+    ))
+    .bind(provider.as_str())
+    .bind(repo)
+    .fetch_optional(db)
+    .await?;
+    Ok(row.map(Into::into))
+}
+
+/// The primary remote for a project, when one is attached.
+pub async fn get_primary_remote(
+    db: &SqlitePool,
+    project_id: i64,
+) -> AppResult<Option<ProjectRemote>> {
+    let row: Option<ProjectRemoteRow> = sqlx::query_as(&format!(
+        "SELECT {REMOTE_COLS} FROM project_remotes WHERE project_id = ?1 AND role = 'primary' LIMIT 1"
+    ))
+    .bind(project_id)
+    .fetch_optional(db)
+    .await?;
+    Ok(row.map(Into::into))
+}
+
+/// Keep the legacy primary columns (`projects.provider` / `forgejo_repo`)
+/// pointing at the project's primary remote. Runs on a transaction
+/// executor so flips stay atomic.
+async fn sync_primary_columns(
+    exec: &mut SqliteConnection,
+    project_id: i64,
+) -> AppResult<()> {
+    let primary: Option<(String, String)> = sqlx::query_as(
+        "SELECT provider, repo FROM project_remotes WHERE project_id = ?1 AND role = 'primary' LIMIT 1",
+    )
+    .bind(project_id)
+    .fetch_optional(&mut *exec)
+    .await?;
+    match primary {
+        Some((provider, repo)) => {
+            sqlx::query("UPDATE projects SET provider = ?2, forgejo_repo = ?3 WHERE id = ?1")
+                .bind(project_id)
+                .bind(provider)
+                .bind(repo)
+                .execute(&mut *exec)
+                .await?;
+        }
+        None => {
+            sqlx::query("UPDATE projects SET forgejo_repo = NULL WHERE id = ?1")
+                .bind(project_id)
+                .execute(&mut *exec)
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+/// Attach (or update) a remote. `role = primary` demotes any previous
+/// primary to mirror in the same transaction and repoints the legacy
+/// primary columns. Also ensures the provider-aware sync-state row exists
+/// and is enabled.
+pub async fn upsert_remote(
+    db: &SqlitePool,
+    project_id: i64,
+    provider: GitProvider,
+    repo: &str,
+    role: RemoteRole,
+    base_branch: Option<&str>,
+) -> AppResult<ProjectRemote> {
+    let ts = now_rfc3339();
+    let mut tx = crate::db::begin_write(db).await?;
+    if role == RemoteRole::Primary {
+        sqlx::query(
+            "UPDATE project_remotes SET role = 'mirror', updated_at = ?2 WHERE project_id = ?1 AND role = 'primary'",
+        )
+        .bind(project_id)
+        .bind(&ts)
+        .execute(&mut *tx)
+        .await?;
+    }
+    sqlx::query(
+        "INSERT INTO project_remotes (project_id, provider, repo, role, base_branch, enabled, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?6)
+         ON CONFLICT(provider, repo) DO UPDATE SET
+             project_id = excluded.project_id, role = excluded.role,
+             base_branch = excluded.base_branch, enabled = 1, updated_at = excluded.updated_at",
+    )
+    .bind(project_id)
+    .bind(provider.as_str())
+    .bind(repo)
+    .bind(role.as_str())
+    .bind(base_branch)
+    .bind(&ts)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| match e {
+        sqlx::Error::Database(dbe) if dbe.is_unique_violation() => AppError::Conflict(
+            "that repo is already a remote of another project".into(),
+        ),
+        other => AppError::Db(other),
+    })?;
+    sqlx::query(
+        "INSERT INTO repo_sync_state (provider, forgejo_repo, enabled) VALUES (?1, ?2, 1)
+         ON CONFLICT(provider, forgejo_repo) DO UPDATE SET enabled = 1",
+    )
+    .bind(provider.as_str())
+    .bind(repo)
+    .execute(&mut *tx)
+    .await?;
+    sync_primary_columns(&mut tx, project_id).await?;
+    tx.commit().await?;
+    get_remote(db, provider, repo)
+        .await?
+        .ok_or(AppError::Db(sqlx::Error::RowNotFound))
+}
+
+/// Ensure a primary remote row exists for `(project, provider, repo)`,
+/// creating it as primary when the project has no primary yet, mirror
+/// otherwise. Used by every legacy repo-mapping write path so the remotes
+/// table stays in step with `projects.provider`/`forgejo_repo`.
+pub async fn ensure_primary_remote(
+    db: &SqlitePool,
+    project_id: i64,
+    provider: GitProvider,
+    repo: &str,
+) -> AppResult<ProjectRemote> {
+    if let Some(existing) = get_remote(db, provider, repo).await? {
+        if existing.project_id == project_id {
+            return Ok(existing);
+        }
+    }
+    let role = match get_primary_remote(db, project_id).await? {
+        None => RemoteRole::Primary,
+        Some(_) => RemoteRole::Mirror,
+    };
+    upsert_remote(db, project_id, provider, repo, role, None).await
+}
+
+/// Flip a project's primary provider (BB-366 §9): demote the current
+/// primary to mirror, promote the target provider's remote, repoint the
+/// legacy primary columns, and swap canonical/secondary refs on cards
+/// that already carry a target-provider ref. Card keys never change;
+/// each swapped card gets a `canonical_provider` audit row. Returns the
+/// updated project and how many cards were swapped.
+pub async fn flip_project_primary(
+    db: &SqlitePool,
+    project_id: i64,
+    to_provider: GitProvider,
+) -> AppResult<(Project, i64)> {
+    let ts = now_rfc3339();
+    let mut tx = crate::db::begin_write(db).await?;
+    let target: Option<(i64, String)> = sqlx::query_as(
+        "SELECT id, role FROM project_remotes WHERE project_id = ?1 AND provider = ?2 AND enabled = 1 LIMIT 1",
+    )
+    .bind(project_id)
+    .bind(to_provider.as_str())
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((_id, _role)) = target else {
+        tx.rollback().await.ok();
+        return Err(AppError::Conflict(format!(
+            "project has no enabled {} remote to flip to; attach one first (POST /api/projects/{}/remotes)",
+            to_provider.label(),
+            project_id
+        )));
+    };
+    sqlx::query(
+        "UPDATE project_remotes SET role = 'mirror', updated_at = ?2 WHERE project_id = ?1 AND role = 'primary'",
+    )
+    .bind(project_id)
+    .bind(&ts)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "UPDATE project_remotes SET role = 'primary', updated_at = ?2 WHERE project_id = ?1 AND provider = ?3",
+    )
+    .bind(project_id)
+    .bind(&ts)
+    .bind(to_provider.as_str())
+    .execute(&mut *tx)
+    .await?;
+
+    // Swap canonical/secondary on cards known on the target provider.
+    #[derive(FromRow)]
+    struct FlipRow {
+        id: i64,
+        forgejo_repo: Option<String>,
+        forgejo_number: Option<i64>,
+        alt_repo: Option<String>,
+        alt_number: Option<i64>,
+    }
+    let rows: Vec<FlipRow> = sqlx::query_as(
+        "SELECT id, forgejo_repo, forgejo_number, alt_repo, alt_number FROM issues \
+         WHERE project_id = ?1 AND alt_provider = ?2 AND alt_repo IS NOT NULL AND alt_number IS NOT NULL",
+    )
+    .bind(project_id)
+    .bind(to_provider.as_str())
+    .fetch_all(&mut *tx)
+    .await?;
+    let from_label = match to_provider {
+        GitProvider::Forgejo => "github",
+        GitProvider::Github => "forgejo",
+    };
+    for row in &rows {
+        sqlx::query(
+            "UPDATE issues SET provider = ?2, forgejo_repo = ?3, forgejo_number = ?4, \
+                 alt_provider = ?5, alt_repo = ?6, alt_number = ?7, updated_at = ?8 WHERE id = ?1",
+        )
+        .bind(row.id)
+        .bind(to_provider.as_str())
+        .bind(row.alt_repo.as_deref())
+        .bind(row.alt_number)
+        .bind(from_label)
+        .bind(row.forgejo_repo.as_deref())
+        .bind(row.forgejo_number)
+        .bind(&ts)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "INSERT INTO sync_log (issue_id, field, old_value, new_value, source, actor_id, at)
+             VALUES (?1, 'canonical_provider', ?2, ?3, 'breadboard', NULL, ?4)",
+        )
+        .bind(row.id)
+        .bind(from_label)
+        .bind(to_provider.as_str())
+        .bind(&ts)
+        .execute(&mut *tx)
+        .await?;
+    }
+    let count = rows.len() as i64;
+    sync_primary_columns(&mut tx, project_id).await?;
+    tx.commit().await?;
+    Ok((get_project(db, project_id).await?, count))
+}
+
+/// Patch one remote. Setting the primary role flips (see
+/// [`flip_project_primary`]); disabling stops its sync without detaching it.
+pub async fn update_remote(
+    db: &SqlitePool,
+    project_id: i64,
+    remote_id: i64,
+    role: Option<RemoteRole>,
+    base_branch: Option<Option<String>>,
+    enabled: Option<bool>,
+) -> AppResult<ProjectRemote> {
+    let remote: Option<ProjectRemoteRow> = sqlx::query_as(&format!(
+        "SELECT {REMOTE_COLS} FROM project_remotes WHERE id = ?1 AND project_id = ?2"
+    ))
+    .bind(remote_id)
+    .bind(project_id)
+    .fetch_optional(db)
+    .await?;
+    let Some(row) = remote else {
+        return Err(AppError::NotFound);
+    };
+    let remote: ProjectRemote = row.into();
+    if let Some(enabled) = enabled {
+        sqlx::query("UPDATE project_remotes SET enabled = ?2, updated_at = ?3 WHERE id = ?1")
+            .bind(remote_id)
+            .bind(enabled as i64)
+            .bind(now_rfc3339())
+            .execute(db)
+            .await?;
+        sqlx::query(
+            "UPDATE repo_sync_state SET enabled = ?2 WHERE provider = ?3 AND forgejo_repo = ?4",
+        )
+        .bind(enabled as i64)
+        .bind(remote.provider.as_str())
+        .bind(&remote.repo)
+        .execute(db)
+        .await?;
+    }
+    if let Some(base) = &base_branch {
+        sqlx::query("UPDATE project_remotes SET base_branch = ?2, updated_at = ?3 WHERE id = ?1")
+            .bind(remote_id)
+            .bind(base.as_deref())
+            .bind(now_rfc3339())
+            .execute(db)
+            .await?;
+    }
+    if role == Some(RemoteRole::Primary) {
+        let (project, _) = flip_project_primary(db, project_id, remote.provider).await?;
+        return project
+            .remotes
+            .into_iter()
+            .find(|r| r.id == remote_id)
+            .ok_or(AppError::NotFound);
+    }
+    if role == Some(RemoteRole::Mirror) && remote.role == RemoteRole::Primary {
+        return Err(AppError::Conflict(
+            "cannot demote the only primary; flip to the other remote instead".into(),
+        ));
+    }
+    get_project(db, project_id)
+        .await?
+        .remotes
+        .into_iter()
+        .find(|r| r.id == remote_id)
+        .ok_or(AppError::NotFound)
+}
+
+/// Detach a remote (and disable its sync). Refuses to detach the sole
+/// primary while other remotes remain: flip first, then detach.
+pub async fn delete_remote(db: &SqlitePool, project_id: i64, remote_id: i64) -> AppResult<()> {
+    let mut tx = crate::db::begin_write(db).await?;
+    let row: Option<ProjectRemoteRow> = sqlx::query_as(&format!(
+        "SELECT {REMOTE_COLS} FROM project_remotes WHERE id = ?1 AND project_id = ?2"
+    ))
+    .bind(remote_id)
+    .bind(project_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(row) = row else {
+        return Err(AppError::NotFound);
+    };
+    let remote: ProjectRemote = row.into();
+    if remote.role == RemoteRole::Primary {
+        let others: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM project_remotes WHERE project_id = ?1 AND id != ?2",
+        )
+        .bind(project_id)
+        .bind(remote_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if others > 0 {
+            return Err(AppError::Conflict(
+                "cannot detach the primary remote while other remotes remain; flip primary first"
+                    .into(),
+            ));
+        }
+    }
+    sqlx::query("DELETE FROM project_remotes WHERE id = ?1")
+        .bind(remote_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "UPDATE repo_sync_state SET enabled = 0 WHERE provider = ?1 AND forgejo_repo = ?2",
+    )
+    .bind(remote.provider.as_str())
+    .bind(&remote.repo)
+    .execute(&mut *tx)
+    .await?;
+    sync_primary_columns(&mut tx, project_id).await?;
+    tx.commit().await?;
+    Ok(())
 }
 
 /// Create the project if its key is free, or attach the repo to the existing
@@ -441,6 +883,8 @@ pub async fn upsert_project_for_repo(
                 .execute(db)
                 .await?;
         }
+        // Keep the remotes table in step with the legacy columns (BB-366).
+        let _ = ensure_primary_remote(db, p.id, provider, repo).await;
         if p.owner_id.is_none() {
             sqlx::query("UPDATE projects SET owner_id = ?2 WHERE id = ?1")
                 .bind(p.id)
@@ -508,7 +952,11 @@ pub async fn create_project(
         }
         other => AppError::Db(other),
     })?;
-    Ok(row.into())
+    let project: Project = row.into();
+    if let Some(repo) = &project.forgejo_repo {
+        ensure_primary_remote(db, project.id, provider, repo).await?;
+    }
+    hydrate_project(db, project).await
 }
 
 pub async fn update_project(
@@ -575,6 +1023,39 @@ pub async fn update_project(
             .bind(provider.as_str())
             .execute(db)
             .await?;
+    }
+    if let Some(mirror) = patch.mirror_comments {
+        sqlx::query("UPDATE projects SET mirror_comments = ?2 WHERE id = ?1")
+            .bind(id)
+            .bind(mirror as i64)
+            .execute(db)
+            .await?;
+    }
+    if let Some(mirror) = patch.mirror_labels {
+        sqlx::query("UPDATE projects SET mirror_labels = ?2 WHERE id = ?1")
+            .bind(id)
+            .bind(mirror as i64)
+            .execute(db)
+            .await?;
+    }
+    // Keep remotes in step with the legacy primary columns (BB-366):
+    // a repo mapping patch makes that (provider, repo) the primary remote;
+    // detaching removes the project's remotes for the old repo.
+    if patch.forgejo_repo.is_some() || patch.provider.is_some() {
+        let project = get_project(db, id).await?;
+        match &project.forgejo_repo {
+            Some(repo) => {
+                ensure_primary_remote(db, id, project.provider, repo).await?;
+            }
+            None => {
+                sqlx::query(
+                    "DELETE FROM project_remotes WHERE project_id = ?1 AND role = 'primary'",
+                )
+                .bind(id)
+                .execute(db)
+                .await?;
+            }
+        }
     }
     get_project(db, id).await
 }
@@ -1092,13 +1573,17 @@ struct IssueRow {
     forgejo_repo: Option<String>,
     forgejo_number: Option<i64>,
     provider: String,
+    alt_provider: Option<String>,
+    alt_repo: Option<String>,
+    alt_number: Option<i64>,
     milestone: Option<String>,
     created_at: String,
     updated_at: String,
 }
 
 const ISSUE_COLS: &str = "id, key, project_id, title, body, status, priority, type, estimate, \
-    assignee_id, reporter_id, epic_id, cycle_id, forgejo_repo, forgejo_number, provider, milestone, \
+    assignee_id, reporter_id, epic_id, cycle_id, forgejo_repo, forgejo_number, provider, \
+    alt_provider, alt_repo, alt_number, milestone, \
     created_at, updated_at";
 
 /// Fields whose changes are recorded in `sync_log`. Of these, `title` / `body` /
@@ -1146,7 +1631,18 @@ async fn hydrate(db: &SqlitePool, r: IssueRow) -> AppResult<Issue> {
     let last_handoff = latest_handoff(db, r.id).await?;
     let mut issue = finish_issue(r, labels, link_rows);
     issue.last_handoff = last_handoff;
+    if let Some(ci) = get_pr_ci_state(db, issue.id).await? {
+        apply_ci(&mut issue, &ci);
+    }
     Ok(issue)
+}
+
+/// Copy a PR CI snapshot onto an issue's read-only visibility fields.
+fn apply_ci(issue: &mut Issue, ci: &PrCiState) {
+    issue.pr_state = Some(ci.pr_state.clone());
+    issue.review_decision = ci.review_decision.clone();
+    issue.head_sha = ci.head_sha.clone();
+    issue.checks = ci.checks.clone();
 }
 
 /// [`hydrate`] on a caller-held connection so a write transaction reads the
@@ -1224,6 +1720,45 @@ async fn hydrate_rows(db: &SqlitePool, rows: Vec<IssueRow>) -> AppResult<Vec<Iss
             .or_insert_with(|| row.into());
     }
 
+    #[derive(FromRow)]
+    struct CiRow {
+        issue_id: i64,
+        provider: String,
+        pr_state: String,
+        review_decision: Option<String>,
+        head_sha: Option<String>,
+        checks_json: String,
+        updated_at: String,
+    }
+    let mut ci_qb: sqlx::QueryBuilder<sqlx::Sqlite> = sqlx::QueryBuilder::new(
+        "SELECT issue_id, provider, pr_state, review_decision, head_sha, checks_json, updated_at \
+         FROM pr_ci_state WHERE issue_id IN (",
+    );
+    {
+        let mut separated = ci_qb.separated(", ");
+        for id in &ids {
+            separated.push_bind(*id);
+        }
+    }
+    ci_qb.push(")");
+    let ci_rows: Vec<CiRow> = ci_qb.build_query_as().fetch_all(db).await?;
+    let mut ci_by_issue: std::collections::HashMap<i64, PrCiState> =
+        std::collections::HashMap::new();
+    for row in ci_rows {
+        ci_by_issue.insert(
+            row.issue_id,
+            PrCiState {
+                issue_id: row.issue_id,
+                provider: GitProvider::parse(&row.provider).unwrap_or_default(),
+                pr_state: row.pr_state,
+                review_decision: row.review_decision,
+                head_sha: row.head_sha,
+                checks: serde_json::from_str(&row.checks_json).unwrap_or_default(),
+                updated_at: parse_ts(&row.updated_at),
+            },
+        );
+    }
+
     let mut labels_by_issue: std::collections::HashMap<i64, Vec<String>> =
         std::collections::HashMap::new();
     for (issue_id, label) in label_rows {
@@ -1244,8 +1779,12 @@ async fn hydrate_rows(db: &SqlitePool, rows: Vec<IssueRow>) -> AppResult<Vec<Iss
             let labels = labels_by_issue.remove(&r.id).unwrap_or_default();
             let links = links_by_issue.remove(&r.id).unwrap_or_default();
             let last_handoff = handoff_by_issue.remove(&r.id);
+            let ci = ci_by_issue.remove(&r.id);
             let mut issue = finish_issue(r, labels, links);
             issue.last_handoff = last_handoff;
+            if let Some(ci) = &ci {
+                apply_ci(&mut issue, ci);
+            }
             issue
         })
         .collect())
@@ -1285,6 +1824,18 @@ fn finish_issue(r: IssueRow, labels: Vec<String>, link_rows: Vec<(i64, String)>)
             }),
             _ => None,
         },
+        secondary_ref: match (r.alt_provider, r.alt_repo, r.alt_number) {
+            (Some(p), Some(repo), Some(number)) => Some(breadboard_core::ForgejoRef {
+                repo,
+                number,
+                provider: GitProvider::parse(&p).unwrap_or_default(),
+            }),
+            _ => None,
+        },
+        pr_state: None,
+        review_decision: None,
+        head_sha: None,
+        checks: Vec::new(),
         milestone: r.milestone,
         created_at: parse_ts(&r.created_at),
         updated_at: parse_ts(&r.updated_at),
@@ -2010,13 +2561,14 @@ pub async fn move_issue_project(
     db: &SqlitePool,
     key: &str,
     new_project: &Project,
-) -> AppResult<(Issue, Option<ForgejoRef>)> {
+) -> AppResult<(Issue, Option<ForgejoRef>, Option<ForgejoRef>)> {
     let before = get_issue_by_key(db, key).await?;
     if before.project_id == new_project.id {
         // Same project: no key allocation and no old remote link to close.
-        return Ok((before, None));
+        return Ok((before, None, None));
     }
     let old_ref = before.forgejo_ref.clone();
+    let old_secondary_ref = before.secondary_ref.clone();
 
     let mut tx = crate::db::begin_write(db).await?;
     let n: i64 = sqlx::query_scalar(
@@ -2032,7 +2584,8 @@ pub async fn move_issue_project(
 
     sqlx::query(
         "UPDATE issues SET project_id = ?2, key = ?3, forgejo_repo = NULL,
-            forgejo_number = NULL, provider = ?5, milestone = NULL, updated_at = ?4 WHERE id = ?1",
+            forgejo_number = NULL, alt_provider = NULL, alt_repo = NULL, alt_number = NULL,
+            provider = ?5, milestone = NULL, updated_at = ?4 WHERE id = ?1",
     )
     .bind(before.id)
     .bind(new_project.id)
@@ -2055,7 +2608,7 @@ pub async fn move_issue_project(
 
     tx.commit().await?;
     let after = get_issue_by_key(db, &new_key).await?;
-    Ok((after, old_ref))
+    Ok((after, old_ref, old_secondary_ref))
 }
 
 /// Add a single link if it doesn't already exist, without touching the
@@ -2208,6 +2761,184 @@ pub async fn find_issue_by_forgejo(
     }
 }
 
+/// Find a card by its secondary (mirror-provider) ref (BB-366 §2).
+pub async fn find_issue_by_secondary(
+    db: &SqlitePool,
+    provider: GitProvider,
+    repo: &str,
+    number: i64,
+) -> AppResult<Option<Issue>> {
+    let row: Option<IssueRow> = sqlx::query_as(&format!(
+        "SELECT {ISSUE_COLS} FROM issues WHERE alt_provider = ?1 AND alt_repo = ?2 AND alt_number = ?3"
+    ))
+    .bind(provider.as_str())
+    .bind(repo)
+    .bind(number)
+    .fetch_optional(db)
+    .await?;
+    match row {
+        Some(r) => Ok(Some(hydrate(db, r).await?)),
+        None => Ok(None),
+    }
+}
+
+/// Find a card by a ref on either provider slot (sync dedupe entry point):
+/// canonical first, then secondary.
+pub async fn find_issue_for_sync(
+    db: &SqlitePool,
+    provider: GitProvider,
+    repo: &str,
+    number: i64,
+) -> AppResult<Option<Issue>> {
+    if let Some(issue) = find_issue_by_forgejo(db, provider, repo, number).await? {
+        return Ok(Some(issue));
+    }
+    find_issue_by_secondary(db, provider, repo, number).await
+}
+
+/// Attach the secondary (mirror-provider) ref to an existing card
+/// (dedupe merge / flip backfill). Idempotent: attaching the ref the card
+/// already carries as secondary is a no-op; a different secondary ref is a
+/// conflict. Logs a `secondary_ref` audit row on first attach.
+pub async fn attach_secondary_ref(
+    db: &SqlitePool,
+    issue_id: i64,
+    provider: GitProvider,
+    repo: &str,
+    number: i64,
+    source: SyncSource,
+) -> AppResult<Issue> {
+    if let Some(existing) = find_issue_by_secondary(db, provider, repo, number).await? {
+        if existing.id == issue_id {
+            return Ok(existing);
+        }
+        return Err(AppError::Conflict(format!(
+            "{}#{number} already belongs to {}",
+            provider.label(),
+            existing.key
+        )));
+    }
+    let ts = now_rfc3339();
+    let current = get_issue(db, issue_id).await?;
+    if let Some(sec) = &current.secondary_ref {
+        if sec.provider == provider && sec.repo == repo && sec.number == number {
+            return Ok(current);
+        }
+        return Err(AppError::Conflict(format!(
+            "{} already linked to {} {}#{}; refusing to relink to {repo}#{number}",
+            current.key,
+            sec.provider.label(),
+            sec.repo,
+            sec.number
+        )));
+    }
+    let mut tx = crate::db::begin_write(db).await?;
+    let result = sqlx::query(
+        "UPDATE issues SET alt_provider = ?2, alt_repo = ?3, alt_number = ?4, updated_at = ?5 \
+         WHERE id = ?1 AND alt_repo IS NULL",
+    )
+    .bind(issue_id)
+    .bind(provider.as_str())
+    .bind(repo)
+    .bind(number)
+    .bind(&ts)
+    .execute(&mut *tx)
+    .await;
+    if let Err(error) = result {
+        tx.rollback().await.ok();
+        if let Some(already) = find_issue_by_secondary(db, provider, repo, number).await? {
+            return Ok(already);
+        }
+        return Err(error.into());
+    }
+    if result.unwrap().rows_affected() == 0 {
+        tx.rollback().await.ok();
+        return get_issue(db, issue_id).await;
+    }
+    sqlx::query(
+        "INSERT INTO sync_log (issue_id, field, old_value, new_value, source, actor_id, at) \
+         VALUES (?1, 'secondary_ref', NULL, ?2, ?3, NULL, ?4)",
+    )
+    .bind(issue_id)
+    .bind(format!("{}:{repo}#{number}", provider.as_str()))
+    .bind(source.as_str())
+    .bind(&ts)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    get_issue(db, issue_id).await
+}
+
+/// Clear a card's secondary ref (mirror issue deleted, BB-366 §8 symmetry).
+pub async fn clear_secondary_ref(
+    db: &SqlitePool,
+    issue_id: i64,
+    provider: GitProvider,
+    repo: &str,
+    number: i64,
+) -> AppResult<bool> {
+    let affected = sqlx::query(
+        "UPDATE issues SET alt_provider = NULL, alt_repo = NULL, alt_number = NULL, updated_at = ?5 \
+         WHERE id = ?1 AND alt_provider = ?2 AND alt_repo = ?3 AND alt_number = ?4",
+    )
+    .bind(issue_id)
+    .bind(provider.as_str())
+    .bind(repo)
+    .bind(number)
+    .bind(now_rfc3339())
+    .execute(db)
+    .await?
+    .rows_affected();
+    Ok(affected > 0)
+}
+
+/// Cross-provider dedupe heuristic (BB-366 §2): find a card in a project by
+/// exact title that has no ref on the incoming provider yet. Prefers cards
+/// linked on the other provider (a flipped card seen again via its mirror),
+/// then fully unlinked local cards.
+pub async fn find_issue_by_title(
+    db: &SqlitePool,
+    project_id: i64,
+    title: &str,
+    incoming: GitProvider,
+) -> AppResult<Option<Issue>> {
+    // NULL-safe: `NOT (a OR alt)` is NULL (not true) when alt_provider IS
+    // NULL, which would hide every not-yet-mirrored card.
+    let (incoming_null, other_not_null) = match incoming {
+        GitProvider::Github => (
+            "(provider != 'github' AND (alt_provider IS NULL OR alt_provider != 'github'))",
+            "(provider = 'forgejo' OR alt_provider = 'forgejo')",
+        ),
+        GitProvider::Forgejo => (
+            "(provider != 'forgejo' AND (alt_provider IS NULL OR alt_provider != 'forgejo'))",
+            "(provider = 'github' OR alt_provider = 'github')",
+        ),
+    };
+    let q1 = format!(
+        "SELECT {ISSUE_COLS} FROM issues WHERE project_id = ?1 AND title = ?2 AND {incoming_null} AND {other_not_null} ORDER BY updated_at DESC, id DESC LIMIT 1"
+    );
+    let row: Option<IssueRow> = sqlx::query_as(&q1)
+        .bind(project_id)
+        .bind(title)
+        .fetch_optional(db)
+        .await?;
+    if let Some(r) = row {
+        return Ok(Some(hydrate(db, r).await?));
+    }
+    let q2 = format!(
+        "SELECT {ISSUE_COLS} FROM issues WHERE project_id = ?1 AND title = ?2 AND {incoming_null} AND forgejo_repo IS NULL AND alt_repo IS NULL ORDER BY created_at DESC, id DESC LIMIT 1"
+    );
+    let row: Option<IssueRow> = sqlx::query_as(&q2)
+        .bind(project_id)
+        .bind(title)
+        .fetch_optional(db)
+        .await?;
+    match row {
+        Some(r) => Ok(Some(hydrate(db, r).await?)),
+        None => Ok(None),
+    }
+}
+
 /// Import a remote issue/PR as a new breadboard issue: allocate a key from the
 /// mapped project, set the remote ref, and log the creation to `sync_log`.
 #[allow(clippy::too_many_arguments)]
@@ -2317,30 +3048,51 @@ fn is_current_external_issue(created_at: &str, updated_at: &str) -> bool {
         && updated.with_timezone(&chrono::Utc) >= now - chrono::Duration::days(30)
 }
 
-/// Insert or update a synced comment (matched by `(issue_id, external_id)`).
+/// Insert or update a synced comment. `provider` selects the slot: comments
+/// from the issue's canonical provider (`issues.provider`) key on
+/// `external_id`; comments from the secondary provider key on
+/// `secondary_external_id` (BB-366 §5). Either way a not-yet-linked local
+/// comment with the same body (our own writeback echo) is claimed first.
+#[allow(clippy::too_many_arguments)]
 pub async fn upsert_synced_comment(
     db: &SqlitePool,
+    provider: GitProvider,
     issue_id: i64,
     external_id: i64,
     author_id: Option<i64>,
     body: &str,
+    url: Option<&str>,
     created_at: &str,
     updated_at: &str,
 ) -> AppResult<()> {
+    let canonical: String = sqlx::query_scalar("SELECT provider FROM issues WHERE id = ?1")
+        .bind(issue_id)
+        .fetch_optional(db)
+        .await?
+        .unwrap_or_default();
+    let secondary = GitProvider::parse(&canonical).unwrap_or_default() != provider;
+    let id_col = if secondary {
+        "secondary_external_id"
+    } else {
+        "external_id"
+    };
+
     // If a matching not-yet-linked local comment exists (our own writeback that
-    // hasn't recorded its external_id yet), claim it instead of inserting a dup.
-    let claimed = sqlx::query(
-        "UPDATE comments SET external_id = ?2, updated_at = ?3
-         WHERE id = (
-             SELECT id FROM comments
-             WHERE issue_id = ?1 AND external_id IS NULL AND body = ?4
-             ORDER BY id DESC LIMIT 1
+    // hasn't recorded its external id yet), claim it instead of inserting a dup.
+    let claimed = sqlx::query(&format!(
+        "UPDATE comments SET {id_col} = ?2, source_provider = ?5, external_url = COALESCE(?6, external_url), updated_at = ?3 \
+         WHERE id = ( \
+             SELECT id FROM comments \
+             WHERE issue_id = ?1 AND {id_col} IS NULL AND body = ?4 \
+             ORDER BY id DESC LIMIT 1 \
          )",
-    )
+    ))
     .bind(issue_id)
     .bind(external_id)
     .bind(updated_at)
     .bind(body)
+    .bind(provider.as_str())
+    .bind(url)
     .execute(db)
     .await?
     .rows_affected();
@@ -2348,15 +3100,29 @@ pub async fn upsert_synced_comment(
         return Ok(());
     }
 
-    sqlx::query(
-        "INSERT INTO comments (issue_id, author_id, body, external_id, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-         ON CONFLICT(issue_id, external_id) DO UPDATE SET body = excluded.body, updated_at = excluded.updated_at",
-    )
+    if secondary {
+        sqlx::query(
+            "INSERT INTO comments (issue_id, author_id, body, secondary_external_id, source_provider, external_url, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
+             ON CONFLICT(issue_id, secondary_external_id) DO UPDATE SET \
+                 body = excluded.body, updated_at = excluded.updated_at, \
+                 external_url = COALESCE(excluded.external_url, comments.external_url)",
+        )
+    } else {
+        sqlx::query(
+            "INSERT INTO comments (issue_id, author_id, body, external_id, source_provider, external_url, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
+             ON CONFLICT(issue_id, external_id) DO UPDATE SET \
+                 body = excluded.body, updated_at = excluded.updated_at, \
+                 external_url = COALESCE(excluded.external_url, comments.external_url)",
+        )
+    }
     .bind(issue_id)
     .bind(author_id)
     .bind(body)
     .bind(external_id)
+    .bind(provider.as_str())
+    .bind(url)
     .bind(created_at)
     .bind(updated_at)
     .execute(db)
@@ -2390,6 +3156,9 @@ pub async fn create_comment(
         author_display_name: None,
         body: body.to_string(),
         external_id: None,
+        secondary_external_id: None,
+        source_provider: None,
+        external_url: None,
         created_at: parse_ts(&ts),
         updated_at: parse_ts(&ts),
     })
@@ -2489,45 +3258,143 @@ pub async fn set_comment_external_id(
     Ok(())
 }
 
-// --- repo sync state ---------------------------------------------------
+pub async fn set_comment_secondary_external_id(
+    db: &SqlitePool,
+    comment_id: i64,
+    external_id: i64,
+) -> AppResult<()> {
+    sqlx::query(
+        "UPDATE comments SET secondary_external_id = ?2 WHERE id = ?1 AND secondary_external_id IS NULL",
+    )
+    .bind(comment_id)
+    .bind(external_id)
+    .execute(db)
+    .await?;
+    Ok(())
+}
 
-type RepoRow = (String, String, i64, Option<String>, Option<String>);
+/// Find a comment on an issue by identical body (whitespace-normalized),
+/// for mirror echo suppression (BB-366 §5): a comment already on the card
+/// from the primary must not be duplicated when the mirror reports its
+/// counterpart.
+pub async fn find_comment_by_body(
+    db: &SqlitePool,
+    issue_id: i64,
+    body: &str,
+) -> AppResult<Option<Comment>> {
+    let want = body.replace("\r\n", "\n").trim().to_string();
+    for comment in list_comments(db, issue_id).await? {
+        if comment.body.replace("\r\n", "\n").trim() == want {
+            return Ok(Some(comment));
+        }
+    }
+    Ok(None)
+}
+
+/// Record the other provider's external id on an existing comment row
+/// (echo suppression bookkeeping, BB-366 §5).
+pub async fn attach_comment_ref(
+    db: &SqlitePool,
+    comment_id: i64,
+    secondary: bool,
+    external_id: i64,
+    url: Option<&str>,
+) -> AppResult<()> {
+    let col = if secondary {
+        "secondary_external_id"
+    } else {
+        "external_id"
+    };
+    sqlx::query(&format!(
+        "UPDATE comments SET {col} = ?2, external_url = COALESCE(?3, external_url) \
+         WHERE id = ?1 AND {col} IS NULL"
+    ))
+    .bind(comment_id)
+    .bind(external_id)
+    .bind(url)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+// --- repo sync state ---------------------------------------------------
 
 pub struct RepoSyncView {
     pub provider: GitProvider,
     pub repo: String,
+    pub role: RemoteRole,
     pub project_key: Option<String>,
     pub enabled: bool,
     pub last_synced_at: Option<String>,
+    pub last_event_at: Option<String>,
+    pub last_reconcile_at: Option<String>,
+    pub last_error: Option<String>,
+    pub head_sha: Option<String>,
+}
+
+/// One enabled remote's reconcile cursor + health row (BB-366 §3/§10).
+pub struct RemoteSyncRow {
+    pub provider: GitProvider,
+    pub repo: String,
+    pub role: RemoteRole,
+    pub project_id: Option<i64>,
+    pub last_synced_at: Option<String>,
+    pub etag: Option<String>,
+}
+
+type RepoViewRow = (
+    String,
+    String,
+    Option<String>,
+    i64,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
+fn repo_view_from(row: RepoViewRow) -> RepoSyncView {
+    let (provider, repo, role, enabled, last, last_event, last_recon, last_err, head, key) = row;
+    RepoSyncView {
+        provider: GitProvider::parse(&provider).unwrap_or_default(),
+        repo,
+        role: role.as_deref().and_then(RemoteRole::parse).unwrap_or(RemoteRole::Primary),
+        project_key: key,
+        enabled: enabled != 0,
+        last_synced_at: last,
+        last_event_at: last_event,
+        last_reconcile_at: last_recon,
+        last_error: last_err,
+        head_sha: head,
+    }
 }
 
 pub async fn list_repos(db: &SqlitePool) -> AppResult<Vec<RepoSyncView>> {
-    let rows: Vec<RepoRow> = sqlx::query_as(
-        "SELECT r.provider, r.forgejo_repo, r.enabled, r.last_synced_at, p.key
+    let rows: Vec<RepoViewRow> = sqlx::query_as(
+        "SELECT r.provider, r.forgejo_repo, pr.role, r.enabled, r.last_synced_at,
+                r.last_event_at, r.last_reconcile_at, r.last_error, r.head_sha, p.key
          FROM repo_sync_state r
-         LEFT JOIN projects p ON p.forgejo_repo = r.forgejo_repo AND p.provider = r.provider
+         LEFT JOIN project_remotes pr ON pr.provider = r.provider AND pr.repo = r.forgejo_repo
+         LEFT JOIN projects p ON p.id = COALESCE(pr.project_id, \
+             (SELECT id FROM projects WHERE forgejo_repo = r.forgejo_repo AND provider = r.provider LIMIT 1))
          ORDER BY r.provider, r.forgejo_repo",
     )
     .fetch_all(db)
     .await?;
-    Ok(rows
-        .into_iter()
-        .map(|(provider, repo, enabled, last, key)| RepoSyncView {
-            provider: GitProvider::parse(&provider).unwrap_or_default(),
-            repo,
-            project_key: key,
-            enabled: enabled != 0,
-            last_synced_at: last,
-        })
-        .collect())
+    Ok(rows.into_iter().map(repo_view_from).collect())
 }
 
 /// Repos mapped to projects the user can read.
 pub async fn list_repos_for(db: &SqlitePool, user_id: i64) -> AppResult<Vec<RepoSyncView>> {
-    let rows: Vec<RepoRow> = sqlx::query_as(
-        "SELECT r.provider, r.forgejo_repo, r.enabled, r.last_synced_at, p.key
+    let rows: Vec<RepoViewRow> = sqlx::query_as(
+        "SELECT r.provider, r.forgejo_repo, pr.role, r.enabled, r.last_synced_at,
+                r.last_event_at, r.last_reconcile_at, r.last_error, r.head_sha, p.key
          FROM repo_sync_state r
-         JOIN projects p ON p.forgejo_repo = r.forgejo_repo AND p.provider = r.provider
+         LEFT JOIN project_remotes pr ON pr.provider = r.provider AND pr.repo = r.forgejo_repo
+         JOIN projects p ON p.id = COALESCE(pr.project_id, \
+             (SELECT id FROM projects WHERE forgejo_repo = r.forgejo_repo AND provider = r.provider LIMIT 1))
          WHERE p.visibility = 'public' OR p.owner_id = ?1
             OR EXISTS (SELECT 1 FROM project_shares s WHERE s.project_id = p.id AND s.user_id = ?1)
          ORDER BY r.provider, r.forgejo_repo",
@@ -2535,16 +3402,7 @@ pub async fn list_repos_for(db: &SqlitePool, user_id: i64) -> AppResult<Vec<Repo
     .bind(user_id)
     .fetch_all(db)
     .await?;
-    Ok(rows
-        .into_iter()
-        .map(|(provider, repo, enabled, last, key)| RepoSyncView {
-            provider: GitProvider::parse(&provider).unwrap_or_default(),
-            repo,
-            project_key: key,
-            enabled: enabled != 0,
-            last_synced_at: last,
-        })
-        .collect())
+    Ok(rows.into_iter().map(repo_view_from).collect())
 }
 
 pub async fn upsert_repo(
@@ -2596,20 +3454,63 @@ pub async fn repo_enabled(db: &SqlitePool, provider: GitProvider, repo: &str) ->
     Ok(v == Some(1))
 }
 
-/// Local issues in mapped, enabled repos that never got their remote link.
+/// Every enabled remote with its reconcile cursor (BB-366 §3). Rows without
+/// a remotes-table entry (legacy `upsert_repo` path) reconcile as primary,
+/// matching pre-BB-366 behavior.
+pub async fn enabled_remotes(db: &SqlitePool) -> AppResult<Vec<RemoteSyncRow>> {
+    #[derive(FromRow)]
+    struct Row {
+        provider: String,
+        repo: String,
+        role: Option<String>,
+        project_id: Option<i64>,
+        last_synced_at: Option<String>,
+        etag: Option<String>,
+    }
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT s.provider, s.forgejo_repo AS repo, pr.role, \
+                COALESCE(pr.project_id, p.id) AS project_id, s.last_synced_at, s.etag \
+         FROM repo_sync_state s \
+         LEFT JOIN project_remotes pr ON pr.provider = s.provider AND pr.repo = s.forgejo_repo AND pr.enabled = 1 \
+         LEFT JOIN projects p ON p.forgejo_repo = s.forgejo_repo AND p.provider = s.provider \
+         WHERE s.enabled = 1 \
+         ORDER BY s.provider, s.forgejo_repo",
+    )
+    .fetch_all(db)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| RemoteSyncRow {
+            provider: GitProvider::parse(&r.provider).unwrap_or_default(),
+            repo: r.repo,
+            role: r
+                .role
+                .as_deref()
+                .and_then(RemoteRole::parse)
+                .unwrap_or(RemoteRole::Primary),
+            project_id: r.project_id,
+            last_synced_at: r.last_synced_at,
+            etag: r.etag,
+        })
+        .collect())
+}
+
+/// Local issues in mapped, enabled projects that never got a remote link.
 /// The reconcile loop retries these so a failed create writeback is durable
-/// without a separate queue table (BB-132).
+/// without a separate queue table (BB-132, generalized by BB-366).
 pub async fn list_unlinked_for_writeback(db: &SqlitePool, limit: i64) -> AppResult<Vec<Issue>> {
-    let cols = "i.id, i.key, i.project_id, i.title, i.body, i.status, i.priority, i.type, \
-        i.estimate, i.assignee_id, i.reporter_id, i.epic_id, i.cycle_id, i.forgejo_repo, \
-        i.forgejo_number, i.provider, i.milestone, i.created_at, i.updated_at";
-    let rows: Vec<IssueRow> = sqlx::query_as(&format!(
-        "SELECT {cols} FROM issues i \
-         JOIN projects p ON p.id = i.project_id \
-         JOIN repo_sync_state r ON r.forgejo_repo = p.forgejo_repo AND r.provider = p.provider \
-         WHERE i.forgejo_repo IS NULL AND p.forgejo_repo IS NOT NULL AND r.enabled = 1 \
-         ORDER BY i.updated_at ASC LIMIT ?1"
-    ))
+    // Qualified columns: unqualified ISSUE_COLS is ambiguous next to the joins.
+    let rows: Vec<IssueRow> = sqlx::query_as(
+        "SELECT i.id, i.key, i.project_id, i.title, i.body, i.status, i.priority, i.type, \
+            i.estimate, i.assignee_id, i.reporter_id, i.epic_id, i.cycle_id, i.forgejo_repo, \
+            i.forgejo_number, i.provider, i.alt_provider, i.alt_repo, i.alt_number, \
+            i.milestone, i.created_at, i.updated_at \
+         FROM issues i \
+         JOIN project_remotes r ON r.project_id = i.project_id AND r.role = 'primary' AND r.enabled = 1 \
+         JOIN repo_sync_state s ON s.provider = r.provider AND s.forgejo_repo = r.repo AND s.enabled = 1 \
+         WHERE i.forgejo_repo IS NULL AND i.alt_repo IS NULL \
+         ORDER BY i.updated_at ASC LIMIT ?1",
+    )
     .bind(limit)
     .fetch_all(db)
     .await?;
@@ -2620,18 +3521,245 @@ pub async fn list_unlinked_for_writeback(db: &SqlitePool, limit: i64) -> AppResu
     Ok(out)
 }
 
+pub async fn set_remote_synced_at(
+    db: &SqlitePool,
+    provider: GitProvider,
+    repo: &str,
+    ts: &str,
+    etag: Option<&str>,
+) -> AppResult<()> {
+    sqlx::query(
+        "UPDATE repo_sync_state SET last_synced_at = ?3, last_reconcile_at = ?3, \
+             etag = COALESCE(?4, etag), last_error = NULL \
+         WHERE provider = ?1 AND forgejo_repo = ?2",
+    )
+    .bind(provider.as_str())
+    .bind(repo)
+    .bind(ts)
+    .bind(etag)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// Legacy wrapper (no ETag bookkeeping).
 pub async fn set_repo_synced_at(
     db: &SqlitePool,
     provider: GitProvider,
     repo: &str,
     ts: &str,
 ) -> AppResult<()> {
+    set_remote_synced_at(db, provider, repo, ts, None).await
+}
+
+/// Stamp the last provider-event time for a remote (health, §10).
+pub async fn record_remote_event(
+    db: &SqlitePool,
+    provider: GitProvider,
+    repo: &str,
+) -> AppResult<()> {
     sqlx::query(
-        "UPDATE repo_sync_state SET last_synced_at = ?3 WHERE provider = ?1 AND forgejo_repo = ?2",
+        "UPDATE repo_sync_state SET last_event_at = ?3 WHERE provider = ?1 AND forgejo_repo = ?2",
     )
     .bind(provider.as_str())
     .bind(repo)
-    .bind(ts)
+    .bind(now_rfc3339())
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// Record a reconcile failure loudly (§10): stored on the remote's health
+/// row and surfaced by `GET /api/sync/health`, never silently stale.
+pub async fn set_remote_error(
+    db: &SqlitePool,
+    provider: GitProvider,
+    repo: &str,
+    error: Option<&str>,
+) -> AppResult<()> {
+    sqlx::query(
+        "UPDATE repo_sync_state SET last_error = ?3, last_reconcile_at = ?4 \
+         WHERE provider = ?1 AND forgejo_repo = ?2",
+    )
+    .bind(provider.as_str())
+    .bind(repo)
+    .bind(error)
+    .bind(now_rfc3339())
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// Record the latest head SHA seen on a remote (mirror-lag signal, §10).
+pub async fn set_remote_head_sha(
+    db: &SqlitePool,
+    provider: GitProvider,
+    repo: &str,
+    head_sha: &str,
+) -> AppResult<()> {
+    sqlx::query(
+        "UPDATE repo_sync_state SET head_sha = ?3 WHERE provider = ?1 AND forgejo_repo = ?2",
+    )
+    .bind(provider.as_str())
+    .bind(repo)
+    .bind(head_sha)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// Record a webhook delivery for idempotency (§3). Returns `true` when the
+/// delivery is new, `false` when it was already applied.
+pub async fn record_webhook_delivery(
+    db: &SqlitePool,
+    provider: GitProvider,
+    delivery_id: &str,
+) -> AppResult<bool> {
+    let inserted = sqlx::query(
+        "INSERT OR IGNORE INTO webhook_deliveries (provider, delivery_id, received_at) VALUES (?1, ?2, ?3)",
+    )
+    .bind(provider.as_str())
+    .bind(delivery_id)
+    .bind(now_rfc3339())
+    .execute(db)
+    .await?
+    .rows_affected();
+    Ok(inserted > 0)
+}
+
+// --- PR CI state (BB-366 §4) ----------------------------------------------
+
+/// Upsert a PR card's read-only CI snapshot. `None` fields keep the stored
+/// value, so a `check_run` event never wipes the review decision and a
+/// review event never wipes checks.
+#[allow(clippy::too_many_arguments)]
+pub async fn upsert_pr_ci_state(
+    db: &SqlitePool,
+    issue_id: i64,
+    provider: GitProvider,
+    pr_state: Option<&str>,
+    review_decision: Option<&str>,
+    head_sha: Option<&str>,
+    checks: Option<&[CheckRun]>,
+) -> AppResult<PrCiState> {
+    let existing = get_pr_ci_state(db, issue_id).await?;
+    let (cur_state, cur_review, cur_head, cur_checks) = match &existing {
+        Some(ci) => (
+            ci.pr_state.clone(),
+            ci.review_decision.clone(),
+            ci.head_sha.clone(),
+            ci.checks.clone(),
+        ),
+        None => ("open".to_string(), None, None, Vec::new()),
+    };
+    let next_state = pr_state.map(str::to_string).unwrap_or(cur_state);
+    let next_review = review_decision.map(str::to_string).or(cur_review);
+    let next_head = head_sha.map(str::to_string).or(cur_head);
+    let next_checks = checks.map(<[CheckRun]>::to_vec).unwrap_or(cur_checks);
+    let ts = now_rfc3339();
+    sqlx::query(
+        "INSERT INTO pr_ci_state (issue_id, provider, pr_state, review_decision, head_sha, checks_json, updated_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+         ON CONFLICT(issue_id) DO UPDATE SET \
+             provider = excluded.provider, pr_state = excluded.pr_state, \
+             review_decision = excluded.review_decision, head_sha = excluded.head_sha, \
+             checks_json = excluded.checks_json, updated_at = excluded.updated_at",
+    )
+    .bind(issue_id)
+    .bind(provider.as_str())
+    .bind(&next_state)
+    .bind(&next_review)
+    .bind(&next_head)
+    .bind(serde_json::to_string(&next_checks).unwrap_or_else(|_| "[]".into()))
+    .bind(&ts)
+    .execute(db)
+    .await?;
+    Ok(PrCiState {
+        issue_id,
+        provider,
+        pr_state: next_state,
+        review_decision: next_review,
+        head_sha: next_head,
+        checks: next_checks,
+        updated_at: parse_ts(&ts),
+    })
+}
+
+pub async fn get_pr_ci_state(db: &SqlitePool, issue_id: i64) -> AppResult<Option<PrCiState>> {
+    #[derive(FromRow)]
+    struct Row {
+        provider: String,
+        pr_state: String,
+        review_decision: Option<String>,
+        head_sha: Option<String>,
+        checks_json: String,
+        updated_at: String,
+    }
+    let row: Option<Row> = sqlx::query_as(
+        "SELECT provider, pr_state, review_decision, head_sha, checks_json, updated_at \
+         FROM pr_ci_state WHERE issue_id = ?1",
+    )
+    .bind(issue_id)
+    .fetch_optional(db)
+    .await?;
+    Ok(row.map(|r| PrCiState {
+        issue_id,
+        provider: GitProvider::parse(&r.provider).unwrap_or_default(),
+        pr_state: r.pr_state,
+        review_decision: r.review_decision,
+        head_sha: r.head_sha,
+        checks: serde_json::from_str(&r.checks_json).unwrap_or_default(),
+        updated_at: parse_ts(&r.updated_at),
+    }))
+}
+
+/// Find the PR card whose recorded head SHA matches (check_run routing).
+pub async fn find_issue_by_head_sha(
+    db: &SqlitePool,
+    provider: GitProvider,
+    head_sha: &str,
+) -> AppResult<Option<Issue>> {
+    // Qualified columns: unqualified ISSUE_COLS is ambiguous next to
+    // pr_ci_state.updated_at.
+    let row: Option<IssueRow> = sqlx::query_as(
+        "SELECT i.id, i.key, i.project_id, i.title, i.body, i.status, i.priority, i.type, \
+            i.estimate, i.assignee_id, i.reporter_id, i.epic_id, i.cycle_id, i.forgejo_repo, \
+            i.forgejo_number, i.provider, i.alt_provider, i.alt_repo, i.alt_number, \
+            i.milestone, i.created_at, i.updated_at \
+         FROM issues i JOIN pr_ci_state c ON c.issue_id = i.id \
+         WHERE c.provider = ?1 AND c.head_sha = ?2 LIMIT 1",
+    )
+    .bind(provider.as_str())
+    .bind(head_sha)
+    .fetch_optional(db)
+    .await?;
+    match row {
+        Some(r) => Ok(Some(hydrate(db, r).await?)),
+        None => Ok(None),
+    }
+}
+
+/// Append one audit/activity row to `sync_log` (provider events that are
+/// not field patches: mirror sightings, PR state transitions, flips).
+pub async fn append_sync_log(
+    db: &SqlitePool,
+    issue_id: i64,
+    field: &str,
+    old_value: Option<&str>,
+    new_value: Option<&str>,
+    source: SyncSource,
+) -> AppResult<()> {
+    let ts = now_rfc3339();
+    sqlx::query(
+        "INSERT INTO sync_log (issue_id, field, old_value, new_value, source, actor_id, at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6)",
+    )
+    .bind(issue_id)
+    .bind(field)
+    .bind(sync_log_value(old_value))
+    .bind(sync_log_value(new_value))
+    .bind(source.as_str())
+    .bind(&ts)
     .execute(db)
     .await?;
     Ok(())
@@ -2829,19 +3957,21 @@ pub async fn delete_synced_issue(
     Ok(affected > 0)
 }
 
-/// Delete one remote-synced comment by its external id. Local comments with a
-/// null external id are never touched.
+/// Delete one remote-synced comment by its external id, in either provider
+/// slot (BB-366 §5). Local comments without an external id are never touched.
 pub async fn delete_synced_comment(
     db: &SqlitePool,
     issue_id: i64,
     external_id: i64,
 ) -> AppResult<bool> {
-    let affected = sqlx::query("DELETE FROM comments WHERE issue_id = ?1 AND external_id = ?2")
-        .bind(issue_id)
-        .bind(external_id)
-        .execute(db)
-        .await?
-        .rows_affected();
+    let affected = sqlx::query(
+        "DELETE FROM comments WHERE issue_id = ?1 AND (external_id = ?2 OR secondary_external_id = ?2)",
+    )
+    .bind(issue_id)
+    .bind(external_id)
+    .execute(db)
+    .await?
+    .rows_affected();
     Ok(affected > 0)
 }
 
@@ -2855,12 +3985,16 @@ pub async fn list_comments(db: &SqlitePool, issue_id: i64) -> AppResult<Vec<Comm
         author_display_name: Option<String>,
         body: String,
         external_id: Option<i64>,
+        secondary_external_id: Option<i64>,
+        source_provider: Option<String>,
+        external_url: Option<String>,
         created_at: String,
         updated_at: String,
     }
     let rows: Vec<Row> = sqlx::query_as(
         "SELECT c.id, c.issue_id, c.author_id, u.login AS author_login,
                 u.display_name AS author_display_name, c.body, c.external_id,
+                c.secondary_external_id, c.source_provider, c.external_url,
                 c.created_at, c.updated_at
          FROM comments c LEFT JOIN users u ON u.id = c.author_id
          WHERE c.issue_id = ?1 ORDER BY c.created_at",
@@ -2878,6 +4012,9 @@ pub async fn list_comments(db: &SqlitePool, issue_id: i64) -> AppResult<Vec<Comm
             author_display_name: r.author_display_name,
             body: r.body,
             external_id: r.external_id,
+            secondary_external_id: r.secondary_external_id,
+            source_provider: r.source_provider.as_deref().and_then(GitProvider::parse),
+            external_url: r.external_url,
             created_at: parse_ts(&r.created_at),
             updated_at: parse_ts(&r.updated_at),
         })

@@ -121,6 +121,8 @@ struct GhIssue {
     user: Option<GhAssignee>,
     #[serde(default)]
     pull_request: Option<GhPullStub>,
+    #[serde(default)]
+    html_url: Option<String>,
     created_at: String,
     updated_at: String,
 }
@@ -140,6 +142,38 @@ struct GhComment {
 struct GhPullDetail {
     #[serde(default)]
     merged: bool,
+    #[serde(default)]
+    head: Option<GhHeadRef>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhHeadRef {
+    #[serde(default)]
+    sha: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhReview {
+    #[serde(default)]
+    state: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhCheckRun {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    conclusion: Option<String>,
+    #[serde(default)]
+    html_url: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhCheckRunsResponse {
+    #[serde(default)]
+    check_runs: Vec<GhCheckRun>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -367,7 +401,7 @@ impl GitHubApp {
         rb.bearer_auth(token)
     }
 
-    fn map_issue(&self, issue: GhIssue, merged: bool) -> RemoteIssue {
+    fn map_issue(&self, issue: GhIssue, merged: bool, head_sha: Option<String>) -> RemoteIssue {
         let is_pr = issue.pull_request.is_some();
         RemoteIssue {
             number: issue.number,
@@ -398,6 +432,8 @@ impl GitHubApp {
             } else {
                 None
             },
+            head_sha,
+            html_url: issue.html_url,
             created_at: issue.created_at,
             updated_at: issue.updated_at,
         }
@@ -426,14 +462,16 @@ impl GitHubApp {
                 .await?;
             let n = batch.len();
             for issue in batch {
-                let merged = if issue.pull_request.is_some() && issue.state == "closed" {
-                    self.pull_merged(installation_id, owner, repo, issue.number)
+                let (merged, head_sha) = if issue.pull_request.is_some() {
+                    // PR detail carries merged + head SHA (BB-366 §4); the
+                    // issues list alone has neither for open PRs.
+                    self.pull_detail(installation_id, owner, repo, issue.number)
                         .await
-                        .unwrap_or(false)
+                        .unwrap_or((false, None))
                 } else {
-                    false
+                    (false, None)
                 };
-                out.push(self.map_issue(issue, merged));
+                out.push(self.map_issue(issue, merged, head_sha));
             }
             if n < 100 {
                 break;
@@ -464,14 +502,16 @@ impl GitHubApp {
                 .await?;
             let n = batch.len();
             for issue in batch {
-                let merged = if issue.pull_request.is_some() && issue.state == "closed" {
-                    self.pull_merged(installation_id, owner, repo, issue.number)
+                let (merged, head_sha) = if issue.pull_request.is_some() {
+                    // PR detail carries merged + head SHA (BB-366 §4); the
+                    // issues list alone has neither for open PRs.
+                    self.pull_detail(installation_id, owner, repo, issue.number)
                         .await
-                        .unwrap_or(false)
+                        .unwrap_or((false, None))
                 } else {
-                    false
+                    (false, None)
                 };
-                out.push(self.map_issue(issue, merged));
+                out.push(self.map_issue(issue, merged, head_sha));
             }
             if n < 100 {
                 return Ok((out, true));
@@ -480,13 +520,15 @@ impl GitHubApp {
         Ok((out, false))
     }
 
-    async fn pull_merged(
+    /// `(merged, head_sha)` for one PR (BB-366 §4): the issues list carries
+    /// neither for open PRs.
+    async fn pull_detail(
         &self,
         installation_id: i64,
         owner: &str,
         repo: &str,
         number: i64,
-    ) -> anyhow::Result<bool> {
+    ) -> anyhow::Result<(bool, Option<String>)> {
         let token = self.installation_token(installation_id).await?;
         let detail: GhPullDetail = self
             .json(self.with_token(
@@ -497,7 +539,134 @@ impl GitHubApp {
                 &token,
             ))
             .await?;
-        Ok(detail.merged)
+        let head_sha = detail.head.and_then(|h| h.sha);
+        Ok((detail.merged, head_sha))
+    }
+
+    /// Issues updated since `since` with a conditional first page (BB-366
+    /// §3): returns `(issues, etag, not_modified)`. A 304 on page one means
+    /// nothing changed since `if_none_match` was stored.
+    pub async fn issues_since_conditional(
+        &self,
+        installation_id: i64,
+        owner: &str,
+        repo: &str,
+        since: Option<&str>,
+        if_none_match: Option<&str>,
+    ) -> anyhow::Result<(Vec<RemoteIssue>, Option<String>, bool)> {
+        let token = self.installation_token(installation_id).await?;
+        let mut out = Vec::new();
+        let mut etag: Option<String> = None;
+        for page in 1..=50u32 {
+            let mut url = format!(
+                "{}?state=all&per_page=100&page={page}",
+                self.issue_url(owner, repo)
+            );
+            if let Some(s) = since {
+                url.push_str(&format!("&since={}", urlencoding::encode(s)));
+            }
+            let mut rb = self.with_token(self.req(reqwest::Method::GET, url), &token);
+            if page == 1 {
+                if let Some(et) = if_none_match {
+                    rb = rb.header("if-none-match", et.to_string());
+                }
+            }
+            let resp = tokio::time::timeout(std::time::Duration::from_secs(20), rb.send())
+                .await
+                .context("github request timed out")?
+                .context("github request failed")?;
+            let status = resp.status();
+            if status == reqwest::StatusCode::NOT_MODIFIED {
+                return Ok((Vec::new(), if_none_match.map(str::to_string), true));
+            }
+            if page == 1 {
+                etag = resp
+                    .headers()
+                    .get("etag")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string);
+            }
+            let body = resp.text().await.unwrap_or_default();
+            if !status.is_success() {
+                // Status only: bodies on token-authenticated calls must
+                // never land in errors/logs (see `json_secret`).
+                return Err(anyhow!("github {status}"));
+            }
+            let batch: Vec<GhIssue> = serde_json::from_str(&body)
+                .with_context(|| format!("decoding github issues: {body}"))?;
+            let n = batch.len();
+            for issue in batch {
+                let (merged, head_sha) = if issue.pull_request.is_some() {
+                    self.pull_detail(installation_id, owner, repo, issue.number)
+                        .await
+                        .unwrap_or((false, None))
+                } else {
+                    (false, None)
+                };
+                out.push(self.map_issue(issue, merged, head_sha));
+            }
+            if n < 100 {
+                break;
+            }
+        }
+        Ok((out, etag, false))
+    }
+
+    /// Check runs for one commit SHA (BB-366 §4, read-only).
+    pub async fn check_runs_for_ref(
+        &self,
+        installation_id: i64,
+        owner: &str,
+        repo: &str,
+        sha: &str,
+    ) -> anyhow::Result<Vec<breadboard_core::CheckRun>> {
+        let token = self.installation_token(installation_id).await?;
+        let rsp: GhCheckRunsResponse = self
+            .json(self.with_token(
+                self.req(
+                    reqwest::Method::GET,
+                    format!(
+                        "{}/repos/{owner}/{repo}/commits/{sha}/check-runs?per_page=100",
+                        self.api()
+                    ),
+                ),
+                &token,
+            ))
+            .await?;
+        Ok(rsp.check_runs
+            .into_iter()
+            .map(|c| breadboard_core::CheckRun {
+                name: c.name.unwrap_or_default(),
+                status: c.status.unwrap_or_else(|| "completed".into()),
+                conclusion: c.conclusion,
+                url: c.html_url,
+            })
+            .collect())
+    }
+
+    /// Latest review decision for a PR, folded to breadboard wording
+    /// (BB-366 §4): `approved` | `changes_requested` | `commented` | `pending`.
+    pub async fn pull_review_decision(
+        &self,
+        installation_id: i64,
+        owner: &str,
+        repo: &str,
+        number: i64,
+    ) -> anyhow::Result<Option<String>> {
+        let token = self.installation_token(installation_id).await?;
+        let reviews: Vec<GhReview> = self
+            .json(self.with_token(
+                self.req(
+                    reqwest::Method::GET,
+                    format!(
+                        "{}/repos/{owner}/{repo}/pulls/{number}/reviews?per_page=100",
+                        self.api()
+                    ),
+                ),
+                &token,
+            ))
+            .await?;
+        Ok(fold_review_decision(&reviews))
     }
 
     pub async fn get_issue(
@@ -517,14 +686,14 @@ impl GitHubApp {
                 &token,
             ))
             .await?;
-        let merged = if issue.pull_request.is_some() && issue.state == "closed" {
-            self.pull_merged(installation_id, owner, repo, number)
+        let (merged, head_sha) = if issue.pull_request.is_some() {
+            self.pull_detail(installation_id, owner, repo, number)
                 .await
-                .unwrap_or(false)
+                .unwrap_or((false, None))
         } else {
-            false
+            (false, None)
         };
-        Ok(self.map_issue(issue, merged))
+        Ok(self.map_issue(issue, merged, head_sha))
     }
 
     pub async fn find_import_issue(
@@ -555,7 +724,7 @@ impl GitHubApp {
                     .pull_request
                     .as_ref()
                     .is_some_and(|p| p.merged_at.is_some());
-                self.map_issue(issue, merged)
+                self.map_issue(issue, merged, None)
             }))
     }
 
@@ -712,7 +881,7 @@ impl GitHubApp {
                 ),
             )
             .await?;
-        Ok(self.map_issue(issue, false))
+        Ok(self.map_issue(issue, false, None))
     }
 
     pub async fn create_comment(
@@ -744,6 +913,36 @@ impl GitHubApp {
             updated_at: comment.updated_at,
         })
     }
+}
+
+/// Map one raw review state (`APPROVED`, ...) to breadboard wording.
+pub fn review_decision_word(state: &str) -> Option<String> {
+    match state {
+        "APPROVED" => Some("approved".into()),
+        "CHANGES_REQUESTED" => Some("changes_requested".into()),
+        "COMMENTED" => Some("commented".into()),
+        _ => None,
+    }
+}
+
+/// Fold a review list into one decision word (BB-366 §4). The latest
+/// non-pending outcome wins; a dismissed review clears an approval.
+fn fold_review_decision(reviews: &[GhReview]) -> Option<String> {
+    let mut decision: Option<String> = None;
+    for review in reviews {
+        match review.state.as_deref() {
+            Some("APPROVED") => decision = Some("approved".into()),
+            Some("CHANGES_REQUESTED") => decision = Some("changes_requested".into()),
+            Some("COMMENTED") => {
+                if decision.is_none() {
+                    decision = Some("commented".into());
+                }
+            }
+            Some("DISMISSED") => decision = None,
+            _ => {}
+        }
+    }
+    decision.or_else(|| Some("pending".into()))
 }
 
 fn map_user(u: GhAssignee) -> RemoteUser {

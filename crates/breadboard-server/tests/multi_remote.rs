@@ -1,0 +1,711 @@
+//! BB-366 acceptance on top of main's GitHub App sync: multi-remote
+//! projects (primary + mirror), mirror dedupe, GitHub-native board status,
+//! card CI visibility, flip preview/flip/rollback, comments exactly-once,
+//! mixed fleet, and approval asks on GitHub-backed cards.
+
+mod common;
+
+use std::sync::{Arc, Mutex};
+
+use axum::{extract::State, http::StatusCode, Router};
+use breadboard_core::{GitProvider, LinkKind, RemoteRole, Status, SyncSource};
+use breadboard_server::forgejo::{RemoteComment, RemoteIssue, RemoteUser};
+use breadboard_server::{store, sync};
+use chrono::Utc;
+use serde_json::{json, Value};
+
+const GH_REPO: &str = "acme/rocket";
+const GH_SECRET: &str = "gh-test-secret";
+const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+
+// Test-only RSA key (same fixture style as tests/sync.rs).
+const TEST_KEY: &str = r#"-----BEGIN PRIVATE KEY-----
+MIIEvwIBADANBgkqhkiG9w0BAQEFAASCBKkwggSlAgEAAoIBAQCxMHz5A3gzphvN
+npdaEjrcmGnSi+GuNia/ImPP9J46mzTeOUsB4xDyitTVAYEPb5GbNaTOgGgMslAl
+qs/ezlRYmRNfNNtOYhHeb932YDbqNDwErCzKDODBAb/cmgvSKMS6Jz1qterY6wrN
+nDDdxHtelbJBAH3stLBQO2ypbtxP/uqU89MzWKPQlJDLFg/j9Im3mB1Aggd2FsfX
+OdZ4TDQtvvVmeHXvOyOI6SUmvQhEJwlROb5sh40a9ARKas7N32GLVsrK3LU9gVhF
+i78M+MWez3AP4CRAkPllr85szXuYOAvQBto9MV3nLsAnnES/a9wKzm/4AGwpjGOa
+Tby7zfiLAgMBAAECggEAVVxzMHGr9FHnXhEzgAh9Q+3HOU/7Sra6xuTV6gbCPaCt
+AQvf50pRTU91xiJB30JUBs56laNFvSwgMW1PVFrZRo+ERh8MMgBL9Hm3GGz0t7Kv
+YV7i+vnmQwVJPYkW/cl3MOkbjO+T8qmVHEXNQuFXv9LlO6x1fdX0hMqECEIor/5k
+ZOV9VPcZfLi67OuKWgaqKvN5vC5pp+RIvA77HWNYq4QRVMPQMlIGu7DzQBlkVNut
+0DVEyQ3EknGtnhov81C4G6dnLdSRaaJkEpVncN/KtGDhu7P1VsSXe0LRryAxQ3im
+Oj7SoziWUj3E0BlpBTUaUYJ83GPThDB/fPPxvVCENQKBgQDoCWxG5yY80pDaQ0+7
+nUWoA5p5RSIJpY3DiaXeBcZv4D/TUJrQciVThXhP1w8iNbC9whCU3fO7UN3WSsMu
+S7+FjKDhlJvJnlVI1338NOXFHsSFzsHzckEaeWX3eYxz3NrRqxzHYe6iK8wMr5de
+1Scr1bBfvHW1e6ewHnU076qyXQKBgQDDfQMxrOOhXptwVNOMMMhMtz22BIMIa/8f
+IXV5Q+yf3Gl3A2oFpviS0XOTB4Sj2JDkoxxTsHD/TcJ8Lk21lfr4nk1z7FP5FYCj
++5B+1U6x3UFVSZ87+B+E0xPFDjs9492ufcoNAH4FYqOk62UKpAuRq67VoXQuazXd
+LVqP4y34BwKBgQCMoWlmb6HVKylvn2wroV4ePlDZPvUqM5R/9mT48zcZhygnwqqR
+uxy0Siho+0bIzRGZcIzsLLkTxictQZKZ9H7XSiwXjCH/SF8YDsLkoIrBtawWDQGv
+soeSrBEItDpT3n8gpDyE+u3OjAzXg3SSnU1oW9LRsz8EBzXSoCMZOkiSYQKBgQCi
+Ru1W2EEh3MpFxnTR5FDxtg8pQLeRTy06J2lAIA2War61yATD6mZgYjSBsfT+mjE1
+St2h707t8BvpP/rMKVNr/OUovN68X4gpGBRL5UBtT9EDPplLi96GQT4hD35IExcb
+2VnXzzfNuqNDrRB0c9cStqTsvBkYy3CsSRDrbtfjEwKBgQDlHIm17FXEVo+PpU8o
+CQlUTCb65MOQFIg8DX7gfo4asfke2dav8pyR+nrzrkxv/kEviUiNmAgSdLAagg+Z
+I3vr/dXU6JaiT6fxvEqQNx88UE2AQ8+DH649i+glLl86EabbxNXZYObExHgRKqDT
+Zv0CpuG1TDY7olmTiKznUjLVCQ==
+-----END PRIVATE KEY-----
+"#;
+
+#[allow(clippy::too_many_arguments)]
+fn remote_issue(
+    number: i64,
+    title: &str,
+    body: &str,
+    state: &str,
+    is_pr: bool,
+    merged: bool,
+    head_sha: Option<&str>,
+    updated: &str,
+) -> RemoteIssue {
+    RemoteIssue {
+        number,
+        title: title.into(),
+        body: body.into(),
+        state: state.into(),
+        labels: vec![],
+        assignees: None,
+        milestone: None,
+        user: Some(RemoteUser {
+            id: 77,
+            login: "octocat".into(),
+            full_name: "Octo Cat".into(),
+            avatar_url: None,
+        }),
+        pull_request: is_pr.then_some(breadboard_server::forgejo::RemotePullRequestStub { merged }),
+        head_sha: head_sha.map(str::to_string),
+        html_url: None,
+        created_at: "2026-12-01T00:00:00Z".into(),
+        updated_at: updated.into(),
+    }
+}
+
+fn remote_comment(id: i64, body: &str) -> RemoteComment {
+    RemoteComment {
+        id,
+        body: body.into(),
+        user: Some(RemoteUser {
+            id: 77,
+            login: "octocat".into(),
+            full_name: "Octo Cat".into(),
+            avatar_url: None,
+        }),
+        created_at: "2026-12-01T00:00:00Z".into(),
+        updated_at: "2026-12-01T00:00:00Z".into(),
+    }
+}
+
+/// Fake GitHub App API: token mint, empty issue lists, comment recording.
+#[derive(Clone, Default)]
+struct FakeGithub {
+    comments: Arc<Mutex<Vec<Value>>>,
+}
+
+async fn access_token() -> axum::Json<Value> {
+    axum::Json(json!({ "token": "install-token", "expires_in": 3600 }))
+}
+
+async fn list_issues() -> axum::Json<Value> {
+    axum::Json(json!([]))
+}
+
+async fn list_labels() -> axum::Json<Value> {
+    axum::Json(json!([]))
+}
+
+async fn create_label(axum::Json(p): axum::Json<Value>) -> (StatusCode, axum::Json<Value>) {
+    (StatusCode::CREATED, axum::Json(json!({ "id": 1, "name": p["name"] })))
+}
+
+async fn put_labels() -> axum::Json<Value> {
+    axum::Json(json!([]))
+}
+
+async fn get_pull(
+    axum::extract::Path((_o, _r, n)): axum::extract::Path<(String, String, i64)>,
+) -> axum::Json<Value> {
+    axum::Json(json!({
+        "number": n, "merged": false, "head": { "sha": SHA },
+    }))
+}
+
+async fn list_reviews() -> axum::Json<Value> {
+    axum::Json(json!([{ "state": "APPROVED" }]))
+}
+
+async fn list_check_runs() -> axum::Json<Value> {
+    axum::Json(json!({ "total_count": 0, "check_runs": [] }))
+}
+
+async fn create_comment(
+    State(fake): State<FakeGithub>,
+    axum::Json(p): axum::Json<Value>,
+) -> (StatusCode, axum::Json<Value>) {
+    fake.comments.lock().unwrap().push(p.clone());
+    (
+        StatusCode::CREATED,
+        axum::Json(json!({
+            "id": 9001,
+            "body": p["body"],
+            "user": { "id": 999, "login": "breadbot" },
+            "html_url": "https://github.com/acme/rocket/issues/10#issuecomment-9001",
+            "created_at": "2026-12-01T00:00:00Z",
+            "updated_at": "2026-12-01T00:00:00Z",
+        })),
+    )
+}
+
+async fn harness() -> (common::TestApp, FakeGithub) {
+    let fake = FakeGithub::default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = Router::new()
+        .route(
+            "/app/installations/99/access_tokens",
+            axum::routing::post(access_token),
+        )
+        .route("/repos/{owner}/{repo}/issues", axum::routing::get(list_issues))
+        .route(
+            "/repos/{owner}/{repo}/issues/{number}/comments",
+            axum::routing::post(create_comment),
+        )
+        .route(
+            "/repos/{owner}/{repo}/issues/{number}/labels",
+            axum::routing::put(put_labels),
+        )
+        .route(
+            "/repos/{owner}/{repo}/labels",
+            axum::routing::get(list_labels).post(create_label),
+        )
+        .route("/repos/{owner}/{repo}/pulls/{number}", axum::routing::get(get_pull))
+        .route(
+            "/repos/{owner}/{repo}/pulls/{number}/reviews",
+            axum::routing::get(list_reviews),
+        )
+        .route(
+            "/repos/{owner}/{repo}/commits/{sha}/check-runs",
+            axum::routing::get(list_check_runs),
+        )
+        .with_state(fake.clone());
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    let api_url = format!("http://{addr}");
+    let app = common::spawn_configured(move |config| {
+        config.github.app_id = "123".into();
+        config.github.client_id = "cid".into();
+        config.github.client_secret = "csec".into();
+        config.github.private_key = TEST_KEY.into();
+        config.github.private_key_path = None;
+        config.github.webhook_secret = GH_SECRET.into();
+        config.github.api_url = api_url;
+        config.github.web_url = "https://github.com".into();
+    })
+    .await;
+    (app, fake)
+}
+
+/// GitHub-primary pilot project with the same-named Forgejo mirror remote.
+async fn pilot_project(app: &common::TestApp) -> breadboard_core::Project {
+    let project = store::upsert_project_for_repo(
+        &app.db,
+        "PILOT",
+        "pilot",
+        GH_REPO,
+        GitProvider::Github,
+        Some(1),
+    )
+    .await
+    .unwrap();
+    store::upsert_github_installation(&app.db, 99, 42, "acme", "Organization", Some(1))
+        .await
+        .unwrap();
+    store::upsert_repo(&app.db, GitProvider::Github, GH_REPO, true)
+        .await
+        .unwrap();
+    store::upsert_remote(&app.db, project.id, GitProvider::Forgejo, GH_REPO, RemoteRole::Mirror, None)
+        .await
+        .unwrap();
+    store::get_project(&app.db, project.id).await.unwrap()
+}
+
+async fn project_issue_count(app: &common::TestApp, project_id: i64) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM issues WHERE project_id = ?1")
+        .bind(project_id)
+        .fetch_one(&app.db)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn github_pr_closes_key_and_merge_keeps_status() {
+    let (app, _fake) = harness().await;
+    let project = pilot_project(&app).await;
+
+    let target_issue = remote_issue(10, "Fix the thing", "", "open", false, false, None, "2026-12-01T00:00:00Z");
+    sync::apply_issue(&app.state, GitProvider::Github, GH_REPO, &target_issue, SyncSource::GithubWebhook)
+        .await
+        .unwrap();
+    let target = store::find_issue_by_forgejo(&app.db, GitProvider::Github, GH_REPO, 10)
+        .await
+        .unwrap()
+        .expect("target imported");
+    assert_eq!(target.provider, GitProvider::Github);
+    assert_eq!(target.status, Status::Backlog);
+
+    let pr_issue = remote_issue(11, "Pilot PR", "Closes PILOT-1", "open", true, false, Some(SHA), "2026-12-01T00:00:00Z");
+    sync::apply_issue(&app.state, GitProvider::Github, GH_REPO, &pr_issue, SyncSource::GithubWebhook)
+        .await
+        .unwrap();
+    let pr = store::find_issue_by_forgejo(&app.db, GitProvider::Github, GH_REPO, 11)
+        .await
+        .unwrap()
+        .expect("pr imported");
+    assert!(
+        pr.links.iter().any(|l| l.kind == LinkKind::Closes && l.target_id == target.id),
+        "pr closes link: {:?}",
+        pr.links
+    );
+    let target2 = store::get_issue_by_key(&app.db, &target.key).await.unwrap();
+    assert!(target2.links.iter().any(|l| l.kind == LinkKind::ClosedBy && l.target_id == pr.id));
+    assert_eq!(project_issue_count(&app, project.id).await, 2);
+
+    // Merge: recorded in activity + CI snapshot; statuses unchanged (§3/§4).
+    let merged = remote_issue(11, "Pilot PR", "Closes PILOT-1", "closed", true, true, Some(SHA), "2026-12-02T00:00:00Z");
+    sync::apply_issue(&app.state, GitProvider::Github, GH_REPO, &merged, SyncSource::GithubWebhook)
+        .await
+        .unwrap();
+
+    let target3 = store::get_issue_by_key(&app.db, &target.key).await.unwrap();
+    assert_eq!(target3.status, Status::Backlog, "merge alone must not move the target card");
+    let pr3 = store::find_issue_by_forgejo(&app.db, GitProvider::Github, GH_REPO, 11)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pr3.status, Status::Backlog, "merge alone must not move the PR card either");
+    assert_eq!(pr3.pr_state.as_deref(), Some("merged"));
+    assert_eq!(pr3.head_sha.as_deref(), Some(SHA));
+
+    let activity = store::issue_activity(&app.db, pr.id, 500, 0).await.unwrap();
+    assert!(
+        activity.iter().any(|e| e.field == "pr_state"
+            && e.new_value.as_deref() == Some("merged")
+            && e.source == "github_webhook"),
+        "merge recorded in activity with provenance: {:?}",
+        activity.iter().map(|e| (e.field.clone(), e.source.clone())).collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test]
+async fn github_webhook_checks_review_and_delivery_dedupe() {
+    let (app, _fake) = harness().await;
+    let _project = pilot_project(&app).await;
+    let base = format!("http://{}", app.addr);
+    let client = reqwest::Client::new();
+
+    sync::apply_issue(
+        &app.state,
+        GitProvider::Github,
+        GH_REPO,
+        &remote_issue(10, "Fix the thing", "", "open", false, false, None, "2026-12-01T00:00:00Z"),
+        SyncSource::GithubWebhook,
+    )
+    .await
+    .unwrap();
+
+    let send = |body: String, event: &'static str, delivery: &'static str| {
+        let client = client.clone();
+        let base = base.clone();
+        async move {
+            client
+                .post(format!("{base}/webhooks/github"))
+                .header("x-github-event", event)
+                .header("x-hub-signature-256", format!("sha256={}", common::sign_with(GH_SECRET, body.as_bytes())))
+                .header("x-github-delivery", delivery)
+                .body(body)
+                .send()
+                .await
+                .unwrap()
+        }
+    };
+
+    let pr_body = json!({
+        "action": "opened",
+        "pull_request": {
+            "number": 11, "title": "Pilot PR", "body": "Closes #10", "state": "open", "merged": false,
+            "labels": [], "assignees": [], "head": { "sha": SHA },
+            "html_url": "https://github.com/acme/rocket/pull/11",
+            "created_at": "2026-12-01T00:00:00Z", "updated_at": "2026-12-01T00:00:00Z"
+        },
+        "repository": { "full_name": GH_REPO }
+    })
+    .to_string();
+    let resp = send(pr_body.clone(), "pull_request", "d-1").await;
+    assert!(resp.status().is_success(), "pr webhook: {}", resp.status());
+    let resp = send(pr_body.clone(), "pull_request", "d-1").await;
+    assert!(resp.status().is_success());
+    let pilot = store::get_project_by_remote(&app.db, GitProvider::Github, GH_REPO).await.unwrap();
+    assert_eq!(project_issue_count(&app, pilot.id).await, 2, "redelivery must not duplicate");
+
+    // Bad signature refused.
+    let resp = client
+        .post(format!("{base}/webhooks/github"))
+        .header("x-github-event", "pull_request")
+        .header("x-hub-signature-256", "sha256=deadbeef")
+        .header("x-github-delivery", "d-bad")
+        .body(pr_body.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 401);
+
+    let review_body = json!({
+        "action": "submitted",
+        "review": { "state": "APPROVED", "user": { "id": 5, "login": "reviewer" } },
+        "pull_request": {
+            "number": 11, "title": "Pilot PR", "body": "Closes #10", "state": "open", "merged": false,
+            "labels": [], "assignees": [], "head": { "sha": SHA },
+            "created_at": "2026-12-01T00:00:00Z", "updated_at": "2026-12-01T01:00:00Z"
+        },
+        "repository": { "full_name": GH_REPO }
+    })
+    .to_string();
+    let resp = send(review_body, "pull_request_review", "d-2").await;
+    assert!(resp.status().is_success(), "review webhook: {}", resp.status());
+
+    let check_body = json!({
+        "action": "completed",
+        "check_run": {
+            "id": 1, "name": "check", "status": "completed", "conclusion": "success",
+            "html_url": "https://github.com/acme/rocket/actions/runs/1",
+            "check_suite": { "head_sha": SHA }
+        },
+        "repository": { "full_name": GH_REPO }
+    })
+    .to_string();
+    let resp = send(check_body, "check_run", "d-3").await;
+    assert!(resp.status().is_success(), "check webhook: {}", resp.status());
+
+    let pr = store::find_issue_by_forgejo(&app.db, GitProvider::Github, GH_REPO, 11)
+        .await
+        .unwrap()
+        .expect("pr card");
+    let ci = store::get_pr_ci_state(&app.db, pr.id).await.unwrap().expect("ci state");
+    assert_eq!(ci.review_decision.as_deref(), Some("approved"));
+    assert_eq!(ci.head_sha.as_deref(), Some(SHA));
+    assert_eq!(ci.checks.len(), 1);
+    assert_eq!(ci.checks[0].name, "check");
+    assert_eq!(ci.checks[0].conclusion.as_deref(), Some("success"));
+    assert!(ci.checks[0].url.as_deref().unwrap().contains("actions/runs/1"));
+}
+
+#[tokio::test]
+async fn comments_exactly_once_both_directions() {
+    let (app, fake) = harness().await;
+    let _project = pilot_project(&app).await;
+    sync::apply_issue(
+        &app.state,
+        GitProvider::Github,
+        GH_REPO,
+        &remote_issue(10, "Fix the thing", "", "open", false, false, None, "2026-12-01T00:00:00Z"),
+        SyncSource::GithubWebhook,
+    )
+    .await
+    .unwrap();
+    let card = store::find_issue_by_forgejo(&app.db, GitProvider::Github, GH_REPO, 10)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let gh_comment = remote_comment(555, "hello from github");
+    sync::apply_comment(&app.state, GitProvider::Github, GH_REPO, 10, &gh_comment).await.unwrap();
+    sync::apply_comment(&app.state, GitProvider::Github, GH_REPO, 10, &gh_comment).await.unwrap();
+    let comments = store::list_comments(&app.db, card.id).await.unwrap();
+    assert_eq!(comments.len(), 1, "redelivered comment must not duplicate");
+    assert_eq!(comments[0].source_provider, Some(GitProvider::Github));
+
+    // Breadboard comment posts to the GitHub primary once, id recorded.
+    let base = format!("http://{}", app.addr);
+    let resp = reqwest::Client::new()
+        .post(format!("{base}/api/issues/{}/comments", card.key))
+        .header("authorization", format!("Bearer {}", app.token))
+        .json(&json!({ "body": "hello from breadboard" }))
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success(), "comment post: {}", resp.status());
+
+    for _ in 0..50 {
+        if !fake.comments.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(fake.comments.lock().unwrap().len(), 1, "exactly one primary writeback");
+
+    // Its webhook echo dedupes against the recorded id, author preserved.
+    let echo = remote_comment(9001, "hello from breadboard");
+    sync::apply_comment(&app.state, GitProvider::Github, GH_REPO, 10, &echo).await.unwrap();
+    let comments = store::list_comments(&app.db, card.id).await.unwrap();
+    assert_eq!(comments.len(), 2, "echo must not duplicate: {comments:?}");
+    let local = comments.iter().find(|c| c.body == "hello from breadboard").unwrap();
+    assert_eq!(local.external_id, Some(9001));
+    assert_eq!(local.author_id, Some(1), "author stays the breadboard user");
+}
+
+#[tokio::test]
+async fn mirror_events_create_zero_duplicates() {
+    let (app, _fake) = harness().await;
+    let project = pilot_project(&app).await;
+
+    sync::apply_issue(
+        &app.state,
+        GitProvider::Github,
+        GH_REPO,
+        &remote_issue(20, "Shared issue", "", "open", false, false, None, "2026-12-01T00:00:00Z"),
+        SyncSource::GithubWebhook,
+    )
+    .await
+    .unwrap();
+    assert_eq!(project_issue_count(&app, project.id).await, 1);
+
+    // Forgejo mirror sighting, same title: secondary ref merges, no dup.
+    sync::apply_issue(
+        &app.state,
+        GitProvider::Forgejo,
+        GH_REPO,
+        &remote_issue(20, "Shared issue", "", "open", false, false, None, "2026-12-01T00:00:00Z"),
+        SyncSource::ForgejoWebhook,
+    )
+    .await
+    .unwrap();
+    assert_eq!(project_issue_count(&app, project.id).await, 1, "mirror sighting created a duplicate");
+    let card = store::find_issue_by_forgejo(&app.db, GitProvider::Github, GH_REPO, 20)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(card.secondary_ref.is_some(), "mirror ref attached: {card:?}");
+    assert_eq!(card.secondary_ref.as_ref().unwrap().provider, GitProvider::Forgejo);
+
+    // Mirror sighting with an edited title: found by secondary ref, title
+    // must not win over the primary.
+    sync::apply_issue(
+        &app.state,
+        GitProvider::Forgejo,
+        GH_REPO,
+        &remote_issue(20, "Shared issue (mirror edit)", "", "open", false, false, None, "2026-12-02T00:00:00Z"),
+        SyncSource::ForgejoWebhook,
+    )
+    .await
+    .unwrap();
+    let card = store::find_issue_by_forgejo(&app.db, GitProvider::Github, GH_REPO, 20)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(card.title, "Shared issue", "mirror title must not win over primary");
+
+    // Mirror-only sighting: no phantom card.
+    sync::apply_issue(
+        &app.state,
+        GitProvider::Forgejo,
+        GH_REPO,
+        &remote_issue(21, "Mirror only phantom", "", "open", false, false, None, "2026-12-01T00:00:00Z"),
+        SyncSource::ForgejoWebhook,
+    )
+    .await
+    .unwrap();
+    assert_eq!(project_issue_count(&app, project.id).await, 1, "mirror-only sighting created a phantom");
+}
+
+#[tokio::test]
+async fn flip_preview_flip_and_rollback() {
+    let (app, _fake) = harness().await;
+    // Start Forgejo-primary with a GitHub mirror attached.
+    let project = store::upsert_project_for_repo(
+        &app.db,
+        "FLIP",
+        "flip",
+        GH_REPO,
+        GitProvider::Forgejo,
+        Some(1),
+    )
+    .await
+    .unwrap();
+    store::upsert_github_installation(&app.db, 99, 42, "acme", "Organization", Some(1))
+        .await
+        .unwrap();
+    store::upsert_repo(&app.db, GitProvider::Forgejo, GH_REPO, true)
+        .await
+        .unwrap();
+    store::upsert_remote(&app.db, project.id, GitProvider::Github, GH_REPO, RemoteRole::Mirror, None)
+        .await
+        .unwrap();
+
+    sync::apply_issue(
+        &app.state,
+        GitProvider::Forgejo,
+        GH_REPO,
+        &remote_issue(30, "Flippable", "", "open", false, false, None, "2026-12-01T00:00:00Z"),
+        SyncSource::ForgejoWebhook,
+    )
+    .await
+    .unwrap();
+    let card = store::find_issue_by_forgejo(&app.db, GitProvider::Forgejo, GH_REPO, 30)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(card.key, "FLIP-1");
+
+    let base = format!("http://{}", app.addr);
+    let client = reqwest::Client::new();
+    let auth = format!("Bearer {}", app.token);
+
+    let resp = client
+        .post(format!("{base}/api/projects/{}/flip-preview", project.id))
+        .header("authorization", &auth)
+        .json(&json!({ "to_provider": "github" }))
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success(), "preview: {}", resp.status());
+    let preview: Value = resp.json().await.unwrap();
+    assert_eq!(preview["ready"], true);
+    assert_eq!(preview["from_provider"], "forgejo");
+    assert_eq!(preview["entries"][0]["state"], "current_only");
+
+    // GitHub mirror sighting merges by title cross-provider dedupe.
+    sync::apply_issue(
+        &app.state,
+        GitProvider::Github,
+        GH_REPO,
+        &remote_issue(31, "Flippable", "", "open", false, false, None, "2026-12-01T00:00:00Z"),
+        SyncSource::GithubWebhook,
+    )
+    .await
+    .unwrap();
+    assert_eq!(project_issue_count(&app, project.id).await, 1, "cross-provider sighting duplicated");
+
+    let resp = client
+        .post(format!("{base}/api/projects/{}/flip", project.id))
+        .header("authorization", &auth)
+        .json(&json!({ "to_provider": "github" }))
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success(), "flip: {}", resp.status());
+    let flipped = store::get_project(&app.db, project.id).await.unwrap();
+    assert_eq!(flipped.provider, GitProvider::Github);
+    let card2 = store::get_issue_by_key(&app.db, "FLIP-1").await.unwrap();
+    assert_eq!(card2.key, "FLIP-1", "card key must stay stable across the flip");
+    assert_eq!(card2.provider, GitProvider::Github);
+    assert_eq!(card2.forgejo_ref.as_ref().unwrap().number, 31);
+    assert_eq!(card2.secondary_ref.as_ref().unwrap().number, 30);
+    assert_eq!(card2.secondary_ref.as_ref().unwrap().provider, GitProvider::Forgejo);
+    let activity = store::issue_activity(&app.db, card.id, 500, 0).await.unwrap();
+    assert!(
+        activity.iter().any(|e| e.field == "canonical_provider" && e.new_value.as_deref() == Some("github")),
+        "flip audit row: {:?}",
+        activity.iter().map(|e| e.field.clone()).collect::<Vec<_>>()
+    );
+
+    let resp = client
+        .post(format!("{base}/api/projects/{}/rollback", project.id))
+        .header("authorization", &auth)
+        .json(&json!({ "to_provider": "forgejo" }))
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success(), "rollback: {}", resp.status());
+    let back = store::get_project(&app.db, project.id).await.unwrap();
+    assert_eq!(back.provider, GitProvider::Forgejo);
+    let card3 = store::get_issue_by_key(&app.db, "FLIP-1").await.unwrap();
+    assert_eq!(card3.provider, GitProvider::Forgejo);
+    assert_eq!(card3.forgejo_ref.as_ref().unwrap().number, 30);
+    assert_eq!(card3.secondary_ref.as_ref().unwrap().number, 31);
+}
+
+#[tokio::test]
+async fn mixed_fleet_and_approval_ask_on_github_card() {
+    let (app, _fake) = harness().await;
+    let pilot = pilot_project(&app).await;
+    let plain = store::upsert_project_for_repo(
+        &app.db,
+        "PLAIN",
+        "plain",
+        "acme/plain",
+        GitProvider::Forgejo,
+        Some(1),
+    )
+    .await
+    .unwrap();
+    store::upsert_repo(&app.db, GitProvider::Forgejo, "acme/plain", true)
+        .await
+        .unwrap();
+
+    sync::apply_issue(
+        &app.state,
+        GitProvider::Github,
+        GH_REPO,
+        &remote_issue(40, "Pilot card", "", "open", false, false, None, "2026-12-01T00:00:00Z"),
+        SyncSource::GithubWebhook,
+    )
+    .await
+    .unwrap();
+    sync::apply_issue(
+        &app.state,
+        GitProvider::Forgejo,
+        "acme/plain",
+        &remote_issue(7, "Plain card", "", "open", false, false, None, "2026-12-01T00:00:00Z"),
+        SyncSource::ForgejoWebhook,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(project_issue_count(&app, pilot.id).await, 1);
+    assert_eq!(project_issue_count(&app, plain.id).await, 1);
+    let pilot_card = store::find_issue_by_forgejo(&app.db, GitProvider::Github, GH_REPO, 40)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Approval ask (review request) works identically on a GitHub card.
+    let reviewer_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (forgejo_id, login, display_name) VALUES (2, 'reviewer', 'Reviewer') RETURNING id",
+    )
+    .fetch_one(&app.db)
+    .await
+    .unwrap();
+    let reviewer_token = "reviewer-token-abcdef".to_string();
+    sqlx::query(
+        "INSERT INTO api_tokens (user_id, name, token_hash, created_at) VALUES (?1, 'test', ?2, ?3)",
+    )
+    .bind(reviewer_id)
+    .bind(breadboard_server::auth::sha256_hex(&reviewer_token))
+    .bind(Utc::now().to_rfc3339())
+    .execute(&app.db)
+    .await
+    .unwrap();
+    let base = format!("http://{}", app.addr);
+    let client = reqwest::Client::new();
+    let auth = format!("Bearer {}", app.token);
+    let resp = client
+        .post(format!("{base}/api/issues/{}/reviews", pilot_card.key))
+        .header("authorization", &auth)
+        .json(&json!({ "reviewer": "reviewer", "pr_url": "https://github.com/acme/rocket/pull/40" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 201, "review request on github card: {}", resp.status());
+    let created: Value = resp.json().await.unwrap();
+    let review_id = created["id"].as_i64().unwrap();
+    let resp = client
+        .patch(format!("{base}/api/reviews/{review_id}"))
+        .header("authorization", format!("Bearer {reviewer_token}"))
+        .json(&json!({ "state": "approved" }))
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success(), "approve: {}", resp.status());
+}

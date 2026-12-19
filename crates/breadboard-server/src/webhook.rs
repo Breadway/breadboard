@@ -110,6 +110,8 @@ struct CiCheckRunObject {
     #[serde(default)]
     name: String,
     #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
     conclusion: Option<String>,
     #[serde(default)]
     html_url: Option<String>,
@@ -145,6 +147,25 @@ pub async fn handle_forgejo(
         None,
     ) {
         return StatusCode::UNAUTHORIZED;
+    }
+
+    // Delivery idempotency (BB-366 §3) when the sender provides an id: a
+    // redelivery of an already-applied event is acknowledged and dropped.
+    if let Some(delivery) = headers
+        .get("x-forgejo-delivery")
+        .or_else(|| headers.get("x-gitea-delivery"))
+        .and_then(|v| v.to_str().ok())
+    {
+        match store::record_webhook_delivery(&state.db, GitProvider::Forgejo, delivery).await {
+            Ok(false) => {
+                tracing::debug!(delivery, "duplicate forgejo delivery; skipping");
+                return StatusCode::OK;
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "recording forgejo delivery failed; applying anyway")
+            }
+            Ok(true) => {}
+        }
     }
 
     let event = headers
@@ -200,6 +221,24 @@ pub async fn handle_github(
         return StatusCode::UNAUTHORIZED;
     }
 
+    // Delivery idempotency (BB-366 §3): redeliveries of an applied event
+    // are acknowledged and dropped.
+    if let Some(delivery) = headers
+        .get("x-github-delivery")
+        .and_then(|v| v.to_str().ok())
+    {
+        match store::record_webhook_delivery(&state.db, GitProvider::Github, delivery).await {
+            Ok(false) => {
+                tracing::debug!(delivery, "duplicate github delivery; skipping");
+                return StatusCode::OK;
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "recording github delivery failed; applying anyway")
+            }
+            Ok(true) => {}
+        }
+    }
+
     let event = headers
         .get("x-github-event")
         .and_then(|v| v.to_str().ok())
@@ -219,8 +258,23 @@ pub async fn handle_github(
             Ok(p) => apply_gh_pr(&state, p).await,
             Err(e) => Err(e.into()),
         },
+        "pull_request_review" => match serde_json::from_slice::<GhReviewPayload>(&body) {
+            Ok(p) => apply_gh_review(&state, p).await,
+            Err(e) => Err(e.into()),
+        },
         "workflow_run" | "check_run" => match serde_json::from_slice::<CiHookPayload>(&body) {
-            Ok(p) => apply_ci_failure(&state, GitProvider::Github, p).await,
+            Ok(p) => {
+                // BB-282 agent CI events plus the BB-366 §4 card snapshot:
+                // parse twice so both consumers see the payload.
+                let pr_state_result = match serde_json::from_slice::<CiHookPayload>(&body) {
+                    Ok(p2) => apply_pr_ci(&state, GitProvider::Github, p2).await,
+                    Err(e) => Err(e.into()),
+                };
+                if let Err(e) = pr_state_result {
+                    tracing::warn!(error = %e, "recording pr_ci_state from CI webhook failed");
+                }
+                apply_ci_failure(&state, GitProvider::Github, p).await
+            }
             Err(e) => Err(e.into()),
         },
         "installation" => match serde_json::from_slice::<GhInstallationPayload>(&body) {
@@ -375,12 +429,12 @@ async fn apply_comment(
 // GitHub payloads
 // ---------------------------------------------------------------------------
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone)]
 struct GhRepoPayload {
     full_name: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone)]
 struct GhUserPayload {
     id: i64,
     login: String,
@@ -388,13 +442,13 @@ struct GhUserPayload {
     avatar_url: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone)]
 struct GhLabelPayload {
     id: i64,
     name: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone)]
 struct GhMilestonePayload {
     title: String,
 }
@@ -422,6 +476,8 @@ struct GhIssuePayloadBody {
     user: Option<GhUserPayload>,
     #[serde(default)]
     pull_request: Option<GhPullStubPayload>,
+    #[serde(default)]
+    html_url: Option<String>,
     created_at: String,
     updated_at: String,
 }
@@ -446,6 +502,8 @@ impl GhIssuePayloadBody {
             milestone: self.milestone.map(|m| RemoteMilestone { title: m.title }),
             user: self.user.map(map_gh_user),
             pull_request: is_pr.then_some(RemotePullRequestStub { merged }),
+            head_sha: None,
+            html_url: self.html_url,
             created_at: self.created_at,
             updated_at: self.updated_at,
         }
@@ -477,7 +535,7 @@ struct GhPrPayload {
     repository: GhRepoPayload,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone)]
 struct GhPrBody {
     number: i64,
     title: String,
@@ -494,8 +552,33 @@ struct GhPrBody {
     milestone: Option<GhMilestonePayload>,
     #[serde(default)]
     user: Option<GhUserPayload>,
+    #[serde(default)]
+    head: Option<GhHeadPayload>,
+    #[serde(default)]
+    html_url: Option<String>,
     created_at: String,
     updated_at: String,
+}
+
+#[derive(Deserialize, Clone)]
+struct GhHeadPayload {
+    #[serde(default)]
+    sha: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct GhReviewPayload {
+    #[serde(default)]
+    action: String,
+    review: GhReviewBody,
+    pull_request: GhPrBody,
+    repository: GhRepoPayload,
+}
+
+#[derive(Deserialize)]
+struct GhReviewBody {
+    #[serde(default)]
+    state: Option<String>,
 }
 
 impl GhPrBody {
@@ -523,6 +606,8 @@ impl GhPrBody {
             pull_request: Some(RemotePullRequestStub {
                 merged: self.merged,
             }),
+            head_sha: self.head.and_then(|h| h.sha),
+            html_url: self.html_url,
             created_at: self.created_at,
             updated_at: self.updated_at,
         }
@@ -598,7 +683,7 @@ async fn apply_gh_issue(state: &AppState, p: GhIssuePayload) -> anyhow::Result<(
         GitProvider::Github,
         &p.repository.full_name,
         &issue,
-        breadboard_core::SyncSource::ForgejoWebhook,
+        breadboard_core::SyncSource::GithubWebhook,
     )
     .await
 }
@@ -614,9 +699,143 @@ async fn apply_gh_pr(state: &AppState, p: GhPrPayload) -> anyhow::Result<()> {
         GitProvider::Github,
         &p.repository.full_name,
         &issue,
-        breadboard_core::SyncSource::ForgejoWebhook,
+        breadboard_core::SyncSource::GithubWebhook,
     )
     .await
+}
+
+/// `pull_request_review` (BB-366 §4): ensure the PR card exists (reviews
+/// can arrive out of order), then record the folded review decision.
+async fn apply_gh_review(state: &AppState, p: GhReviewPayload) -> anyhow::Result<()> {
+    if !store::repo_enabled(&state.db, GitProvider::Github, &p.repository.full_name).await? {
+        return Ok(());
+    }
+    let pr_number = p.pull_request.number;
+    let head_sha = p.pull_request.head.as_ref().and_then(|h| h.sha.clone());
+    apply_gh_pr(
+        state,
+        GhPrPayload {
+            action: p.action.clone(),
+            pull_request: p.pull_request.clone(),
+            repository: GhRepoPayload {
+                full_name: p.repository.full_name.clone(),
+            },
+        },
+    )
+    .await?;
+    let Some(issue) =
+        store::find_issue_for_sync(&state.db, GitProvider::Github, &p.repository.full_name, pr_number).await?
+    else {
+        return Ok(());
+    };
+    // Prefer the folded API decision (all reviews), fall back to the
+    // single payload review when the client is unavailable.
+    let decision = match state.git_for(GitProvider::Github, &p.repository.full_name).await {
+        Ok(client) => client
+            .pull_review_decision(
+                p.repository.full_name.split('/').next().unwrap_or_default(),
+                p.repository.full_name.split('/').nth(1).unwrap_or_default(),
+                pr_number,
+            )
+            .await
+            .ok()
+            .flatten(),
+        Err(_) => None,
+    }
+    .or_else(|| {
+        p.review
+            .state
+            .as_deref()
+            .and_then(crate::github::review_decision_word)
+    });
+    store::upsert_pr_ci_state(
+        &state.db,
+        issue.id,
+        GitProvider::Github,
+        None,
+        decision.as_deref(),
+        head_sha.as_deref(),
+        None,
+    )
+    .await?;
+    let _ = store::append_sync_log(
+        &state.db,
+        issue.id,
+        "review_decision",
+        None,
+        decision.as_deref(),
+        breadboard_core::SyncSource::GithubWebhook,
+    )
+    .await;
+    state.bus.publish(breadboard_core::BoardEvent::CardUpdated {
+        id: issue.id,
+        key: issue.key,
+    });
+    Ok(())
+}
+
+/// CI deliveries → card snapshot (BB-366 §4), alongside the BB-282 agent
+/// CI events: `check_run` merges one run into the PR card matched by head
+/// SHA; `workflow_run` refreshes via the client. Best-effort.
+async fn apply_pr_ci(
+    state: &AppState,
+    provider: GitProvider,
+    p: CiHookPayload,
+) -> anyhow::Result<()> {
+    if let Some(check) = &p.check_run {
+        let Some(sha) = check
+            .check_suite
+            .as_ref()
+            .and_then(|s| s.head_sha.as_deref())
+        else {
+            return Ok(());
+        };
+        let Some(issue) = store::find_issue_by_head_sha(&state.db, provider, sha).await? else {
+            return Ok(());
+        };
+        let run = breadboard_core::CheckRun {
+            name: check.name.clone(),
+            status: check.status.clone().unwrap_or_else(|| "completed".into()),
+            conclusion: check.conclusion.clone(),
+            url: check.html_url.clone(),
+        };
+        let mut checks = store::get_pr_ci_state(&state.db, issue.id)
+            .await?
+            .map(|ci| ci.checks)
+            .unwrap_or_default();
+        if let Some(slot) = checks.iter_mut().find(|c| c.name == run.name) {
+            *slot = run;
+        } else {
+            checks.push(run);
+        }
+        store::upsert_pr_ci_state(
+            &state.db,
+            issue.id,
+            provider,
+            None,
+            None,
+            Some(sha),
+            Some(&checks),
+        )
+        .await?;
+        return Ok(());
+    }
+    if let Some(run) = &p.workflow_run {
+        let Some(sha) = run.head_sha.as_deref() else {
+            return Ok(());
+        };
+        let Some(issue) = store::find_issue_by_head_sha(&state.db, provider, sha).await? else {
+            return Ok(());
+        };
+        if let Some(fref) = &issue.forgejo_ref {
+            if let Ok(client) = state.git_for(fref.provider, &fref.repo).await {
+                if let Ok((owner, name)) = crate::forgejo::split_repo(&fref.repo) {
+                    sync::refresh_pr_ci(state, &client, owner, name, &issue).await;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn apply_gh_comment(state: &AppState, p: GhCommentPayload) -> anyhow::Result<()> {
@@ -639,7 +858,7 @@ async fn apply_gh_comment(state: &AppState, p: GhCommentPayload) -> anyhow::Resu
         GitProvider::Github,
         &p.repository.full_name,
         &issue,
-        breadboard_core::SyncSource::ForgejoWebhook,
+        breadboard_core::SyncSource::GithubWebhook,
     )
     .await?;
     sync::apply_comment(

@@ -45,6 +45,9 @@ pub enum BoardEvent {
         breadboard_value: String,
         forgejo_value: String,
         winner: String,
+        /// Remote the drift was observed on (`forgejo` for old events).
+        #[serde(default = "default_drift_provider")]
+        provider: String,
         at: String,
     },
     /// A user has a new in-app notification. Clients filter by their own id.
@@ -140,6 +143,10 @@ pub enum BoardEvent {
     /// or expired. Clients refetch the inbox, counts and the open ask.
     #[serde(rename = "approval.updated")]
     ApprovalUpdated { id: i64, status: String },
+}
+
+fn default_drift_provider() -> String {
+    "forgejo".to_string()
 }
 
 impl BoardEvent {

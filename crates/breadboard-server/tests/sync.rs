@@ -20,6 +20,8 @@ fn fg_issue(number: i64, title: &str, updated: chrono::DateTime<Utc>) -> RemoteI
         milestone: None,
         user: None,
         pull_request: None,
+        head_sha: None,
+        html_url: None,
         created_at: "2026-09-01T00:00:00Z".into(),
         updated_at: updated.to_rfc3339(),
     }
@@ -1026,6 +1028,8 @@ fn pr_issue(
         milestone: None,
         user: None,
         pull_request: Some(breadboard_server::forgejo::RemotePullRequestStub { merged }),
+        head_sha: None,
+        html_url: None,
         created_at: "2026-09-01T00:00:00Z".into(),
         updated_at: updated.to_rfc3339(),
     }

@@ -63,6 +63,13 @@ pub struct RemoteIssue {
     /// Present (non-null) when this "issue" is actually a pull request.
     #[serde(default)]
     pub pull_request: Option<RemotePullRequestStub>,
+    /// PR head SHA when the payload carries it (BB-366 §4; GitHub PR
+    /// payloads and pull-detail fetches populate this, list payloads may not).
+    #[serde(default)]
+    pub head_sha: Option<String>,
+    /// Canonical web URL of the issue/PR when the payload carries it.
+    #[serde(default)]
+    pub html_url: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -465,6 +472,8 @@ impl FgPrObject {
             pull_request: Some(RemotePullRequestStub {
                 merged: self.merged,
             }),
+            head_sha: None,
+            html_url: None,
             created_at: self.created_at,
             updated_at: self.updated_at,
         }

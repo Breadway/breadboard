@@ -171,6 +171,7 @@ fn all_event_names() -> Vec<&'static str> {
             breadboard_value: String::new(),
             forgejo_value: String::new(),
             winner: String::new(),
+            provider: String::new(),
             at: String::new(),
         },
         Notified { user_id: 0 },

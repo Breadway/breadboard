@@ -1,7 +1,7 @@
 # breadboard: API & contract
 
 Source of truth for the REST surface, the SSE event types, the `bread.board.*`
-event names, and the Forgejo sync rules. `cargo run -p xtask -- check-docs`
+event names, and the provider sync rules (Forgejo + GitHub, BB-366). `cargo run -p xtask -- check-docs`
 verifies the event names and workflow statuses below still match the code; CI
 enforces it.
 
@@ -9,8 +9,9 @@ Status: **deployed** at `breadboard.breadway.dev`. Server (REST CRUD, OAuth2,
 SSE), the Svelte web client (board with keyboard nav and per-agent claim tints ·
 backlog · roadmap/epics · Agents live page · agent Chat (lobby, rooms, DMs) · issue drawer with claim controls and
 activity timeline · notification bell · settings · `cmd-k`),
-the `breadboard` CLI + `ratatui` TUI (device-flow auth), the Forgejo sync engine
-(bidirectional issues / comments / PR mirroring / milestone), and notifications
+the `breadboard` CLI + `ratatui` TUI (device-flow auth), the provider sync engine
+(bidirectional Forgejo/GitHub issues / comments / PR mirroring / milestone with
+per-project primary+mirror remotes), and notifications
 (assigned / @mention / cycle, with a `notified` SSE event, browser pop-ups, and
 best-effort `bread-emit` for a co-located breadd; see `modules/breadboard.lua`).
 
@@ -407,7 +408,16 @@ neither is valid.
 | `GET` | `/api/projects` | projects the user can read: `{ id, key, name, forgejo_repo, provider, owner_id, visibility, member_count, next_number, archived }` |
 | `POST` | `/api/projects` | `{ key, name, forgejo_repo?, provider?, visibility? }`; `key` = uppercase letters/digits; `visibility` defaults to `private`; creator becomes owner; `forgejo_repo` accepts `owner/name`, `github:owner/name` or `forgejo:owner/name` (each segment ASCII letters/digits/`.`/`_`/`-`, never `.` or `..`); `201` |
 | `GET` | `/api/projects/{id}` | one project (owner or member, or public) |
-| `PATCH` | `/api/projects/{id}` | `{ name?, archived?, visibility?, provider?, forgejo_repo? }` (`forgejo_repo: null` detaches; a `github:`/`forgejo:` prefix sets the provider). Owner only |
+| `PATCH` | `/api/projects/{id}` | `{ name?, archived?, visibility?, provider?, forgejo_repo?, mirror_comments?, mirror_labels? }` (`forgejo_repo: null` detaches; a `github:`/`forgejo:` prefix sets the provider). Owner only |
+| `GET` | `/api/projects/{id}/remotes` | the project's remotes (BB-366): `{ id, project_id, provider, repo, role (primary\|mirror), base_branch?, enabled }[]`. Read access required |
+| `POST` | `/api/projects/{id}/remotes` | `{ provider, repo, role?, base_branch? }`: attach a remote (`role` defaults to primary when the project has none, else mirror; an explicit primary for the other provider is `409` - use flip). Enables sync and kicks a reconcile. Editor access. `201` |
+| `PATCH` | `/api/projects/{id}/remotes/{remote_id}` | `{ role?, base_branch?, enabled? }`; `role: primary` flips (old primary demotes to mirror). Editor access |
+| `DELETE` | `/api/projects/{id}/remotes/{remote_id}` | detach a remote (disables its sync); `409` while it is the primary and other remotes remain. `204` |
+| `POST` | `/api/projects/{id}/flip-preview` | `{ to_provider }`: dry-run flip report `{ project_key, from_provider, to_provider, ready, entries[{ key, forgejo_ref?, github_ref?, state (linked\|current_only\|target_only\|unlinked), warnings[] }], warnings[] }`. Never writes |
+| `POST` | `/api/projects/{id}/flip` | `{ to_provider }`: switch the primary provider (target must be an attached enabled remote). Card keys unchanged; cards known on the target swap canonical/secondary refs with a `canonical_provider` audit row. Kicks a reconcile |
+| `POST` | `/api/projects/{id}/rollback` | `{ to_provider }`: flip back to the previous primary while the mirror is fresh; same mechanics and audit rows as flip |
+| `GET` | `/api/sync/health` | per-remote health for repos in projects the caller can read: `{ provider, repo, role, project_key?, enabled, last_event_at?, last_reconcile_at?, last_synced_at?, last_error?, head_sha? }[]` (compare primary/mirror `head_sha` for mirror lag) |
+| `GET` | `/api/issues/{key}/pr-ci` | read-only PR CI snapshot for the card (BB-366 §4): `{ issue_id, provider, pr_state, review_decision?, head_sha?, checks[{ name, status, conclusion?, url? }], updated_at }`; `404` when the card has no provider PR state |
 | `GET` | `/api/projects/{id}/shares` | owner plus explicit members: `[{ user_id, login, display_name, avatar_url, role }]`; owner role is `owner`, members are `editor` or `viewer` |
 | `POST` | `/api/projects/{id}/shares` | owner only: `{ login, role: "editor"\|"viewer" }`. The login may be on any linked provider; `201` |
 | `PATCH` | `/api/projects/{id}/shares/{user_id}` | owner only: `{ role }`; `204` |
@@ -513,7 +523,7 @@ issues. Markdown imports use the same issue-creation rule.
 | `POST` | `/api/automation/{key}/acquire` | claim one run slot for a trigger (external schedulers and enforcement points): `{ detail? }` answers `{ trigger_key, decision, run_id? }` where decision is `allowed`, `disabled` (nothing written, nothing fires), `cap_reached` or `cooldown` (refusal recorded). Any authenticated caller |
 | `POST` | `/api/automation/runs/{id}/finish` | close an acquired run: `{ success, detail? }` marks it `ran` or `failed`. Only a `started` row transitions; an unknown or already terminal run is `404` and keeps its recorded outcome. Any authenticated caller |
 | `GET` | `/api/agents/{name}/events` | per-agent activity timeline, newest first: `{ events[], has_more, next_before }`; each event is `{ id, agent_name, kind, issue_id?, issue_key?, pr_url?, pr_number?, room_id?, message_id?, summary, detail?, actor?, at }`. `kind` is `registered`, `claimed`, `released`, `state_change`, `paused`, `removed`, `pr_opened`, `pr_merged`, `ci_result`, `chat_sent` or `handoff`. Filter with a comma-separated `kind`, bound with RFC 3339 `since` / `until`, and page with `limit` (1-200, default 50) plus `before` from the previous page's `next_before`. Rows are written where the action happens and retained for 90 days; a kind whose action does not exist yet simply has no rows |
-| `GET` | `/api/repos` | synced repos visible to the user: `{ provider, repo, project_key, enabled, last_synced_at }` |
+| `GET` | `/api/repos` | synced repos visible to the user: `{ provider, repo, role, project_key, enabled, last_synced_at }` |
 | `POST` | `/api/repos` | `{ repo, key, name?, provider? }`: maps the repo to a project (created if absent), enables sync, kicks an initial import. `repo` accepts `owner/name`, `github:owner/name` or `forgejo:owner/name` (segments ASCII letters/digits/`.`/`_`/`-`, never `.` or `..`); the prefix wins over `provider`. `provider` is `forgejo` (default) or `github`; a GitHub repo must be covered by an App installation. `201` |
 | `DELETE` | `/api/repos/{owner}/{name}?provider=` | disables sync for the repo (keeps imported data). `204` |
 | `GET` | `/api/github/repos` | repositories visible to the signed-in user through linked GitHub App installations: `[{ full_name, private, installation }]` |
@@ -521,7 +531,7 @@ issues. Markdown imports use the same issue-creation rule.
 | `POST` | `/api/sync/reconcile` | run a reconcile pass now (background). Instance owner only (`403` for other authenticated users). `202 { "ok": true }` |
 | `POST` | `/api/import` | `{ project, markdown, dry_run?, repair? }`: headings → epics, checklist items → issues (`[x]` creates closed/done remotely too); returns created/skipped entries, `remote_would_create[]`, and `pending_writebacks[]` (`key`, `error`). Requires edit access to the target project (`403` for non-members and viewers). Ordinary imports mirror only cards created in that request. Set `repair: true` to retry existing unlinked matches; combine with `dry_run: true` to list local keys that would be created remotely without writing. Duplicate item titles in one outline and multiply-matched existing cards are rejected as ambiguous. |
 | `POST` | `/webhooks/forgejo` | inbound sync: **no session auth**; HMAC-SHA256 over the raw body in `X-Forgejo-Signature` (or `X-Gitea-Signature`), verified against `forgejo.webhook_secret`. Handles `issues`, `issue_comment` and `pull_request` events for enabled repos; always `200` once authenticated (reconcile is the safety net); `401` on a bad signature |
-| `POST` | `/webhooks/github` | GitHub App webhook: **no session auth**; HMAC-SHA256 in `X-Hub-Signature-256` (`sha256=` prefix), verified against `github.webhook_secret`. Handles `issues`, `issue_comment`, `pull_request` and `installation` events; unknown or disabled repos are `200` |
+| `POST` | `/webhooks/github` | GitHub App webhook: **no session auth**; HMAC-SHA256 in `X-Hub-Signature-256` (`sha256=` prefix), verified against `github.webhook_secret`. Handles `issues`, `issue_comment`, `pull_request`, `pull_request_review`, `workflow_run`, `check_run` and `installation` events; deduped by `X-GitHub-Delivery` (BB-366 §3); unknown or disabled repos are `200` |
 
 **Usage stats**: input is the SQLite database OpenCode writes on the machine
 running an agent (`session_v2` plus per-message rows in `session_message`). The
@@ -930,7 +940,7 @@ after reconnecting to recover missed changes.
 | `chat.message` | `bread.board.chat.message` | `room_id`, `id` |
 | `cycle.started` | `bread.board.cycle.started` | `id`, `name`, `issues` |
 | `cycle.ended` | `bread.board.cycle.ended` | `id`, `name` |
-| `sync.drift` | `bread.board.sync.drift` | `issue_id`, `key`, `field`, `breadboard_value`, `forgejo_value`, `winner` (`breadboard`/`forgejo`), `at` |
+| `sync.drift` | `bread.board.sync.drift` | `issue_id`, `key`, `field`, `breadboard_value`, `forgejo_value` (the provider's value), `winner` (`breadboard`/`forgejo`/`github`), `provider` (`forgejo`/`github`), `at` |
 | `notified` | `bread.board.notified` | `user_id` (clients filter by their own id) |
 | `review.updated` | `bread.board.review.updated` | `id`, `issue_id`, `key`, `reviewer`, `state`, `escalated` |
 | `approval.updated` | `bread.board.approval.updated` | `id`, `status` (refetch the inbox, counts and open ask) |
@@ -1116,7 +1126,7 @@ of issues and PRs to detect remote deletions (see **Deletions**).
 | breadboard | Forgejo | direction |
 | --- | --- | --- |
 | `title`, `body` | issue title / body | both |
-| `status` | open (`backlog`–`review`) ↔ closed (`done`); a fine-grained open status is preserved, reopen → `todo` | both |
+| `status` | open (`backlog`–`review`) ↔ closed (`done`); a fine-grained open status is preserved, reopen → `todo`. **GitHub exception (BB-366): provider state never moves card status** (see **Multi-remote projects**); first import of an already-closed object still lands `done` | both (Forgejo moves, GitHub does not) |
 | `assignee_id` | first assignee, mapped by `forgejo_id` (unknown users are imported) | both |
 | `labels` | labels (created on Forgejo if missing) | both |
 | `epic`, `cycle`, `priority`, `estimate` | n/a | breadboard-only |
@@ -1215,10 +1225,70 @@ actually lives on. `installation` webhooks record or remove the installation so
 a repo cannot sync without a valid token. GitHub issues carry `provider =
 github` and resolve their installation from the repo owner.
 
-One instance maps a given `owner/name` once: the project and issue keys are
-still unique on the repo slug, so the same owner/name cannot be connected on
-Forgejo and GitHub at the same time. Connect the host that owns the canonical
-tracker for that repo.
+One instance maps a given `owner/name` once **per provider**: the same
+owner/name can now be attached on both hosts at once as a primary+mirror
+remote pair (see **Multi-remote projects** below), which is how a repo flips
+its canonical tracker from Forgejo to GitHub (or back) without losing its
+card keys. A second project still cannot claim the same `(provider, repo)`.
+
+### Multi-remote projects (BB-366)
+
+A project may carry one remote per provider (`project_remotes`): exactly one
+`primary` (system of record for new issues/PRs and the default write target)
+and optionally the other provider as a `mirror` (backup/visibility). Existing
+repo mappings were backfilled as primary remotes, and `projects.provider` /
+`forgejo_repo` remain the primary cache, so unflipped projects behave exactly
+as above while a flipped pilot runs GitHub-primary at the same time (mixed
+fleet):
+
+- **Refs:** a card stores its canonical ref (`forgejo_ref`, whose `provider`
+  matches the issue `provider`) plus a `secondary_ref` when the same
+  issue/PR is known on the mirror host. Both render when present; card keys
+  never change across a flip.
+- **Mirror dedupe:** events on a mirror-role remote never create cards and
+  never win fields. A mirror sighting of a known issue attaches the mirror
+  ref and writes a `mirror_ref` activity row (sources `forgejo_mirror` /
+  `github_mirror`); an unknown mirror sighting creates no phantom (the
+  primary reconcile is the safety net). Cross-provider matches resolve by
+  canonical ref, then secondary ref, then an exact-title match inside the
+  project for cards already linked on the other host. Mirror reconcile skips
+  comment backfill and vanished-issue deletion (absence on a mirror proves
+  nothing about the primary card).
+- **Status semantics:** card status stays breadboard-native workflow state.
+  Forgejo-primary keeps the open/closed <-> done/todo mirroring and the
+  merge cascade above. On a GitHub remote, provider open/close/merge events
+  never auto-move a card and never cascade status to closing targets (links
+  only): a merge is recorded in the PR card's activity (`pr_state` row,
+  source `github_webhook`/`github_reconcile`) and its CI snapshot, and the
+  card status is unchanged by the merge alone. First-import of an
+  already-closed remote object still lands `done` on both providers.
+- **PR visibility (read-only):** PR cards carry `pr_state`
+  (`open`/`closed`/`merged`), the latest `review_decision`
+  (`approved`/`changes_requested`/`commented`/`pending`), `head_sha`, and
+  check conclusions with run links, on the issue payload and at
+  `GET /api/issues/{key}/pr-ci`. `check_run`/`workflow_run` deliveries also
+  feed the BB-282 agent CI events; enforcement stays in provider branch
+  protection and breadboard never writes protection or Actions secrets.
+- **Comments/labels:** breadboard writes go to the primary. With
+  `mirror_comments` on (`PATCH /api/projects/{id}`), card comments also post
+  to the secondary remote; with `mirror_labels` on, label changes mirror too
+  (primary wins conflicts). Echo suppression keys on both provider comment
+  ids plus an identical-body check, so mirrored comments appear once.
+  External comments carry `source_provider` attribution.
+- **Flip tooling:** `flip-preview` reports the per-card ref mapping and
+  stale-ref / title-collision warnings without writing; `flip` promotes the
+  target remote, swaps canonical/secondary refs on cards known on the
+  target (with `canonical_provider` audit rows), and kicks a reconcile;
+  `rollback` flips back while the mirror is fresh. One App webhook secret
+  covers both hosts' GitHub deliveries (the App is the credential unit);
+  per-remote custody beyond that is the Forgejo secret as before.
+- **Observability:** GitHub reconcile uses a per-remote `ETag` cursor
+  (conditional `If-None-Match`; a deferred comment tie group never stores
+  the new ETag), deliveries dedupe by provider delivery id
+  (`X-GitHub-Delivery`, and `X-Forgejo-Delivery` when present), and
+  `GET /api/sync/health` shows last event/reconcile times, `last_error`,
+  and per-remote `head_sha` (mirror lag = primary head vs mirror head).
+  Reconcile failures are recorded there and logged, never silently stale.
 
 ## Sharing and visibility
 

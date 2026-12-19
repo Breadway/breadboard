@@ -1,0 +1,100 @@
+-- Multi-remote projects: primary + mirror remotes per project (BB-366).
+--
+-- Building on the single-provider model (projects.provider + forgejo_repo,
+-- issues.provider + forgejo_ref from 0036), a project gains explicit remotes
+-- with roles. The primary remote stays mirrored into projects.provider /
+-- forgejo_repo for compatibility; the other provider's remote (when
+-- attached) is a mirror whose events dedupe onto the primary card instead
+-- of creating new ones. Issues gain a secondary (mirror) ref alongside the
+-- canonical ref; comments gain a secondary external id plus source
+-- attribution for echo suppression; repo sync state gains per-remote
+-- health (ETag cursor, last error/event/reconcile, head SHA for mirror
+-- lag); webhook deliveries dedupe by provider delivery id; PR cards carry
+-- a read-only CI/review snapshot.
+
+-- Per-project mirror-write settings (both off by default).
+ALTER TABLE projects ADD COLUMN mirror_comments INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE projects ADD COLUMN mirror_labels INTEGER NOT NULL DEFAULT 0;
+
+CREATE TABLE project_remotes (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id  INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    provider    TEXT    NOT NULL,              -- forgejo | github
+    repo        TEXT    NOT NULL,              -- owner/repo on that provider
+    role        TEXT    NOT NULL DEFAULT 'primary',  -- primary | mirror
+    base_branch TEXT,
+    enabled     INTEGER NOT NULL DEFAULT 1,
+    created_at  TEXT    NOT NULL,
+    updated_at  TEXT    NOT NULL,
+    UNIQUE (provider, repo)
+);
+
+CREATE INDEX idx_project_remotes_project ON project_remotes(project_id, role);
+
+-- Backfill: every existing repo mapping becomes its project's primary remote.
+INSERT INTO project_remotes (project_id, provider, repo, role, enabled, created_at, updated_at)
+SELECT id, provider, forgejo_repo, 'primary', 1,
+       strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+FROM projects
+WHERE forgejo_repo IS NOT NULL;
+
+-- Secondary (mirror) refs per card (BB-366 section 2). The canonical ref
+-- stays in forgejo_repo/forgejo_number/provider; NULL alt = only canonical.
+ALTER TABLE issues ADD COLUMN alt_provider TEXT;
+ALTER TABLE issues ADD COLUMN alt_repo TEXT;
+ALTER TABLE issues ADD COLUMN alt_number INTEGER;
+
+CREATE UNIQUE INDEX idx_issues_alt_ref ON issues(alt_provider, alt_repo, alt_number);
+
+-- Comment sync attribution + secondary id (BB-366 section 5).
+ALTER TABLE comments ADD COLUMN secondary_external_id INTEGER;
+ALTER TABLE comments ADD COLUMN source_provider TEXT;
+ALTER TABLE comments ADD COLUMN external_url TEXT;
+
+CREATE UNIQUE INDEX idx_comments_secondary_external ON comments(issue_id, secondary_external_id);
+
+-- Per-remote sync health + conditional-reconcile cursor (sections 3/10).
+ALTER TABLE repo_sync_state ADD COLUMN etag TEXT;
+ALTER TABLE repo_sync_state ADD COLUMN last_error TEXT;
+ALTER TABLE repo_sync_state ADD COLUMN last_event_at TEXT;
+ALTER TABLE repo_sync_state ADD COLUMN last_reconcile_at TEXT;
+ALTER TABLE repo_sync_state ADD COLUMN head_sha TEXT;
+
+-- Webhook delivery idempotency (section 3): one row per provider delivery.
+CREATE TABLE webhook_deliveries (
+    provider     TEXT NOT NULL,
+    delivery_id  TEXT NOT NULL,
+    received_at  TEXT NOT NULL,
+    PRIMARY KEY (provider, delivery_id)
+);
+
+-- sync_log.source enum guard (0045) predates GitHub/multi-remote sources;
+-- widen the whitelist (applied migrations are checksum-locked, so this
+-- replaces the triggers instead of editing 0045).
+DROP TRIGGER sync_log_enum_insert;
+DROP TRIGGER sync_log_enum_update;
+
+CREATE TRIGGER sync_log_enum_insert BEFORE INSERT ON sync_log
+WHEN NEW.source NOT IN ('breadboard', 'forgejo_webhook', 'forgejo_reconcile', 'github_webhook', 'github_reconcile', 'forgejo_mirror', 'github_mirror')
+BEGIN
+    SELECT RAISE(ABORT, 'invalid enum value in sync_log');
+END;
+
+CREATE TRIGGER sync_log_enum_update BEFORE UPDATE OF source ON sync_log
+WHEN NEW.source NOT IN ('breadboard', 'forgejo_webhook', 'forgejo_reconcile', 'github_webhook', 'github_reconcile', 'forgejo_mirror', 'github_mirror')
+BEGIN
+    SELECT RAISE(ABORT, 'invalid enum value in sync_log');
+END;
+
+-- Read-only PR CI/review snapshot on cards (section 4).
+CREATE TABLE pr_ci_state (
+    issue_id        INTEGER PRIMARY KEY REFERENCES issues(id) ON DELETE CASCADE,
+    provider        TEXT    NOT NULL,
+    pr_state        TEXT    NOT NULL,   -- open | closed | merged
+    review_decision TEXT,               -- approved | changes_requested | commented | pending
+    head_sha        TEXT,
+    checks_json     TEXT    NOT NULL DEFAULT '[]',
+    updated_at      TEXT    NOT NULL
+);
+
+CREATE INDEX idx_pr_ci_head ON pr_ci_state(head_sha);

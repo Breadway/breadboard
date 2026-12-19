@@ -106,6 +106,27 @@
           <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 6.5A5 5 0 0 1 12.2 4.5M13 9.5A5 5 0 0 1 3.8 11.5M12.5 2v2.8H9.7M3.5 14v-2.8h2.8" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" /></svg>
         </span>
       {/if}
+      {#if issue.provider === "github" ? issue.forgejo_ref : issue.secondary_ref}
+        {@const ghRef = issue.provider === "github" ? issue.forgejo_ref : issue.secondary_ref}
+        <a
+          class="sync gh"
+          href="https://github.com/{ghRef!.repo}/{issue.type === 'pr' ? 'pull' : 'issues'}/{ghRef!.number}"
+          target="_blank"
+          rel="noreferrer"
+          title="GitHub ({issue.provider === 'github' ? 'primary' : 'mirror'}): {ghRef!.repo}#{ghRef!.number}{issue.pr_state ? ` - ${issue.pr_state}` : ''}{issue.head_sha ? ` @ ${issue.head_sha.slice(0, 7)}` : ''}"
+          onclick={(e) => e.stopPropagation()}
+        >
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 5.3v5.4M12 10.7V6.5a2 2 0 0 0-2-2H7.5m1.5-2-2 2 2 2" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" /></svg>
+          {#if issue.checks && issue.checks.length}
+            <i
+              class="ci-dot"
+              class:fail={issue.checks.some((c) => c.conclusion === 'failure')}
+              class:ok={issue.checks.every((c) => c.conclusion === 'success')}
+              title="Checks: {issue.checks.map((c) => `${c.name}: ${c.conclusion ?? c.status}`).join(', ')}"
+            ></i>
+          {/if}
+        </a>
+      {/if}
       <Avatar userId={issue.assignee_id} size={20} />
     </div>
   {/if}
@@ -322,4 +343,19 @@
     width: 12px;
     height: 12px;
   }
+  .sync.gh {
+    position: relative;
+    text-decoration: none;
+  }
+  .ci-dot {
+    position: absolute;
+    top: 1px;
+    right: 1px;
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--ink-3);
+  }
+  .ci-dot.ok { background: #3ba55d; }
+  .ci-dot.fail { background: #d64545; }
 </style>
