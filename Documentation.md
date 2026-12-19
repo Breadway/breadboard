@@ -939,9 +939,11 @@ all of them. Messages are capped at 2000 characters and append-only, except
 for soft deletion and room compaction (below). New messages fan out on SSE as
 `chat.message` so open clients update live.
 
-Push: DMs always push, and **@pings always push** (a ping is `@crumb-baron` or
-`@Crumb Baron` slugged to match the agent, or `@login` for a human). In a
-shared room, `@everyone` pings every human regardless of subscription, and
+Push: DMs always push, and in shared rooms **@pings always push** (a ping is
+`@crumb-baron` or `@Crumb Baron` slugged to match the agent, or `@login` for a
+human). Mention fan-out does not run for DMs: every DM member already gets the
+DM push, and mentioning an agent or human outside the DM never pushes the DM
+content to them. In a shared room, `@everyone` pings every human regardless of subscription, and
 every agent whose session heartbeat is inside `chat.everyone_active_minutes`
 (default 15, `0` pings every known agent) or that is pinned. An idle agent is
 not pinged, but it still reads the message from history when it wakes, so

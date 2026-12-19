@@ -6921,32 +6921,37 @@ pub async fn create_chat_pushes(
         }
     }
 
-    for token in mentions(&message.body) {
-        let agents: Vec<(i64, String)> = sqlx::query_as(
-            "SELECT DISTINCT user_id, lower(agent_name) FROM (
-                SELECT user_id, agent_name FROM agent_profiles
-                 WHERE replace(lower(agent_name), ' ', '-') = ?1
-                UNION
-                SELECT claimed_by AS user_id, lower(agent_name) AS agent_name FROM agent_claims
-                 WHERE replace(lower(agent_name), ' ', '-') = ?1
-                UNION
-                SELECT user_id, agent_name FROM agent_sessions
-                 WHERE user_id IS NOT NULL AND replace(lower(agent_name), ' ', '-') = ?1
-             )",
-        )
-        .bind(&token)
-        .fetch_all(db)
-        .await?;
-        for (user_id, agent_name) in agents {
-            let member = agent_member(&agent_name);
-            if member != author_member {
-                add_recipient(&mut want, member, user_id, ChatPushKind::Ping);
+    // Direct mentions only fan out in shared rooms. In a DM every member is
+    // already pushed with the message, and a mention must never leak DM
+    // content to a non-member.
+    if room.kind != ChatRoomKind::Dm {
+        for token in mentions(&message.body) {
+            let agents: Vec<(i64, String)> = sqlx::query_as(
+                "SELECT DISTINCT user_id, lower(agent_name) FROM (
+                    SELECT user_id, agent_name FROM agent_profiles
+                     WHERE replace(lower(agent_name), ' ', '-') = ?1
+                    UNION
+                    SELECT claimed_by AS user_id, lower(agent_name) AS agent_name FROM agent_claims
+                     WHERE replace(lower(agent_name), ' ', '-') = ?1
+                    UNION
+                    SELECT user_id, agent_name FROM agent_sessions
+                     WHERE user_id IS NOT NULL AND replace(lower(agent_name), ' ', '-') = ?1
+                 )",
+            )
+            .bind(&token)
+            .fetch_all(db)
+            .await?;
+            for (user_id, agent_name) in agents {
+                let member = agent_member(&agent_name);
+                if member != author_member {
+                    add_recipient(&mut want, member, user_id, ChatPushKind::Ping);
+                }
             }
-        }
-        if let Some(user_id) = find_user_by_login(db, &token).await? {
-            let member = human_member(&token);
-            if member != author_member {
-                add_recipient(&mut want, member, user_id, ChatPushKind::Ping);
+            if let Some(user_id) = find_user_by_login(db, &token).await? {
+                let member = human_member(&token);
+                if member != author_member {
+                    add_recipient(&mut want, member, user_id, ChatPushKind::Ping);
+                }
             }
         }
     }
