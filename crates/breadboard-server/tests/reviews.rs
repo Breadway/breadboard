@@ -235,7 +235,8 @@ async fn add_user_with_token(app: &tu::TestApp, forgejo_id: i64, login: &str, to
     .await
     .unwrap();
     sqlx::query(
-        "INSERT INTO api_tokens (user_id, name, token_hash, created_at) VALUES (?1, 'test', ?2, ?3)",
+        "INSERT INTO api_tokens (user_id, name, token_hash, created_at, principal_kind)
+         VALUES (?1, 'test', ?2, ?3, 'human')",
     )
     .bind(id)
     .bind(sha256_hex(token))
@@ -350,6 +351,29 @@ async fn agent_reviewers_use_the_same_records_and_chat_push_path() {
         .await
         .unwrap();
     assert_eq!(wrong.status(), 403);
+
+    // A human who does not own the agent cannot record its outcome merely by
+    // presenting that agent's reviewer name.
+    for presented in ["Zesty Rye", "zesty-rye"] {
+        let forged = c
+            .patch(format!("{base}/api/reviews/{id}"))
+            .header("authorization", bystander_auth)
+            .json(&json!({ "state": "approved", "agent_name": presented }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(forged.status(), 403, "forged name {presented}");
+    }
+    let after_forged: Vec<Value> = c
+        .get(format!("{base}/api/issues/{key}/reviews"))
+        .header("authorization", &auth)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(after_forged[0]["state"], "requested");
 
     // The named agent, written hyphenated, can approve.
     let ok: Value = c
