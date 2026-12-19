@@ -1691,7 +1691,13 @@ pub async fn compact_chat_room(
     let summary = crate::summary::summarize(&app.config.summary, &room, &messages)
         .await
         .map_err(|e| crate::error::AppError::Upstream(e.to_string()))?;
-    let message = store::compact_chat_room(&app.db, room.id, &summary).await?;
+    let message = store::compact_chat_room(
+        &app.db,
+        room.id,
+        &summary.text,
+        &summary.included_message_ids,
+    )
+    .await?;
     app.bus.publish(BoardEvent::ChatMessage {
         room_id: room.id,
         id: message.id,
