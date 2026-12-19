@@ -1084,8 +1084,14 @@ async fn agent_summary(
 
     let now = Utc::now();
     let month_from = bucket_start(now - chrono::Duration::days(30));
-    let allowance_rows =
-        allowance_buckets(db, UsageScope::Agent(&name), billing, &month_from).await?;
+    let allowance_from = allowance_range_start(window.from.as_deref(), &month_from);
+    let allowance_rows = allowance_buckets(
+        db,
+        UsageScope::Agent(&name),
+        billing,
+        allowance_from.as_deref(),
+    )
+    .await?;
     let rollup = rollup_allowance(allowance_rows, billing, window, now, &month_from);
 
     let totals = totals_from_rows(
@@ -1230,8 +1236,14 @@ async fn issue_summary(
 
     let now = Utc::now();
     let month_from = bucket_start(now - chrono::Duration::days(30));
-    let allowance_rows =
-        allowance_buckets(db, UsageScope::Issue(key), billing, &month_from).await?;
+    let allowance_from = allowance_range_start(window.from.as_deref(), &month_from);
+    let allowance_rows = allowance_buckets(
+        db,
+        UsageScope::Issue(key),
+        billing,
+        allowance_from.as_deref(),
+    )
+    .await?;
     let rollup = rollup_allowance(allowance_rows, billing, window, now, &month_from);
 
     let totals = totals_from_rows(
@@ -1285,6 +1297,18 @@ enum UsageScope<'a> {
     Issue(&'a str),
 }
 
+/// Fetch allowance rows from the earlier of the selected window start and the
+/// rolling monthly window, so a range longer than 30 days keeps its full
+/// allowance total while the monthly window still reads from its own start.
+/// `None` (range all) fetches the full history.
+fn allowance_range_start(window_from: Option<&str>, month_from: &str) -> Option<String> {
+    match window_from {
+        Some(from) if from < month_from => Some(from.to_string()),
+        Some(_) => Some(month_from.to_string()),
+        None => None,
+    }
+}
+
 /// Providers configured with allowance billing, lowercased for a SQL `IN`.
 fn allowance_provider_keys(billing: &UsageConfig) -> Vec<String> {
     let mut keys: Vec<String> = billing
@@ -1298,14 +1322,14 @@ fn allowance_provider_keys(billing: &UsageConfig) -> Vec<String> {
     keys
 }
 
-/// Allowance-provider buckets since the start of the rolling monthly cycle.
-/// Billing is computed in Rust so a config change re-interprets history with no
-/// re-import.
+/// Allowance-provider buckets since the requested lower bound (the earlier of
+/// the selected range start and the rolling monthly cycle). Billing is
+/// computed in Rust so a config change re-interprets history with no re-import.
 async fn allowance_buckets(
     db: &sqlx::SqlitePool,
     scope: UsageScope<'_>,
     billing: &UsageConfig,
-    month_from: &str,
+    from: Option<&str>,
 ) -> AppResult<Vec<AllowanceBucketRow>> {
     let providers = allowance_provider_keys(billing);
     if providers.is_empty() {
@@ -1326,7 +1350,7 @@ async fn allowance_buckets(
                 "SELECT {RESOLVED_AGENT_SQL} AS agent_name, u.provider, u.model, u.day, {sums}
                    FROM usage_sessions u
                   WHERE lower({RESOLVED_AGENT_SQL}) = lower(?1)
-                    AND u.day >= ?2
+                    AND u.day >= COALESCE(?2, '')
                     AND lower(u.provider) IN ({list})
                   GROUP BY {RESOLVED_AGENT_SQL}, u.provider, u.model, u.day"
             ),
@@ -1339,7 +1363,7 @@ async fn allowance_buckets(
                    JOIN usage_issue_links c ON c.session_id = u.session_id
                    JOIN issues i ON i.id = c.issue_id
                   WHERE i.key = ?1
-                    AND u.day >= ?2
+                    AND u.day >= COALESCE(?2, '')
                     AND lower(u.provider) IN ({list})
                   GROUP BY {RESOLVED_AGENT_SQL}, u.provider, u.model, u.day"
             ),
@@ -1348,7 +1372,7 @@ async fn allowance_buckets(
     };
     let mut query = sqlx::query_as::<_, AllowanceBucketRow>(&sql)
         .bind(subject)
-        .bind(month_from);
+        .bind(from);
     for provider in &providers {
         query = query.bind(provider);
     }
@@ -1420,8 +1444,8 @@ fn rollup_allowance(
             model: row.model.clone(),
             ..AllowanceModelAcc::default()
         });
-        acc.range_tokens += tokens.total();
         if in_range {
+            acc.range_tokens += tokens.total();
             acc.range_usd += charge.usd;
             acc.range_unrated += charge.unrated_tokens;
         }
@@ -1431,7 +1455,9 @@ fn rollup_allowance(
         if row.day >= week_from {
             acc.week_usd += charge.usd;
         }
-        acc.month_usd += charge.usd;
+        if row.day.as_str() >= month_from {
+            acc.month_usd += charge.usd;
+        }
 
         if in_range {
             let agent = by_agent.entry(row.agent_name.clone()).or_default();
