@@ -24,13 +24,21 @@ use crate::error::{AppError, AppResult};
 use crate::names;
 
 fn now_rfc3339() -> String {
-    Utc::now().to_rfc3339()
+    crate::timestamps::now()
 }
 
 fn parse_ts(s: &str) -> DateTime<Utc> {
-    DateTime::parse_from_rfc3339(s)
-        .map(|dt| dt.with_timezone(&Utc))
-        .unwrap_or_else(|_| Utc::now())
+    match DateTime::parse_from_rfc3339(s) {
+        Ok(dt) => dt.with_timezone(&Utc),
+        Err(error) => {
+            tracing::warn!(
+                value = %s,
+                %error,
+                "store: invalid RFC3339 timestamp; using now"
+            );
+            Utc::now()
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1046,6 +1054,23 @@ pub const SYNCED_FIELDS: &[&str] = &[
     "milestone",
 ];
 
+/// Audited values longer than this keep a bounded preview plus the full
+/// value's SHA-256 and character count instead of duplicating whole documents.
+const SYNC_LOG_VALUE_CHARS: usize = 1000;
+
+fn sync_log_value(value: Option<&str>) -> Option<String> {
+    let value = value?;
+    let chars = value.chars().count();
+    if chars <= SYNC_LOG_VALUE_CHARS {
+        return Some(value.to_string());
+    }
+    let preview: String = value.chars().take(SYNC_LOG_VALUE_CHARS).collect();
+    Some(format!(
+        "{preview}... [truncated: {chars} chars, sha256:{}]",
+        crate::auth::sha256_hex(value)
+    ))
+}
+
 async fn hydrate(db: &SqlitePool, r: IssueRow) -> AppResult<Issue> {
     let labels: Vec<String> =
         sqlx::query_scalar("SELECT label FROM issue_labels WHERE issue_id = ?1 ORDER BY label")
@@ -1774,8 +1799,8 @@ pub async fn update_issue(
             )
             .bind(before.id)
             .bind(field)
-            .bind(old)
-            .bind(new)
+            .bind(sync_log_value(old.as_deref()))
+            .bind(sync_log_value(new.as_deref()))
             .bind(source.as_str())
             .bind(actor_id)
             .bind(&ts)
@@ -1817,11 +1842,14 @@ pub async fn move_issue_project(
     let old_ref = before.forgejo_ref.clone();
 
     let mut tx = crate::db::begin_write(db).await?;
-    let n: i64 = new_project.next_number;
-    sqlx::query("UPDATE projects SET next_number = next_number + 1 WHERE id = ?1")
-        .bind(new_project.id)
-        .execute(&mut *tx)
-        .await?;
+    let n: i64 = sqlx::query_scalar(
+        "UPDATE projects SET next_number = next_number + 1 WHERE id = ?1 RETURNING next_number",
+    )
+    .bind(new_project.id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .map(|next: i64| next - 1)
+    .ok_or(AppError::NotFound)?;
     let new_key = format!("{}-{}", new_project.key, n);
     let ts = now_rfc3339();
 
@@ -2043,11 +2071,14 @@ pub async fn import_issue(
     } else {
         None
     };
-    let n: i64 = project.next_number;
-    sqlx::query("UPDATE projects SET next_number = next_number + 1 WHERE id = ?1")
-        .bind(project.id)
-        .execute(&mut *tx)
-        .await?;
+    let n: i64 = sqlx::query_scalar(
+        "UPDATE projects SET next_number = next_number + 1 WHERE id = ?1 RETURNING next_number",
+    )
+    .bind(project.id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .map(|next: i64| next - 1)
+    .ok_or(AppError::NotFound)?;
     let key = format!("{}-{}", project.key, n);
 
     let row: IssueRow = sqlx::query_as(&format!(
@@ -2516,16 +2547,24 @@ pub async fn github_installation_for_repo(db: &SqlitePool, repo: &str) -> AppRes
     Ok(id)
 }
 
-pub async fn delete_issue(db: &SqlitePool, key: &str) -> AppResult<()> {
-    let affected = sqlx::query("DELETE FROM issues WHERE key = ?1")
+pub async fn delete_issue(db: &SqlitePool, key: &str) -> AppResult<Vec<String>> {
+    let mut tx = crate::db::begin_write(db).await?;
+    let issue_id: Option<i64> = sqlx::query_scalar("SELECT id FROM issues WHERE key = ?1")
         .bind(key)
-        .execute(db)
-        .await?
-        .rows_affected();
-    if affected == 0 {
-        return Err(AppError::NotFound);
-    }
-    Ok(())
+        .fetch_optional(&mut *tx)
+        .await?;
+    let issue_id = issue_id.ok_or(AppError::NotFound)?;
+    let paths: Vec<String> =
+        sqlx::query_scalar("SELECT path FROM issue_artifacts WHERE issue_id = ?1")
+            .bind(issue_id)
+            .fetch_all(&mut *tx)
+            .await?;
+    sqlx::query("DELETE FROM issues WHERE id = ?1")
+        .bind(issue_id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(paths)
 }
 
 pub async fn list_comments(db: &SqlitePool, issue_id: i64) -> AppResult<Vec<Comment>> {
@@ -2567,6 +2606,9 @@ pub async fn list_comments(db: &SqlitePool, issue_id: i64) -> AppResult<Vec<Comm
         .collect())
 }
 
+pub const DEFAULT_ACTIVITY_PAGE: u32 = 500;
+pub const MAX_ACTIVITY_PAGE: u32 = 2000;
+
 /// One `sync_log` entry with the actor's login resolved, oldest first.
 #[derive(serde::Serialize)]
 pub struct ActivityEntry {
@@ -2578,7 +2620,12 @@ pub struct ActivityEntry {
     pub at: chrono::DateTime<chrono::Utc>,
 }
 
-pub async fn issue_activity(db: &SqlitePool, issue_id: i64) -> AppResult<Vec<ActivityEntry>> {
+pub async fn issue_activity(
+    db: &SqlitePool,
+    issue_id: i64,
+    limit: u32,
+    offset: u32,
+) -> AppResult<Vec<ActivityEntry>> {
     #[derive(FromRow)]
     struct Row {
         field: String,
@@ -2596,9 +2643,12 @@ pub async fn issue_activity(db: &SqlitePool, issue_id: i64) -> AppResult<Vec<Act
          LEFT JOIN users u ON u.id = s.actor_id
          LEFT JOIN issues i ON i.id = s.issue_id
          LEFT JOIN users r ON r.id = i.reporter_id
-         WHERE s.issue_id = ?1 ORDER BY s.at, s.id",
+         WHERE s.issue_id = ?1 ORDER BY s.at, s.id
+         LIMIT ?2 OFFSET ?3",
     )
     .bind(issue_id)
+    .bind(i64::from(limit))
+    .bind(i64::from(offset))
     .fetch_all(db)
     .await?;
     Ok(rows
@@ -3734,6 +3784,16 @@ async fn update_claim_row(
     input: &crate::dto::ClaimUpdate,
     ts: &str,
 ) -> AppResult<AgentClaim> {
+    // Validate the optional roster message before the transaction opens so an
+    // over-length message cannot fail with 400 after the claim fields and
+    // heartbeat have already committed.
+    let normalized_message = match &input.message {
+        Some(message) => Some(
+            breadboard_core::dto::normalize_agent_message(message.as_deref().unwrap_or_default())
+                .map_err(AppError::BadRequest)?,
+        ),
+        None => None,
+    };
     // One transaction so a partial multi-column update can never leave a
     // half-applied claim behind, and the heartbeat is always refreshed with
     // the changes it accompanies.
@@ -3831,10 +3891,7 @@ async fn update_claim_row(
     // not persist, so it never re-arms its keepalive and the claim goes
     // stale for real. Retry transient contention, then warn and move on
     // (BB-122).
-    if let Some(message) = &input.message {
-        let normalized =
-            breadboard_core::dto::normalize_agent_message(message.as_deref().unwrap_or_default())
-                .map_err(AppError::BadRequest)?;
+    if let Some(normalized) = &normalized_message {
         if let Err(error) = crate::db::retry_transient(AppError::is_busy, || {
             set_agent_message(db, claimed_by, &agent_name, normalized.as_deref())
         })
@@ -4254,7 +4311,7 @@ async fn upsert_agent_session(
     // has stopped heartbeating past the live window. A false WHERE clause
     // leaves the row untouched and rows_affected() == 0, which callers turn
     // into a name-taken refusal.
-    let stale_before = (Utc::now() - chrono::Duration::seconds(AGENT_LIVE_SECS)).to_rfc3339();
+    let stale_before = crate::timestamps::format(Utc::now() - chrono::Duration::seconds(AGENT_LIVE_SECS));
     let result = sqlx::query(
         "INSERT INTO agent_sessions
             (agent_name, session_id, session_title, parent_session_id, parent_agent_name,
@@ -5000,7 +5057,7 @@ pub async fn pending_agent_launch(
     agent_name: &str,
     within_secs: i64,
 ) -> AppResult<Option<AgentLaunchRecord>> {
-    let since = (Utc::now() - chrono::Duration::seconds(within_secs)).to_rfc3339();
+    let since = crate::timestamps::format(Utc::now() - chrono::Duration::seconds(within_secs));
     let row: Option<AgentLaunchRow> = sqlx::query_as(
         "SELECT id, agent_name, machine, area, model, persistent, restart_policy, status,
                 session_id, error, requested_by_login, created_at, updated_at
@@ -6637,13 +6694,26 @@ pub async fn chat_room_by_name(db: &SqlitePool, name: &str) -> AppResult<Option<
     }
 }
 
-pub async fn delete_chat_room(db: &SqlitePool, id: i64) -> AppResult<bool> {
+pub async fn delete_chat_room(db: &SqlitePool, id: i64) -> AppResult<Option<Vec<String>>> {
+    let mut tx = crate::db::begin_write(db).await?;
+    let paths: Vec<String> = sqlx::query_scalar(
+        "SELECT cu.path FROM chat_uploads cu
+           JOIN chat_messages m ON m.id = cu.message_id
+          WHERE m.room_id = ?1",
+    )
+    .bind(id)
+    .fetch_all(&mut *tx)
+    .await?;
     let changed = sqlx::query("DELETE FROM chat_rooms WHERE id = ?1")
         .bind(id)
-        .execute(db)
+        .execute(&mut *tx)
         .await?
         .rows_affected();
-    Ok(changed > 0)
+    if changed == 0 {
+        return Ok(None);
+    }
+    tx.commit().await?;
+    Ok(Some(paths))
 }
 
 pub async fn create_chat_room(
@@ -6881,9 +6951,9 @@ pub async fn create_chat_pushes(
                 .fetch_all(db)
                 .await?
             } else {
-                let cutoff = (Utc::now()
-                    - chrono::Duration::minutes(everyone_active_minutes as i64))
-                .to_rfc3339();
+                let cutoff = crate::timestamps::format(
+                    Utc::now() - chrono::Duration::minutes(everyone_active_minutes as i64),
+                );
                 sqlx::query_as(
                     "SELECT DISTINCT user_id, agent_name FROM (
                         SELECT user_id, lower(agent_name) AS agent_name FROM agent_profiles
@@ -7532,8 +7602,13 @@ pub async fn get_chat_message(
     }
 }
 
-/// Soft-delete one message and drop any pushes that referenced it.
-pub async fn delete_chat_message(db: &SqlitePool, id: i64, deleted_by: &str) -> AppResult<bool> {
+/// Soft-delete one message, drop any pushes that referenced it and delete
+/// its attachment rows (returning their stored paths for file cleanup).
+pub async fn delete_chat_message(
+    db: &SqlitePool,
+    id: i64,
+    deleted_by: &str,
+) -> AppResult<Option<Vec<String>>> {
     let mut tx = crate::db::begin_write(db).await?;
     let changed = sqlx::query(
         "UPDATE chat_messages SET deleted_at = ?1, deleted_by = ?2
@@ -7546,21 +7621,32 @@ pub async fn delete_chat_message(db: &SqlitePool, id: i64, deleted_by: &str) -> 
     .await?
     .rows_affected();
     if changed == 0 {
-        return Ok(false);
+        return Ok(None);
     }
+    let paths: Vec<String> =
+        sqlx::query_scalar("SELECT path FROM chat_uploads WHERE message_id = ?1")
+            .bind(id)
+            .fetch_all(&mut *tx)
+            .await?;
+    sqlx::query("DELETE FROM chat_uploads WHERE message_id = ?1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("DELETE FROM chat_pushes WHERE message_id = ?1")
         .bind(id)
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
-    Ok(true)
+    Ok(Some(paths))
 }
 
-/// Insert a summary message and hide every visible message below it.
+/// Insert a summary message and hide only the visible messages that were
+/// actually included in its transcript.
 pub async fn compact_chat_room(
     db: &SqlitePool,
     room_id: i64,
     summary: &str,
+    included_ids: &[i64],
 ) -> AppResult<breadboard_core::ChatMessage> {
     let mut tx = crate::db::begin_write(db).await?;
     let now = now_rfc3339();
@@ -7576,16 +7662,21 @@ pub async fn compact_chat_room(
     .fetch_one(&mut *tx)
     .await?;
 
-    sqlx::query(
-        "UPDATE chat_messages SET compacted_at = ?1
-          WHERE room_id = ?2 AND id < ?3
-            AND deleted_at IS NULL AND compacted_at IS NULL",
-    )
-    .bind(&now)
-    .bind(room_id)
-    .bind(row.id)
-    .execute(&mut *tx)
-    .await?;
+    if !included_ids.is_empty() {
+        let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+            "UPDATE chat_messages SET compacted_at = ",
+        );
+        qb.push_bind(&now);
+        qb.push(" WHERE room_id = ").push_bind(room_id);
+        qb.push(" AND id < ").push_bind(row.id);
+        qb.push(" AND deleted_at IS NULL AND compacted_at IS NULL AND id IN (");
+        let mut sep = qb.separated(", ");
+        for id in included_ids {
+            sep.push_bind(*id);
+        }
+        qb.push(")");
+        qb.build().execute(&mut *tx).await?;
+    }
 
     sqlx::query(
         "DELETE FROM chat_pushes
@@ -7708,4 +7799,48 @@ pub async fn ensure_seed(db: &SqlitePool) -> anyhow::Result<()> {
         tracing::info!("no projects yet: create one with POST /api/projects before filing issues");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_ts;
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
+
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Capture {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn parse_ts_warns_on_corrupt_timestamp() {
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let writer_buf = buf.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || Capture(writer_buf.clone()))
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+        let before = chrono::Utc::now();
+        let parsed = tracing::subscriber::with_default(subscriber, || parse_ts("not-a-timestamp"));
+        let after = chrono::Utc::now();
+        assert!(parsed >= before && parsed <= after);
+        let logs = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+        assert!(
+            logs.contains("invalid RFC3339 timestamp"),
+            "expected a warning, got: {logs}"
+        );
+        assert!(
+            logs.contains("not-a-timestamp"),
+            "warning should name the bad value, got: {logs}"
+        );
+    }
 }

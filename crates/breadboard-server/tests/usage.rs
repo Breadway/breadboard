@@ -1507,6 +1507,106 @@ async fn model_share_uses_cost_for_metered_and_consumption_for_allowance_models(
     }
 }
 
+#[tokio::test]
+async fn allowance_range_extends_past_thirty_days() {
+    let app = tu::spawn_with_usage(|usage| {
+        usage.providers.insert(
+            "opencode-go".into(),
+            allowance_provider(
+                10.0,
+                &[("deepseek-v4.1-flash", 100.0, rates(1.0, 0.0, 0.0, 0.0))],
+            ),
+        );
+    })
+    .await;
+    let c = reqwest::Client::new();
+    let base = format!("http://{}", app.addr);
+    let auth = format!("Bearer {}", app.token);
+    let session = "ses_wide_allowance";
+
+    ensure_project(&c, &base, &auth).await;
+    let key = create_issue(&c, &base, &auth, "wide allowance range").await;
+    c.post(format!("{base}/api/agents/register"))
+        .header("authorization", &auth)
+        .json(&json!({ "agent_name": "wide window", "session_id": session }))
+        .send()
+        .await
+        .unwrap()
+        .assert_status_success();
+    c.post(format!("{base}/api/issues/{key}/claim"))
+        .header("authorization", &auth)
+        .json(&json!({ "agent_name": "wide window" }))
+        .send()
+        .await
+        .unwrap()
+        .assert_status_success();
+
+    let dir = tempfile::tempdir().unwrap();
+    let source_path = dir.path().join("opencode.db");
+    let source = fake_opencode_db(&source_path).await;
+    for (id, days_ago, tokens) in [
+        ("m_old", 45_i64, 1_000_000_i64),
+        ("m_month", 10, 2_000_000),
+        ("m_week", 1, 3_000_000),
+    ] {
+        insert_message_at(
+            &source,
+            id,
+            session,
+            "opencode-go",
+            "deepseek-v4.1-flash",
+            at_hour(days_ago, 12, 0),
+            0.0,
+            tokens,
+            0,
+            0,
+            0,
+            0,
+        )
+        .await;
+    }
+    source.close().await;
+    c.post(format!("{base}/api/usage/import"))
+        .header("authorization", &auth)
+        .json(&json!({ "path": source_path }))
+        .send()
+        .await
+        .unwrap()
+        .assert_status_success();
+
+    for range in ["90d", "all"] {
+        let agent: Value = c
+            .get(format!(
+                "{base}/api/usage/agents/wide%20window?range={range}"
+            ))
+            .header("authorization", &auth)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        approx(agent["allowance_usd"].as_f64().unwrap(), 6.0);
+        let allowance = &agent["allowances"][0];
+        approx(allowance["used_usd"].as_f64().unwrap(), 6.0);
+        let windows = allowance["windows"].as_array().unwrap();
+        approx(windows[0]["used_usd"].as_f64().unwrap(), 0.0);
+        approx(windows[1]["used_usd"].as_f64().unwrap(), 3.0);
+        approx(windows[2]["used_usd"].as_f64().unwrap(), 5.0);
+
+        let issue: Value = c
+            .get(format!("{base}/api/usage/issues/{key}?range={range}"))
+            .header("authorization", &auth)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        approx(issue["allowance_usd"].as_f64().unwrap(), 6.0);
+    }
+}
+
 fn approx(actual: f64, expected: f64) {
     assert!(
         (actual - expected).abs() < 1e-6,

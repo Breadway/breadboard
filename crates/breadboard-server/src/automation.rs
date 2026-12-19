@@ -37,7 +37,7 @@ use crate::{
 };
 
 fn now_rfc3339() -> String {
-    Utc::now().to_rfc3339()
+    crate::timestamps::now()
 }
 
 fn parse_ts(s: &str) -> DateTime<Utc> {
@@ -156,12 +156,13 @@ async fn row_for(db: &SqlitePool, key: &str) -> AppResult<SettingRow> {
 
 /// Runs acquired (started, ran or failed) since UTC midnight, for cap math.
 async fn runs_today(conn: &mut sqlx::SqliteConnection, key: &str) -> AppResult<i64> {
-    let day_start = Utc::now()
-        .date_naive()
-        .and_hms_opt(0, 0, 0)
-        .map(|d| d.and_utc())
-        .unwrap_or_else(Utc::now)
-        .to_rfc3339();
+    let day_start = crate::timestamps::format(
+        Utc::now()
+            .date_naive()
+            .and_hms_opt(0, 0, 0)
+            .map(|d| d.and_utc())
+            .unwrap_or_else(Utc::now),
+    );
     let n: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM automation_runs
           WHERE trigger_key = ?1 AND status IN ('started', 'ran', 'failed')
@@ -342,7 +343,7 @@ pub async fn try_acquire(
     // at the call sites is what closes slots promptly, this only cleans up
     // after a crash. Disabled triggers never reach here, so the disabled
     // path still writes nothing.
-    let stale_cutoff = (Utc::now() - chrono::Duration::days(1)).to_rfc3339();
+    let stale_cutoff = crate::timestamps::format(Utc::now() - chrono::Duration::days(1));
     let reaped = sqlx::query(
         "UPDATE automation_runs
             SET status = 'failed',
@@ -948,8 +949,9 @@ pub async fn run_sweep_tick(state: &AppState) -> anyhow::Result<SweepOutcome> {
 /// startup, so deploying or restarting the server schedules nothing by
 /// itself. Each tick goes through the acquire gate, so caps, cooldowns and
 /// the disabled default all apply exactly as for event-driven triggers.
-pub fn spawn_sweep_scheduler(state: AppState) {
+pub fn spawn_sweep_scheduler(state: AppState) -> tokio::task::JoinHandle<()> {
     let mins = state.config.automation.sweep_interval_mins;
+    let mut shutdown = state.shutdown.subscribe();
     tokio::spawn(async move {
         if mins == 0 {
             tracing::info!("nightly sweep scheduler disabled (automation.sweep_interval_mins = 0)");
@@ -957,7 +959,16 @@ pub fn spawn_sweep_scheduler(state: AppState) {
         }
         let period = std::time::Duration::from_secs(mins * 60);
         loop {
-            tokio::time::sleep(period).await;
+            if *shutdown.borrow() {
+                break;
+            }
+            tokio::select! {
+                _ = crate::shutdown::cancelled(&mut shutdown) => break,
+                _ = tokio::time::sleep(period) => {}
+            }
+            if *shutdown.borrow() {
+                break;
+            }
             match run_sweep_tick(&state).await {
                 Ok(outcome) => {
                     tracing::debug!(?outcome, "nightly sweep tick");
@@ -967,7 +978,7 @@ pub fn spawn_sweep_scheduler(state: AppState) {
                 }
             }
         }
-    });
+    })
 }
 
 /// Dispatch a CI failure card to the owning agent named in the ci_failure

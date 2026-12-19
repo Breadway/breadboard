@@ -125,21 +125,34 @@ const WAL_TRUNCATE_EVERY: u32 = 288;
 /// Run a passive checkpoint every 5 minutes and truncate plus `optimize` once
 /// a day. Sizes are logged so the behaviour is observable in production rather
 /// than assumed. A checkpoint is cheap when there is nothing to move.
-pub fn spawn_wal_maintenance(pool: Db, database_path: PathBuf) {
+pub fn spawn_wal_maintenance(
+    pool: Db,
+    database_path: PathBuf,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut tick =
             tokio::time::interval(std::time::Duration::from_secs(WAL_CHECKPOINT_SECS));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut passes: u32 = 0;
         loop {
-            tick.tick().await;
+            if *shutdown.borrow() {
+                break;
+            }
+            tokio::select! {
+                _ = crate::shutdown::cancelled(&mut shutdown) => break,
+                _ = tick.tick() => {}
+            }
+            if *shutdown.borrow() {
+                break;
+            }
             passes = passes.wrapping_add(1);
             let truncate = passes.is_multiple_of(WAL_TRUNCATE_EVERY);
             if let Err(error) = checkpoint(&pool, &database_path, truncate).await {
                 tracing::warn!(error = %error, "wal checkpoint failed");
             }
         }
-    });
+    })
 }
 
 /// Checkpoint the WAL now. `truncate` waits for readers (use at a quiet

@@ -627,12 +627,168 @@ fn default_opencode_db() -> Option<PathBuf> {
     dirs::data_dir().map(|d| d.join("opencode").join("opencode.db"))
 }
 
+/// Parse config text, warning about unknown keys while keeping the fail-soft
+/// contract that unknown keys do not stop startup.
+fn parse_config_text(text: &str) -> anyhow::Result<Config> {
+    let value: toml::Value = toml::from_str(text)?;
+    for key in unknown_config_keys(&value) {
+        tracing::warn!(key = %key, "unknown config key ignored");
+    }
+    Ok(value.try_into()?)
+}
+
+/// List dotted paths of keys not present in the Config schema. Provider and
+/// model maps accept arbitrary names, so their entries are not reported.
+fn unknown_config_keys(value: &toml::Value) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(table) = value.as_table() {
+        check_unknown_keys(table, "", &mut out);
+    }
+    out
+}
+
+fn check_unknown_keys(table: &toml::Table, path: &str, out: &mut Vec<String>) {
+    for (key, value) in table {
+        let full = if path.is_empty() {
+            key.clone()
+        } else {
+            format!("{path}.{key}")
+        };
+        if path == "usage.providers" || path == "usage.providers.*.models" {
+            let next = if path == "usage.providers" {
+                "usage.providers.*"
+            } else {
+                "usage.providers.*.models.*"
+            };
+            match value.as_table() {
+                Some(sub) => check_unknown_keys(sub, next, out),
+                None => out.push(full),
+            }
+            continue;
+        }
+        let child = match (path, key.as_str()) {
+            ("", "listen" | "public_url" | "database_path" | "upload_dir" | "web_dir") => None,
+            (
+                "",
+                "forgejo" | "github" | "notifications" | "summary" | "usage" | "claims"
+                | "agents" | "chat" | "approvals" | "launch" | "automation",
+            ) => Some(key.as_str()),
+            (
+                "forgejo",
+                "base_url" | "oauth_client_id" | "oauth_client_secret" | "webhook_secret"
+                | "api_token" | "reconcile_interval_mins" | "repos",
+            ) => None,
+            (
+                "github",
+                "app_id" | "client_id" | "client_secret" | "app_slug" | "private_key"
+                | "private_key_path" | "webhook_secret" | "api_url" | "web_url",
+            ) => None,
+            ("notifications", "bread_events" | "breadbar" | "daily_digest" | "digest_hour") => {
+                None
+            }
+            ("summary", "url" | "model" | "token") => None,
+            (
+                "usage",
+                "opencode_db" | "import_interval_mins" | "spend_warn_usd" | "billing_mode",
+            ) => None,
+            ("usage", "providers") => Some("usage.providers"),
+            ("claims", "max_exclusive_per_agent" | "max_exclusive_per_orchestrator") => None,
+            (
+                "agents",
+                "maintenance_interval_mins" | "prune_after_hours"
+                | "ephemeral_prune_after_hours" | "subagent_prune_after_hours"
+                | "claim_reap_after_hours",
+            ) => None,
+            ("chat", "everyone_active_minutes") => None,
+            ("approvals", "operators") => None,
+            ("approvals", "notifications") => Some("approvals.notifications"),
+            ("approvals.notifications", "enabled" | "url" | "token" | "app") => None,
+            ("launch", "timeout_secs") => None,
+            ("launch", "machines") => Some("launch.machines"),
+            ("launch.machines.*", "name" | "url" | "secret_env") => None,
+            ("automation", "sweep_interval_mins" | "sweep_project") => None,
+            (
+                "usage.providers.*",
+                "mode" | "plan_price_usd" | "off_peak_start_utc" | "off_peak_end_utc",
+            ) => None,
+            ("usage.providers.*", "models") => Some("usage.providers.*.models"),
+            ("usage.providers.*.models.*", "allowance_usd") => None,
+            ("usage.providers.*.models.*", "rates") => Some("usage.providers.*.models.*.rates"),
+            ("usage.providers.*.models.*.rates", "off_peak") => {
+                Some("usage.providers.*.models.*.rates.off_peak")
+            }
+            (
+                "usage.providers.*.models.*.rates" | "usage.providers.*.models.*.rates.off_peak",
+                "input" | "output" | "cache_read" | "cache_write",
+            ) => None,
+            ("usage.providers.*.models.*.rates.off_peak", "off_peak") => {
+                Some("usage.providers.*.models.*.rates.off_peak")
+            }
+            _ => {
+                out.push(full);
+                continue;
+            }
+        };
+        match child {
+            None => {}
+            Some("launch.machines") => {
+                if let Some(items) = value.as_array() {
+                    for item in items {
+                        if let Some(sub) = item.as_table() {
+                            check_unknown_keys(sub, "launch.machines.*", out);
+                        }
+                    }
+                }
+            }
+            Some(next) => {
+                if let Some(sub) = value.as_table() {
+                    check_unknown_keys(sub, next, out);
+                }
+            }
+        }
+    }
+}
+
+fn parse_env_value<T: std::str::FromStr>(name: &str, raw: &str) -> Option<T> {
+    match raw.trim().parse::<T>() {
+        Ok(value) => Some(value),
+        Err(_) => {
+            tracing::warn!(
+                var = name,
+                value = %raw,
+                "invalid value for environment variable; keeping default"
+            );
+            None
+        }
+    }
+}
+
+fn env_parse<T: std::str::FromStr>(name: &str) -> Option<T> {
+    let raw = std::env::var(name).ok()?;
+    parse_env_value(name, &raw)
+}
+
+fn parse_bool_flag(name: &str, raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" => Some(true),
+        "0" | "false" | "no" => Some(false),
+        _ => {
+            tracing::warn!(
+                var = name,
+                value = %raw,
+                "invalid boolean for environment variable; keeping default"
+            );
+            None
+        }
+    }
+}
+
 impl Config {
     pub fn load() -> anyhow::Result<Self> {
         let mut cfg: Config = match config_path() {
             Some(path) if path.exists() => {
                 let text = std::fs::read_to_string(&path)?;
-                toml::from_str(&text)?
+                parse_config_text(&text)?
             }
             _ => Config::default(),
         };
@@ -680,10 +836,8 @@ impl Config {
         if let Ok(v) = std::env::var("BREADBOARD_FORGEJO_BASE_URL") {
             self.forgejo.base_url = v;
         }
-        if let Ok(v) = std::env::var("BREADBOARD_FORGEJO_RECONCILE_INTERVAL_MINS") {
-            if let Ok(n) = v.parse() {
-                self.forgejo.reconcile_interval_mins = n;
-            }
+        if let Some(n) = env_parse::<u64>("BREADBOARD_FORGEJO_RECONCILE_INTERVAL_MINS") {
+            self.forgejo.reconcile_interval_mins = n;
         }
         if let Ok(v) = std::env::var("BREADBOARD_GITHUB_APP_ID") {
             self.github.app_id = v;
@@ -713,12 +867,12 @@ impl Config {
             self.github.web_url = v;
         }
         if let Ok(v) = std::env::var("BREADBOARD_NOTIFICATIONS_DAILY_DIGEST") {
-            self.notifications.daily_digest = matches!(v.as_str(), "1" | "true" | "yes");
-        }
-        if let Ok(v) = std::env::var("BREADBOARD_NOTIFICATIONS_DIGEST_HOUR") {
-            if let Ok(n) = v.parse::<u8>() {
-                self.notifications.digest_hour = n.min(23);
+            if let Some(flag) = parse_bool_flag("BREADBOARD_NOTIFICATIONS_DAILY_DIGEST", &v) {
+                self.notifications.daily_digest = flag;
             }
+        }
+        if let Some(n) = env_parse::<u8>("BREADBOARD_NOTIFICATIONS_DIGEST_HOUR") {
+            self.notifications.digest_hour = n.min(23);
         }
         if let Ok(v) = std::env::var("BREADBOARD_USAGE_OPENCODE_DB") {
             self.usage.opencode_db = if v.trim().is_empty() {
@@ -727,28 +881,39 @@ impl Config {
                 Some(PathBuf::from(v))
             };
         }
-        if let Ok(v) = std::env::var("BREADBOARD_USAGE_IMPORT_INTERVAL_MINS") {
-            if let Ok(n) = v.parse::<u64>() {
-                self.usage.import_interval_mins = n.max(1);
-            }
+        if let Some(n) = env_parse::<u64>("BREADBOARD_USAGE_IMPORT_INTERVAL_MINS") {
+            self.usage.import_interval_mins = n.max(1);
         }
-        if let Ok(v) = std::env::var("BREADBOARD_USAGE_SPEND_WARN_USD") {
-            if let Ok(n) = v.parse::<f64>() {
-                if n.is_finite() && n >= 0.0 {
-                    self.usage.spend_warn_usd = n;
-                }
+        if let Some(n) = env_parse::<f64>("BREADBOARD_USAGE_SPEND_WARN_USD") {
+            if n.is_finite() && n >= 0.0 {
+                self.usage.spend_warn_usd = n;
+            } else {
+                tracing::warn!(
+                    var = "BREADBOARD_USAGE_SPEND_WARN_USD",
+                    value = %n,
+                    "invalid value for environment variable; keeping default"
+                );
             }
         }
         if let Ok(v) = std::env::var("BREADBOARD_USAGE_BILLING_MODE") {
-            if let Some(mode) = BillingMode::parse(&v) {
-                self.usage.billing_mode = mode;
+            match BillingMode::parse(&v) {
+                Some(mode) => self.usage.billing_mode = mode,
+                None => tracing::warn!(
+                    var = "BREADBOARD_USAGE_BILLING_MODE",
+                    value = %v,
+                    "invalid billing mode; keeping default"
+                ),
             }
         }
         if let Ok(v) = std::env::var("BREADBOARD_USAGE_PROVIDERS_TOML") {
             self.usage.merge_provider_toml(&v)?;
         }
         if let Ok(v) = std::env::var("BREADBOARD_APPROVALS_NOTIFICATIONS_ENABLED") {
-            self.approvals.notifications.enabled = matches!(v.as_str(), "1" | "true" | "yes");
+            if let Some(flag) =
+                parse_bool_flag("BREADBOARD_APPROVALS_NOTIFICATIONS_ENABLED", &v)
+            {
+                self.approvals.notifications.enabled = flag;
+            }
         }
         if let Ok(v) = std::env::var("BREADBOARD_APPROVALS_NOTIFICATIONS_URL") {
             self.approvals.notifications.url = v;
@@ -769,50 +934,32 @@ impl Config {
                 .map(str::to_string)
                 .collect();
         }
-        if let Ok(v) = std::env::var("BREADBOARD_CLAIMS_MAX_EXCLUSIVE_PER_AGENT") {
-            if let Ok(n) = v.parse::<i64>() {
-                self.claims.max_exclusive_per_agent = n.max(1);
-            }
+        if let Some(n) = env_parse::<i64>("BREADBOARD_CLAIMS_MAX_EXCLUSIVE_PER_AGENT") {
+            self.claims.max_exclusive_per_agent = n.max(1);
         }
-        if let Ok(v) = std::env::var("BREADBOARD_CLAIMS_MAX_EXCLUSIVE_PER_ORCHESTRATOR") {
-            if let Ok(n) = v.parse::<i64>() {
-                self.claims.max_exclusive_per_orchestrator = n.max(1);
-            }
+        if let Some(n) = env_parse::<i64>("BREADBOARD_CLAIMS_MAX_EXCLUSIVE_PER_ORCHESTRATOR") {
+            self.claims.max_exclusive_per_orchestrator = n.max(1);
         }
-        if let Ok(v) = std::env::var("BREADBOARD_AGENTS_MAINTENANCE_INTERVAL_MINS") {
-            if let Ok(n) = v.parse::<u64>() {
-                self.agents.maintenance_interval_mins = n;
-            }
+        if let Some(n) = env_parse::<u64>("BREADBOARD_AGENTS_MAINTENANCE_INTERVAL_MINS") {
+            self.agents.maintenance_interval_mins = n;
         }
-        if let Ok(v) = std::env::var("BREADBOARD_AGENTS_PRUNE_AFTER_HOURS") {
-            if let Ok(n) = v.parse::<u64>() {
-                self.agents.prune_after_hours = n;
-            }
+        if let Some(n) = env_parse::<u64>("BREADBOARD_AGENTS_PRUNE_AFTER_HOURS") {
+            self.agents.prune_after_hours = n;
         }
-        if let Ok(v) = std::env::var("BREADBOARD_AGENTS_EPHEMERAL_PRUNE_AFTER_HOURS") {
-            if let Ok(n) = v.parse::<u64>() {
-                self.agents.ephemeral_prune_after_hours = n;
-            }
+        if let Some(n) = env_parse::<u64>("BREADBOARD_AGENTS_EPHEMERAL_PRUNE_AFTER_HOURS") {
+            self.agents.ephemeral_prune_after_hours = n;
         }
-        if let Ok(v) = std::env::var("BREADBOARD_AGENTS_SUBAGENT_PRUNE_AFTER_HOURS") {
-            if let Ok(n) = v.parse::<u64>() {
-                self.agents.subagent_prune_after_hours = n;
-            }
+        if let Some(n) = env_parse::<u64>("BREADBOARD_AGENTS_SUBAGENT_PRUNE_AFTER_HOURS") {
+            self.agents.subagent_prune_after_hours = n;
         }
-        if let Ok(v) = std::env::var("BREADBOARD_CHAT_EVERYONE_ACTIVE_MINUTES") {
-            if let Ok(n) = v.parse::<u64>() {
-                self.chat.everyone_active_minutes = n;
-            }
+        if let Some(n) = env_parse::<u64>("BREADBOARD_CHAT_EVERYONE_ACTIVE_MINUTES") {
+            self.chat.everyone_active_minutes = n;
         }
-        if let Ok(v) = std::env::var("BREADBOARD_AGENTS_CLAIM_REAP_AFTER_HOURS") {
-            if let Ok(n) = v.parse::<u64>() {
-                self.agents.claim_reap_after_hours = n;
-            }
+        if let Some(n) = env_parse::<u64>("BREADBOARD_AGENTS_CLAIM_REAP_AFTER_HOURS") {
+            self.agents.claim_reap_after_hours = n;
         }
-        if let Ok(v) = std::env::var("BREADBOARD_AUTOMATION_SWEEP_INTERVAL_MINS") {
-            if let Ok(n) = v.parse::<u64>() {
-                self.automation.sweep_interval_mins = n;
-            }
+        if let Some(n) = env_parse::<u64>("BREADBOARD_AUTOMATION_SWEEP_INTERVAL_MINS") {
+            self.automation.sweep_interval_mins = n;
         }
         if let Ok(v) = std::env::var("BREADBOARD_AUTOMATION_SWEEP_PROJECT") {
             if !v.trim().is_empty() {
@@ -963,5 +1110,104 @@ output = 1.20
         );
         assert_eq!(BillingMode::parse(""), None);
         assert_eq!(BillingMode::parse("subscription"), None);
+    }
+
+    #[test]
+    fn unknown_config_keys_reports_top_level_nested_and_map_typos() {
+        let value: toml::Value = toml::from_str(
+            r#"
+lisen = "typo"
+[forgejo]
+base_url = "https://example.test"
+reconcil_interval_mins = 5
+[usage.providers.opencode-go]
+mode = "allowance"
+typo = 1
+[usage.providers.opencode-go.models."m"]
+allowance_usd = 1.0
+[usage.providers.opencode-go.models."m".rates]
+input = 1.0
+oops = 2.0
+[[launch.machines]]
+name = "runner"
+urll = "http://runner"
+"#,
+        )
+        .unwrap();
+        let keys = unknown_config_keys(&value);
+        assert_eq!(
+            keys,
+            vec![
+                "forgejo.reconcil_interval_mins",
+                "launch.machines.*.urll",
+                "lisen",
+                "usage.providers.*.models.*.rates.oops",
+                "usage.providers.*.typo",
+            ]
+        );
+    }
+
+    #[test]
+    fn unknown_config_key_warns_but_config_still_loads() {
+        use std::io::Write;
+        use std::sync::{Arc, Mutex};
+
+        struct Capture(Arc<Mutex<Vec<u8>>>);
+        impl Write for Capture {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let writer_buf = buf.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || Capture(writer_buf.clone()))
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+        let cfg = tracing::subscriber::with_default(subscriber, || {
+            parse_config_text("listen = \"127.0.0.1:1\"\nnot_a_key = 3\n").unwrap()
+        });
+        assert_eq!(cfg.listen, "127.0.0.1:1");
+        let logs = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+        assert!(logs.contains("unknown config key"), "{logs}");
+        assert!(logs.contains("not_a_key"), "{logs}");
+    }
+
+    #[test]
+    fn invalid_numeric_and_bool_env_values_warn_and_keep_defaults() {
+        use std::io::Write;
+        use std::sync::{Arc, Mutex};
+
+        struct Capture(Arc<Mutex<Vec<u8>>>);
+        impl Write for Capture {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let writer_buf = buf.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || Capture(writer_buf.clone()))
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            assert_eq!(parse_env_value::<u64>("TEST_NUM", "not-a-number"), None);
+            assert_eq!(parse_env_value::<u64>("TEST_NUM", "42"), Some(42));
+            assert_eq!(parse_bool_flag("TEST_BOOL", "ture"), None);
+            assert_eq!(parse_bool_flag("TEST_BOOL", "yes"), Some(true));
+        });
+        let logs = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+        assert!(logs.contains("TEST_NUM"), "{logs}");
+        assert!(logs.contains("TEST_BOOL"), "{logs}");
     }
 }

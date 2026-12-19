@@ -146,17 +146,17 @@ pub async fn prune_abandoned_agents(
     }
     let now = Utc::now();
     let ephemeral_cutoff = if ephemeral_prune_after_hours > 0 {
-        (now - chrono::Duration::hours(ephemeral_prune_after_hours as i64)).to_rfc3339()
+        crate::timestamps::format(now - chrono::Duration::hours(ephemeral_prune_after_hours as i64))
     } else {
         NEVER_CUTOFF.to_string()
     };
     let prune_cutoff = if prune_after_hours > 0 {
-        (now - chrono::Duration::hours(prune_after_hours as i64)).to_rfc3339()
+        crate::timestamps::format(now - chrono::Duration::hours(prune_after_hours as i64))
     } else {
         NEVER_CUTOFF.to_string()
     };
     let subagent_cutoff = if subagent_prune_after_hours > 0 {
-        (now - chrono::Duration::hours(subagent_prune_after_hours as i64)).to_rfc3339()
+        crate::timestamps::format(now - chrono::Duration::hours(subagent_prune_after_hours as i64))
     } else {
         NEVER_CUTOFF.to_string()
     };
@@ -327,7 +327,7 @@ pub async fn prune_abandoned_agents(
              VALUES (?1, NULL, ?2, ?3, 0, ?4)",
         )
         .bind(&candidate.agent_name)
-        .bind(now.to_rfc3339())
+        .bind(crate::timestamps::format(now))
         .bind(&reason)
         .bind(i64::from(profile_removed))
         .execute(&mut *tx)
@@ -408,8 +408,12 @@ pub fn maintenance_interval(mins: u64) -> Option<StdDuration> {
 /// Cheap: one indexed select and no writes when nothing qualifies. Setting the
 /// interval to `0` disables only the periodic runs; the startup pass still
 /// brings a restarted server back to a clean roster.
-pub fn spawn_pruner(state: AppState) {
+pub fn spawn_pruner(state: AppState) -> tokio::task::JoinHandle<()> {
+    let mut shutdown = state.shutdown.subscribe();
     tokio::spawn(async move {
+        if *shutdown.borrow() {
+            return;
+        }
         run_maintenance(&state, "startup").await;
         let Some(period) = maintenance_interval(state.config.agents.maintenance_interval_mins)
         else {
@@ -419,10 +423,19 @@ pub fn spawn_pruner(state: AppState) {
         let mut tick = tokio::time::interval(period);
         tick.tick().await; // the first tick is immediate; startup already ran
         loop {
-            tick.tick().await;
+            if *shutdown.borrow() {
+                break;
+            }
+            tokio::select! {
+                _ = crate::shutdown::cancelled(&mut shutdown) => break,
+                _ = tick.tick() => {}
+            }
+            if *shutdown.borrow() {
+                break;
+            }
             run_maintenance(&state, "periodic").await;
         }
-    });
+    })
 }
 
 /// One maintenance pass: reap stale claims, then prune the agents they were

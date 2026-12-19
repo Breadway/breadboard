@@ -81,8 +81,8 @@ pub async fn reap_stale_claims(
         return Ok(Vec::new());
     }
     let now = Utc::now();
-    let cutoff = (now - chrono::Duration::hours(reap_after_hours as i64)).to_rfc3339();
-    let live_cutoff = (now - chrono::Duration::seconds(live_secs.max(0))).to_rfc3339();
+    let cutoff = crate::timestamps::format(now - chrono::Duration::hours(reap_after_hours as i64));
+    let live_cutoff = crate::timestamps::format(now - chrono::Duration::seconds(live_secs.max(0)));
 
     let candidates: Vec<Candidate> = sqlx::query_as(
         "SELECT c.id, c.issue_id, i.key AS issue_key, c.agent_name, c.mode, c.state,
@@ -168,7 +168,7 @@ pub async fn reap_stale_claims(
         .bind(mode.as_str())
         .bind(&candidate.state)
         .bind(&reason)
-        .bind(now.to_rfc3339())
+        .bind(crate::timestamps::format(now))
         .execute(&mut *tx)
         .await?;
         if let Some(session) = candidate.session_id.as_deref() {
@@ -180,7 +180,7 @@ pub async fn reap_stale_claims(
             )
             .bind(candidate.issue_id)
             .bind(session)
-            .bind(now.to_rfc3339())
+            .bind(crate::timestamps::format(now))
             .bind(&candidate.state)
             .execute(&mut *tx)
             .await?;
