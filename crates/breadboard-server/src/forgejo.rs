@@ -12,6 +12,9 @@ pub struct Forgejo {
     http: reqwest::Client,
     base: String,
     token: String,
+    /// Upper bound on pages per list walk; tests can lower it to exercise the
+    /// loud pagination-cap error without generating hundreds of pages.
+    max_pages: u32,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -113,8 +116,9 @@ pub struct RemoteComment {
     pub updated_at: String,
 }
 
+/// Forgejo clamps `limit` to `max_response_items` (50 on the live instance).
 const ISSUE_PAGE_SIZE: usize = 50;
-const LABEL_PAGE_SIZE: usize = 100;
+const LABEL_PAGE_SIZE: usize = 50;
 const MAX_PAGES: u32 = 1000;
 
 impl Forgejo {
@@ -123,7 +127,15 @@ impl Forgejo {
             http,
             base: format!("{}/api/v1", cfg.base_url.trim_end_matches('/')),
             token: cfg.api_token.clone(),
+            max_pages: MAX_PAGES,
         }
+    }
+
+    /// Override the pagination page cap (mainly for tests exercising the
+    /// loud cap error path).
+    pub fn with_max_pages(mut self, max_pages: u32) -> Self {
+        self.max_pages = max_pages.max(1);
+        self
     }
 
     pub fn is_configured(&self) -> bool {
@@ -178,7 +190,7 @@ impl Forgejo {
     ) -> anyhow::Result<Vec<RemoteIssue>> {
         let base = Self::repo_base(owner, repo)?;
         let mut out = Vec::new();
-        for page in 1..=MAX_PAGES {
+        for page in 1..=self.max_pages {
             let mut url = format!("{base}/issues?state=all&limit={ISSUE_PAGE_SIZE}&page={page}");
             if let Some(s) = since {
                 url.push_str(&format!("&since={}", urlencoding::encode(s)));
@@ -191,7 +203,8 @@ impl Forgejo {
             }
         }
         Err(anyhow!(
-            "forgejo issue pagination exceeded {MAX_PAGES} pages for {owner}/{repo}"
+            "forgejo issue pagination exceeded {} pages for {owner}/{repo}",
+            self.max_pages
         ))
     }
 
@@ -213,7 +226,7 @@ impl Forgejo {
         marker: &str,
     ) -> anyhow::Result<Option<RemoteIssue>> {
         let base = Self::repo_base(owner, repo)?;
-        for page in 1..=MAX_PAGES {
+        for page in 1..=self.max_pages {
             let url = format!("{base}/issues?state=all&limit={ISSUE_PAGE_SIZE}&page={page}");
             let issues: Vec<RemoteIssue> = self.json(self.req(reqwest::Method::GET, &url)).await?;
             let complete = issues.len() < ISSUE_PAGE_SIZE;
@@ -225,7 +238,8 @@ impl Forgejo {
             }
         }
         Err(anyhow!(
-            "forgejo issue pagination exceeded {MAX_PAGES} pages searching for import marker in {owner}/{repo}"
+            "forgejo issue pagination exceeded {} pages searching for import marker in {owner}/{repo}",
+            self.max_pages
         ))
     }
 
@@ -237,7 +251,7 @@ impl Forgejo {
     ) -> anyhow::Result<Vec<RemoteComment>> {
         let base = Self::repo_base(owner, repo)?;
         let mut out = Vec::new();
-        for page in 1..=MAX_PAGES {
+        for page in 1..=self.max_pages {
             let url =
                 format!("{base}/issues/{number}/comments?limit={ISSUE_PAGE_SIZE}&page={page}");
             let batch: Vec<RemoteComment> = self.json(self.req(reqwest::Method::GET, &url)).await?;
@@ -248,7 +262,8 @@ impl Forgejo {
             }
         }
         Err(anyhow!(
-            "forgejo comment pagination exceeded {MAX_PAGES} pages for {owner}/{repo}#{number}"
+            "forgejo comment pagination exceeded {} pages for {owner}/{repo}#{number}",
+            self.max_pages
         ))
     }
 
@@ -296,7 +311,7 @@ impl Forgejo {
     ) -> anyhow::Result<()> {
         let base = Self::repo_base(owner, repo)?;
         let mut existing: Vec<RemoteLabel> = Vec::new();
-        for page in 1..=MAX_PAGES {
+        for page in 1..=self.max_pages {
             let url = format!("{base}/labels?limit={LABEL_PAGE_SIZE}&page={page}");
             let batch: Vec<RemoteLabel> = self.json(self.req(reqwest::Method::GET, &url)).await?;
             let n = batch.len();
@@ -304,9 +319,10 @@ impl Forgejo {
             if n < LABEL_PAGE_SIZE {
                 break;
             }
-            if page == MAX_PAGES {
+            if page == self.max_pages {
                 return Err(anyhow!(
-                    "forgejo label pagination exceeded {MAX_PAGES} pages for {owner}/{repo}"
+                    "forgejo label pagination exceeded {} pages for {owner}/{repo}",
+                    self.max_pages
                 ));
             }
         }

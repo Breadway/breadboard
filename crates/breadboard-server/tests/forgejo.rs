@@ -2,6 +2,7 @@
 //! through lists instead of silently truncating at a cap.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use axum::{
@@ -17,6 +18,7 @@ struct Fake {
     paths: Arc<Mutex<Vec<String>>>,
     label_posts: Arc<Mutex<Vec<Value>>>,
     put_labels: Arc<Mutex<Vec<Value>>>,
+    endless: Arc<AtomicBool>,
 }
 
 fn record(fake: &Fake, uri: &axum::http::Uri) {
@@ -29,6 +31,15 @@ fn record(fake: &Fake, uri: &axum::http::Uri) {
 
 fn page_of(q: &HashMap<String, String>) -> u32 {
     q.get("page").and_then(|p| p.parse().ok()).unwrap_or(1)
+}
+
+/// Forgejo clamps `limit` to max_response_items (50) and returns full pages
+/// until the list is exhausted.
+fn limit_of(q: &HashMap<String, String>) -> usize {
+    q.get("limit")
+        .and_then(|l| l.parse::<usize>().ok())
+        .unwrap_or(50)
+        .clamp(1, 50)
 }
 
 fn remote_issue(number: i64, body: &str) -> Value {
@@ -55,8 +66,13 @@ async fn list_issues(
 ) -> Json<Vec<Value>> {
     record(&fake, &uri);
     let page = page_of(&q);
-    if page == 1 {
-        Json((1..=50).map(|n| remote_issue(n, "plain body")).collect())
+    let limit = limit_of(&q);
+    if page == 1 || fake.endless.load(Ordering::SeqCst) {
+        Json(
+            (1..=limit as i64)
+                .map(|n| remote_issue(n, "plain body"))
+                .collect(),
+        )
     } else {
         Json(vec![remote_issue(51, "contains IMPORT-MARKER here")])
     }
@@ -70,9 +86,10 @@ async fn list_comments(
 ) -> Json<Vec<Value>> {
     record(&fake, &uri);
     let page = page_of(&q);
+    let limit = limit_of(&q);
     let mut out = Vec::new();
-    if page == 1 {
-        for id in 1..=50 {
+    if page == 1 || fake.endless.load(Ordering::SeqCst) {
+        for id in 1..=limit as i64 {
             out.push(json!({
                 "id": id,
                 "body": format!("comment {id}"),
@@ -101,9 +118,10 @@ async fn list_labels(
 ) -> Json<Vec<Value>> {
     record(&fake, &uri);
     let page = page_of(&q);
-    if page == 1 {
+    let limit = limit_of(&q);
+    if page == 1 || fake.endless.load(Ordering::SeqCst) {
         Json(
-            (1..=100)
+            (1..=limit as i64)
                 .map(|id| json!({ "id": id, "name": format!("label-{id}") }))
                 .collect(),
         )
@@ -248,4 +266,46 @@ async fn invalid_repo_refs_are_rejected_before_any_request() {
         breadboard_server::forgejo::split_repo("Owner_1/repo.name-2").unwrap(),
         ("Owner_1", "repo.name-2")
     );
+}
+
+#[tokio::test]
+async fn pagination_cap_returns_error_for_every_list() {
+    let (addr, fake) = server().await;
+    fake.endless.store(true, Ordering::SeqCst);
+    let fg = client(addr).with_max_pages(2);
+
+    let err = fg
+        .issues_since("Breadway", "bread", None)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("pagination exceeded 2 pages"), "{err}");
+
+    let err = fg
+        .find_import_issue("Breadway", "bread", "IMPORT-MARKER")
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("pagination exceeded 2 pages"), "{err}");
+
+    let err = fg
+        .issue_comments("Breadway", "bread", 7)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("pagination exceeded 2 pages"), "{err}");
+
+    let err = fg
+        .replace_labels("Breadway", "bread", 7, &["target".to_string()])
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("pagination exceeded 2 pages"), "{err}");
+
+    assert!(
+        fake.label_posts.lock().unwrap().is_empty(),
+        "the cap error must fire before any label creation"
+    );
+    let paths = fake.paths.lock().unwrap().clone();
+    assert_eq!(paths.len(), 8, "two pages per list walk: {paths:?}");
 }
