@@ -442,6 +442,44 @@ impl GitHubApp {
         Ok(out)
     }
 
+    /// Full issues-and-PRs snapshot (all states), paginated, for reconcile
+    /// deletion detection. Returns `(issues, complete)`; `complete` is false
+    /// when the page cap was hit and absence therefore proves nothing.
+    pub async fn issues_snapshot(
+        &self,
+        installation_id: i64,
+        owner: &str,
+        repo: &str,
+    ) -> anyhow::Result<(Vec<RemoteIssue>, bool)> {
+        const MAX_PAGES: u32 = 50;
+        let token = self.installation_token(installation_id).await?;
+        let mut out = Vec::new();
+        for page in 1..=MAX_PAGES {
+            let url = format!(
+                "{}?state=all&per_page=100&page={page}",
+                self.issue_url(owner, repo)
+            );
+            let batch: Vec<GhIssue> = self
+                .json(self.with_token(self.req(reqwest::Method::GET, url), &token))
+                .await?;
+            let n = batch.len();
+            for issue in batch {
+                let merged = if issue.pull_request.is_some() && issue.state == "closed" {
+                    self.pull_merged(installation_id, owner, repo, issue.number)
+                        .await
+                        .unwrap_or(false)
+                } else {
+                    false
+                };
+                out.push(self.map_issue(issue, merged));
+            }
+            if n < 100 {
+                return Ok((out, true));
+            }
+        }
+        Ok((out, false))
+    }
+
     async fn pull_merged(
         &self,
         installation_id: i64,
