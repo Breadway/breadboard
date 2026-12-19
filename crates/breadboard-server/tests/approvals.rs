@@ -1109,8 +1109,12 @@ async fn a_window_only_changes_decision_persists_an_actionable_note() {
     let event = revised["events"].as_array().unwrap().last().unwrap();
     assert_eq!(event["kind"], "changes");
     assert_eq!(event["body_md"], note);
-    assert_eq!(event["meta"]["window_starts_at"], new_start.to_rfc3339());
-    assert_eq!(event["meta"]["window_ends_at"], new_end.to_rfc3339());
+    let meta_start: chrono::DateTime<Utc> =
+        serde_json::from_value(event["meta"]["window_starts_at"].clone()).unwrap();
+    let meta_end: chrono::DateTime<Utc> =
+        serde_json::from_value(event["meta"]["window_ends_at"].clone()).unwrap();
+    assert_eq!(meta_start, new_start);
+    assert_eq!(meta_end, new_end);
 
     // get_approval (GET /api/approvals/{id}?agent=) returns the same note and event.
     let got: Value = c

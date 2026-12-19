@@ -127,7 +127,7 @@ impl AskRow {
 }
 
 fn now_rfc3339() -> String {
-    Utc::now().to_rfc3339()
+    crate::timestamps::now()
 }
 
 fn parse_ts(s: &str) -> DateTime<Utc> {
@@ -625,8 +625,8 @@ async fn insert_window(
     .bind(project_id)
     .bind(agent_name)
     .bind(title)
-    .bind(new.starts_at.to_rfc3339())
-    .bind(new.ends_at.to_rfc3339())
+    .bind(crate::timestamps::format(new.starts_at))
+    .bind(crate::timestamps::format(new.ends_at))
     .bind(
         new.timezone
             .as_deref()
@@ -738,8 +738,8 @@ async fn apply_window_patch(
             .filter(|s| !s.is_empty())
             .unwrap_or(&current.title),
     )
-    .bind(starts_at.to_rfc3339())
-    .bind(ends_at.to_rfc3339())
+    .bind(crate::timestamps::format(starts_at))
+    .bind(crate::timestamps::format(ends_at))
     .bind(
         patch
             .timezone
@@ -881,7 +881,7 @@ pub async fn expire_due_rows(db: &SqlitePool, now: DateTime<Utc>) -> AppResult<V
         "SELECT id FROM approval_asks
           WHERE status = 'pending' AND expires_at IS NOT NULL AND expires_at <= ?1",
     )
-    .bind(now.to_rfc3339())
+    .bind(crate::timestamps::format(now))
     .fetch_all(db)
     .await?;
     for id in &ids {
@@ -892,7 +892,7 @@ pub async fn expire_due_rows(db: &SqlitePool, now: DateTime<Utc>) -> AppResult<V
               WHERE id = ?1 AND status = 'pending'",
         )
         .bind(id)
-        .bind(now.to_rfc3339())
+        .bind(crate::timestamps::format(now))
         .execute(&mut *tx)
         .await?;
         if updated.rows_affected() == 0 {
@@ -905,7 +905,7 @@ pub async fn expire_due_rows(db: &SqlitePool, now: DateTime<Utc>) -> AppResult<V
                 .fetch_one(&mut *tx)
                 .await?;
         let mut meta = BTreeMap::new();
-        meta.insert("expired_at".into(), now.to_rfc3339());
+        meta.insert("expired_at".into(), crate::timestamps::format(now));
         meta.insert("revision".into(), revision.to_string());
         insert_event(
             &mut tx,
@@ -1435,7 +1435,7 @@ pub async fn create_ask(
     .bind(list_json(&new.checklist))
     .bind(new.risk_md.as_deref().map(str::trim).filter(|s| !s.is_empty()))
     .bind(new.rollback_md.as_deref().map(str::trim).filter(|s| !s.is_empty()))
-    .bind(new.expires_at.map(|t| t.to_rfc3339()))
+    .bind(new.expires_at.map(crate::timestamps::format))
     .bind(new.deadline.as_deref().map(str::trim).filter(|s| !s.is_empty()))
     .bind(&now)
     .fetch_one(&mut *tx)
@@ -1586,8 +1586,8 @@ pub async fn revise_ask(
     // An explicitly supplied null clears the value; an omitted field keeps it.
     // Keeping that distinction here is what makes the MCP contract honest.
     let expires_at = match revision.expires_at {
-        Some(value) => value.map(|t| t.to_rfc3339()),
-        None => current.expires_at.map(|t| t.to_rfc3339()),
+        Some(value) => value.map(crate::timestamps::format),
+        None => current.expires_at.map(crate::timestamps::format),
     };
     let deadline = match &revision.deadline {
         Some(value) => value
@@ -1911,8 +1911,8 @@ pub async fn decide(
     }
     if let Some(window) = &patched_window {
         meta.insert("window_id".into(), window.id.to_string());
-        meta.insert("window_starts_at".into(), window.starts_at.to_rfc3339());
-        meta.insert("window_ends_at".into(), window.ends_at.to_rfc3339());
+        meta.insert("window_starts_at".into(), crate::timestamps::format(window.starts_at));
+        meta.insert("window_ends_at".into(), crate::timestamps::format(window.ends_at));
     }
     insert_event(
         &mut tx,
@@ -2000,10 +2000,10 @@ pub async fn list_windows(
     let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(WINDOW_SELECT);
     qb.push(" WHERE 1 = 1");
     if let Some(from) = query.from {
-        qb.push(" AND w.ends_at > ").push_bind(from.to_rfc3339());
+        qb.push(" AND w.ends_at > ").push_bind(crate::timestamps::format(from));
     }
     if let Some(to) = query.to {
-        qb.push(" AND w.starts_at < ").push_bind(to.to_rfc3339());
+        qb.push(" AND w.starts_at < ").push_bind(crate::timestamps::format(to));
     }
     if let Some(status) = query.status.as_deref().filter(|s| !s.trim().is_empty()) {
         qb.push(" AND w.status = ")
@@ -2064,10 +2064,10 @@ pub async fn list_freezes(db: &SqlitePool, query: &FreezeQuery) -> AppResult<Vec
          WHERE 1 = 1",
     );
     if let Some(from) = query.from {
-        qb.push(" AND f.ends_at > ").push_bind(from.to_rfc3339());
+        qb.push(" AND f.ends_at > ").push_bind(crate::timestamps::format(from));
     }
     if let Some(to) = query.to {
-        qb.push(" AND f.starts_at < ").push_bind(to.to_rfc3339());
+        qb.push(" AND f.starts_at < ").push_bind(crate::timestamps::format(to));
     }
     if let Some(project) = query.project.as_deref().filter(|s| !s.trim().is_empty()) {
         qb.push(" AND (p.key = ")
@@ -2105,8 +2105,8 @@ pub async fn create_freeze(
     )
     .bind(project_id)
     .bind(new.label.trim())
-    .bind(new.starts_at.to_rfc3339())
-    .bind(new.ends_at.to_rfc3339())
+    .bind(crate::timestamps::format(new.starts_at))
+    .bind(crate::timestamps::format(new.ends_at))
     .bind(user.id)
     .bind(now_rfc3339())
     .bind(auth.token_id)

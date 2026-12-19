@@ -146,17 +146,17 @@ pub async fn prune_abandoned_agents(
     }
     let now = Utc::now();
     let ephemeral_cutoff = if ephemeral_prune_after_hours > 0 {
-        (now - chrono::Duration::hours(ephemeral_prune_after_hours as i64)).to_rfc3339()
+        crate::timestamps::format(now - chrono::Duration::hours(ephemeral_prune_after_hours as i64))
     } else {
         NEVER_CUTOFF.to_string()
     };
     let prune_cutoff = if prune_after_hours > 0 {
-        (now - chrono::Duration::hours(prune_after_hours as i64)).to_rfc3339()
+        crate::timestamps::format(now - chrono::Duration::hours(prune_after_hours as i64))
     } else {
         NEVER_CUTOFF.to_string()
     };
     let subagent_cutoff = if subagent_prune_after_hours > 0 {
-        (now - chrono::Duration::hours(subagent_prune_after_hours as i64)).to_rfc3339()
+        crate::timestamps::format(now - chrono::Duration::hours(subagent_prune_after_hours as i64))
     } else {
         NEVER_CUTOFF.to_string()
     };
@@ -327,7 +327,7 @@ pub async fn prune_abandoned_agents(
              VALUES (?1, NULL, ?2, ?3, 0, ?4)",
         )
         .bind(&candidate.agent_name)
-        .bind(now.to_rfc3339())
+        .bind(crate::timestamps::format(now))
         .bind(&reason)
         .bind(i64::from(profile_removed))
         .execute(&mut *tx)

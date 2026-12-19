@@ -5,7 +5,7 @@
 use std::time::Duration;
 
 use breadboard_core::{BoardEvent, Issue, Notification, NotificationKind};
-use chrono::{Datelike, Local, Timelike, Utc};
+use chrono::{Datelike, Local, Timelike};
 
 use crate::{store, AppState};
 
@@ -186,7 +186,7 @@ pub async fn send_daily_digest(state: &AppState) {
             return;
         }
     };
-    let now = Utc::now().to_rfc3339();
+    let now = crate::timestamps::now();
     let mut sent = 0u32;
     for r in recipients {
         let items =

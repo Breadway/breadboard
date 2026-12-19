@@ -59,8 +59,8 @@ pub async fn start(State(app): State<AppState>) -> AppResult<Json<StartResponse>
     )
     .bind(&device_code)
     .bind(&user_code)
-    .bind(now.to_rfc3339())
-    .bind(expires.to_rfc3339())
+    .bind(crate::timestamps::format(now))
+    .bind(crate::timestamps::format(expires))
     .execute(&app.db)
     .await?;
 
@@ -188,7 +188,7 @@ pub async fn approve(
     )
     .bind(user.0.id)
     .bind(sha256_hex(&token))
-    .bind(Utc::now().to_rfc3339())
+    .bind(crate::timestamps::now())
     .execute(&app.db)
     .await?;
 

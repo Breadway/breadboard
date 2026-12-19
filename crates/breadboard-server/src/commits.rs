@@ -124,7 +124,7 @@ impl From<CommitRow> for CommitAttribution {
 }
 
 fn now_rfc3339() -> String {
-    Utc::now().to_rfc3339()
+    crate::timestamps::now()
 }
 
 fn parse_ts(value: &str) -> DateTime<Utc> {
