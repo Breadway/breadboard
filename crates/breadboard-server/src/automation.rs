@@ -948,8 +948,9 @@ pub async fn run_sweep_tick(state: &AppState) -> anyhow::Result<SweepOutcome> {
 /// startup, so deploying or restarting the server schedules nothing by
 /// itself. Each tick goes through the acquire gate, so caps, cooldowns and
 /// the disabled default all apply exactly as for event-driven triggers.
-pub fn spawn_sweep_scheduler(state: AppState) {
+pub fn spawn_sweep_scheduler(state: AppState) -> tokio::task::JoinHandle<()> {
     let mins = state.config.automation.sweep_interval_mins;
+    let mut shutdown = state.shutdown.subscribe();
     tokio::spawn(async move {
         if mins == 0 {
             tracing::info!("nightly sweep scheduler disabled (automation.sweep_interval_mins = 0)");
@@ -957,7 +958,16 @@ pub fn spawn_sweep_scheduler(state: AppState) {
         }
         let period = std::time::Duration::from_secs(mins * 60);
         loop {
-            tokio::time::sleep(period).await;
+            if *shutdown.borrow() {
+                break;
+            }
+            tokio::select! {
+                _ = crate::shutdown::cancelled(&mut shutdown) => break,
+                _ = tokio::time::sleep(period) => {}
+            }
+            if *shutdown.borrow() {
+                break;
+            }
             match run_sweep_tick(&state).await {
                 Ok(outcome) => {
                     tracing::debug!(?outcome, "nightly sweep tick");
@@ -967,7 +977,7 @@ pub fn spawn_sweep_scheduler(state: AppState) {
                 }
             }
         }
-    });
+    })
 }
 
 /// Dispatch a CI failure card to the owning agent named in the ci_failure
