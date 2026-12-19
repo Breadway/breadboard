@@ -1661,3 +1661,283 @@ async fn reconcile_passes_do_not_overlap() {
         "the second pass is skipped while the first holds the lock"
     );
 }
+
+#[tokio::test]
+async fn local_delete_tombstone_blocks_reimport() {
+    let app = common::spawn().await;
+    let repo = "Breadway/bread";
+    store::upsert_project_for_repo(
+        &app.db,
+        "BREAD",
+        "bread",
+        repo,
+        breadboard_core::GitProvider::Forgejo,
+        Some(1),
+    )
+    .await
+    .unwrap();
+    store::upsert_repo(&app.db, breadboard_core::GitProvider::Forgejo, repo, true)
+        .await
+        .unwrap();
+
+    let fg = fg_issue(60, "delete me", Utc::now());
+    sync::apply_issue(
+        &app.state,
+        breadboard_core::GitProvider::Forgejo,
+        repo,
+        &fg,
+        SyncSource::ForgejoWebhook,
+    )
+    .await
+    .unwrap();
+    let issue =
+        store::find_issue_by_forgejo(&app.db, breadboard_core::GitProvider::Forgejo, repo, 60)
+            .await
+            .unwrap()
+            .expect("imported");
+    assert_eq!(issue.key, "BREAD-1");
+
+    store::delete_issue(&app.db, "BREAD-1").await.unwrap();
+
+    let mut changed = fg.clone();
+    changed.title = "resurrected".into();
+    changed.updated_at = (Utc::now() + Duration::seconds(60)).to_rfc3339();
+    sync::apply_issue(
+        &app.state,
+        breadboard_core::GitProvider::Forgejo,
+        repo,
+        &changed,
+        SyncSource::ForgejoReconcile,
+    )
+    .await
+    .unwrap();
+    assert!(
+        store::find_issue_by_forgejo(&app.db, breadboard_core::GitProvider::Forgejo, repo, 60,)
+            .await
+            .unwrap()
+            .is_none(),
+        "locally deleted synced ref must not be resurrected by sync"
+    );
+
+    // Tombstones are per ref: a different remote issue still imports.
+    let other = fg_issue(61, "still imports", Utc::now());
+    sync::apply_issue(
+        &app.state,
+        breadboard_core::GitProvider::Forgejo,
+        repo,
+        &other,
+        SyncSource::ForgejoReconcile,
+    )
+    .await
+    .unwrap();
+    let imported =
+        store::find_issue_by_forgejo(&app.db, breadboard_core::GitProvider::Forgejo, repo, 61)
+            .await
+            .unwrap()
+            .expect("unrelated issue still imports");
+    assert_eq!(imported.key, "BREAD-2");
+}
+
+#[tokio::test]
+async fn reconcile_removes_vanished_remote_issue() {
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone)]
+    struct Fake {
+        issues: Arc<Mutex<Vec<serde_json::Value>>>,
+    }
+
+    async fn list_issues(
+        axum::extract::State(fake): axum::extract::State<Fake>,
+    ) -> axum::Json<Vec<serde_json::Value>> {
+        axum::Json(fake.issues.lock().unwrap().clone())
+    }
+
+    let fake = Fake {
+        issues: Arc::new(Mutex::new(Vec::new())),
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = axum::Router::new()
+        .route(
+            "/api/v1/repos/Breadway/test/issues",
+            axum::routing::get(list_issues),
+        )
+        .with_state(fake.clone());
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+
+    let app =
+        common::spawn_with_forgejo(Some((format!("http://{addr}"), "fake-token".into()))).await;
+    let repo = "Breadway/test";
+    store::upsert_project_for_repo(
+        &app.db,
+        "BREAD",
+        "bread",
+        repo,
+        breadboard_core::GitProvider::Forgejo,
+        Some(1),
+    )
+    .await
+    .unwrap();
+    store::upsert_repo(&app.db, breadboard_core::GitProvider::Forgejo, repo, true)
+        .await
+        .unwrap();
+
+    let gone = fg_issue(7, "gone soon", Utc::now());
+    let stays = fg_issue(8, "stays", Utc::now());
+    for fg in [&gone, &stays] {
+        sync::apply_issue(
+            &app.state,
+            breadboard_core::GitProvider::Forgejo,
+            repo,
+            fg,
+            SyncSource::ForgejoWebhook,
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(
+        store::get_issue_by_key(&app.db, "BREAD-1")
+            .await
+            .unwrap()
+            .forgejo_ref
+            .unwrap()
+            .number,
+        7
+    );
+    assert_eq!(
+        store::get_issue_by_key(&app.db, "BREAD-2")
+            .await
+            .unwrap()
+            .forgejo_ref
+            .unwrap()
+            .number,
+        8
+    );
+
+    // The remote snapshot now lists only issue 8; issue 7 vanished.
+    *fake.issues.lock().unwrap() = vec![json!({
+        "number": 8,
+        "title": "stays",
+        "body": "",
+        "state": "open",
+        "created_at": stays.created_at,
+        "updated_at": stays.updated_at
+    })];
+    let mut rx = app.state.bus.subscribe();
+    sync::reconcile_once(&app.state).await.unwrap();
+
+    assert!(
+        store::find_issue_by_forgejo(&app.db, breadboard_core::GitProvider::Forgejo, repo, 7,)
+            .await
+            .unwrap()
+            .is_none(),
+        "vanished remote issue is removed locally"
+    );
+    assert!(
+        store::find_issue_by_forgejo(&app.db, breadboard_core::GitProvider::Forgejo, repo, 8,)
+            .await
+            .unwrap()
+            .is_some(),
+        "present remote issue stays"
+    );
+    let mut deleted_key = None;
+    while let Ok(event) = rx.try_recv() {
+        if let BoardEvent::CardDeleted { key, .. } = event {
+            deleted_key = Some(key);
+        }
+    }
+    assert_eq!(deleted_key.as_deref(), Some("BREAD-1"));
+}
+
+#[tokio::test]
+async fn deleted_comment_webhook_removes_synced_comment() {
+    let app = common::spawn().await;
+    let c = reqwest::Client::new();
+    let base = format!("http://{}", app.addr);
+    let repo = "Breadway/bread";
+    store::upsert_project_for_repo(
+        &app.db,
+        "BREAD",
+        "bread",
+        repo,
+        breadboard_core::GitProvider::Forgejo,
+        Some(1),
+    )
+    .await
+    .unwrap();
+    store::upsert_repo(&app.db, breadboard_core::GitProvider::Forgejo, repo, true)
+        .await
+        .unwrap();
+
+    let fg = fg_issue(7, "issue with comment", Utc::now());
+    sync::apply_issue(
+        &app.state,
+        breadboard_core::GitProvider::Forgejo,
+        repo,
+        &fg,
+        SyncSource::ForgejoWebhook,
+    )
+    .await
+    .unwrap();
+    let comment = RemoteComment {
+        id: 777,
+        body: "delete me".into(),
+        user: None,
+        created_at: "2026-12-01T00:00:00Z".into(),
+        updated_at: "2026-12-01T00:00:00Z".into(),
+    };
+    sync::apply_comment(
+        &app.state,
+        breadboard_core::GitProvider::Forgejo,
+        repo,
+        7,
+        &comment,
+    )
+    .await
+    .unwrap();
+    let issue = store::get_issue_by_key(&app.db, "BREAD-1").await.unwrap();
+    assert_eq!(
+        store::list_comments(&app.db, issue.id).await.unwrap().len(),
+        1
+    );
+
+    let payload = json!({
+        "action": "deleted",
+        "issue": {
+            "number": 7,
+            "title": fg.title,
+            "body": fg.body,
+            "state": fg.state,
+            "created_at": fg.created_at,
+            "updated_at": fg.updated_at
+        },
+        "comment": {
+            "id": comment.id,
+            "body": comment.body,
+            "created_at": comment.created_at,
+            "updated_at": comment.updated_at
+        },
+        "repository": { "full_name": repo }
+    });
+    let body = serde_json::to_vec(&payload).unwrap();
+    let resp = c
+        .post(format!("{base}/webhooks/forgejo"))
+        .header("x-forgejo-event", "issue_comment")
+        .header("x-forgejo-signature", common::sign(&body))
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+
+    assert!(
+        store::list_comments(&app.db, issue.id)
+            .await
+            .unwrap()
+            .is_empty(),
+        "deleted comment webhook removes the synced row"
+    );
+}

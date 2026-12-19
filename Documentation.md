@@ -446,7 +446,7 @@ issues. Markdown imports use the same issue-creation rule.
 | `GET` | `/api/maintenance/freezes` | freeze and blackout periods overlapping `from`/`to`, optional `project`. The calendar renders these; overlaps never block a proposal or a decision |
 | `POST` | `/api/maintenance/freezes` | **operator only** (human principal credential, as for decisions): `{ label, starts_at, ends_at, project? }`. `201` |
 | `PATCH` | `/api/issues/{key}` | partial update (see IssuePatch below); synced-field changes append `sync_log` rows. The response does not wait for Forgejo; `x-breadboard-writeback: pending` means the push runs in the background |
-| `DELETE` | `/api/issues/{key}` | `204`, emits `card.deleted` |
+| `DELETE` | `/api/issues/{key}` | `204`, emits `card.deleted`. Records an `issue_tombstones` row for the key and its remote ref so later sync cannot re-import that ref; the remote issue itself is left untouched |
 | `PUT` | `/api/issues/{key}/project` | `{ project }` (key or id): moves the issue to a different project: re-keys it from the target project's counter and clears any Forgejo link (it belonged to the old project's repo). Best-effort closes the old linked Forgejo issue with a note, then re-creates it fresh on the new project's repo if one is mapped. Emits `card.updated` |
 | `POST` | `/api/issues/{key}/comments` | `{ body }`: adds a comment; pushed to Forgejo if the issue is linked. `201` |
 | `POST` | `/api/issues/{key}/claim` | agent claim: `{ agent_name, message?, mode?, session_id?, state?, note?, branch?, worktree?, repo?, pr_url?, pr_number?, head_sha? }`. `mode` is `exclusive` (default) or `intent`. Exclusive is first-wins (`409` on conflict) and moves a `backlog`/`todo` card to `doing` plus assigns it; taking the work also removes that same agent's queued intent. Exclusive also enforces the live budgets (10 per agent name, 100 per orchestrator tree) and returns `409` naming the limit and what to release; intents are not capped. While an issue is dispatched to a named agent (BB-155), only that name may take the exclusive claim (checked inside the same claim transaction); other names get `409` naming the dispatched agent, and the dispatched agent's successful claim completes the dispatch. Intents are not gated by dispatch. Intent is a soft reservation that never blocks, moves or assigns. `pr_url`, when present, must be an absolute http(s) URL. Re-claiming your own intent updates it. A claim carrying a `session_id` also upserts that session's link on the issue. Emits `agent.claimed`. `201` |
@@ -1064,8 +1064,10 @@ webhooks → `POST /webhooks/forgejo`, HMAC-verified against
 
 **Reconcile:** every `forgejo.reconcile_interval_mins` minutes, per enabled repo,
 `GET .../issues?since=<repo_sync_state.last_synced_at>&state=all` (paginated,
-issues **and** PRs); apply anything the webhook path missed, then advance
-`last_synced_at`. `POST /api/sync/reconcile` runs a pass on demand.
+issues **and** PRs) applies anything the webhook path missed, then advances
+`last_synced_at`. When synced cards exist the pass also reads a full paginated
+snapshot of issues and PRs to detect remote deletions (see **Deletions**).
+`POST /api/sync/reconcile` runs a pass on demand.
 
 **Writeback:** with `forgejo.api_token` set:
 
@@ -1125,8 +1127,20 @@ recognises it two ways and never duplicates it:
 A comment that originates in Forgejo is inserted once (keyed by `external_id`)
 and is never written back: only `POST /api/issues/{key}/comments` triggers
 writeback, and the webhook path does not. Redelivery and edits (same Forgejo id,
-new body) update the row in place. Known gaps: comment deletions and comments on
-an issue whose creation webhook was missed are not reconciled (webhook only).
+new body) update the row in place. An `issue_comment` `deleted` webhook removes
+the synced local comment by `external_id` on both providers. Known gaps:
+comment deletions whose webhook was missed, and comments on an issue whose
+creation webhook was missed, are not reconciled (webhook only).
+
+**Deletions:** local `DELETE /api/issues/{key}` writes an `issue_tombstones`
+row carrying the key and remote ref; webhook, reconcile and a repo re-add skip
+that ref on import, and the remote issue is left untouched. Remote deletions
+flow back locally: `issues` and `issue_comment` `deleted` webhooks remove the
+synced card or comment, and each reconcile pass with synced cards takes a
+complete full snapshot of issues and PRs (all states) and removes local synced
+cards absent from it. A truncated snapshot at the page cap skips vanished-issue
+detection. Remote-deleted cards are removed without a tombstone so a restored
+or recreated remote issue can be imported again.
 
 **Scope:** only repos in `repo_sync_state` with `enabled = 1`, each mapped to a
 project via `projects.forgejo_repo` (`POST /api/repos`). Issues in an enabled
