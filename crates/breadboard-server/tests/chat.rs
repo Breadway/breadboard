@@ -741,6 +741,58 @@ async fn dms_always_push_and_pings_bypass_subscriptions() {
 }
 
 #[tokio::test]
+async fn dm_mentions_do_not_push_non_members() {
+    let app = tu::spawn().await;
+    let c = reqwest::Client::new();
+    let base = format!("http://{}", app.addr);
+    let auth = format!("Bearer {}", app.token);
+    setup(&c, &base, &auth).await;
+    for agent in ["Alpha", "Beta", "Gamma"] {
+        make_agent(&c, &base, &auth, agent).await;
+    }
+
+    // Alpha DMs Beta. Mentioning Gamma (an agent) and tester (a human) inside
+    // the DM must not leak the body to either non-member.
+    let sent = c
+        .post(format!("{base}/api/chat/messages"))
+        .header("authorization", &auth)
+        .json(&json!({
+            "agent_name": "Alpha",
+            "to": "Beta",
+            "body": "dm secret for @beta, @gamma and @tester"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sent.status(), 201);
+
+    let beta = pushes(&c, &base, &auth, Some("Beta")).await;
+    assert_eq!(
+        beta.as_array().unwrap().len(),
+        1,
+        "only the DM member is pushed"
+    );
+    assert_eq!(beta[0]["kind"], "dm");
+    assert_eq!(
+        beta[0]["message"]["body"],
+        "dm secret for @beta, @gamma and @tester"
+    );
+
+    let gamma = pushes(&c, &base, &auth, Some("Gamma")).await;
+    assert_eq!(
+        gamma.as_array().unwrap().len(),
+        0,
+        "a mentioned non-member agent gets no DM push"
+    );
+    let human = pushes(&c, &base, &auth, None).await;
+    assert_eq!(
+        human.as_array().unwrap().len(),
+        0,
+        "a mentioned non-member human gets no DM push"
+    );
+}
+
+#[tokio::test]
 async fn pushes_acknowledge() {
     let app = tu::spawn().await;
     let c = reqwest::Client::new();
