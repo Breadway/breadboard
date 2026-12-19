@@ -87,6 +87,20 @@ impl GitClient {
         }
     }
 
+    pub async fn issues_snapshot(
+        &self,
+        owner: &str,
+        repo: &str,
+    ) -> anyhow::Result<(Vec<RemoteIssue>, bool)> {
+        match self {
+            GitClient::Forgejo(f) => f.issues_snapshot(owner, repo).await,
+            GitClient::GitHub {
+                app,
+                installation_id,
+            } => app.issues_snapshot(*installation_id, owner, repo).await,
+        }
+    }
+
     pub async fn get_issue(
         &self,
         owner: &str,
