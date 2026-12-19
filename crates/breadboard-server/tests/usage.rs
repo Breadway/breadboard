@@ -1507,6 +1507,110 @@ async fn model_share_uses_cost_for_metered_and_consumption_for_allowance_models(
     }
 }
 
+#[tokio::test]
+async fn importer_only_rewrites_changed_sessions() {
+    let app = tu::spawn().await;
+    let c = reqwest::Client::new();
+    let base = format!("http://{}", app.addr);
+    let auth = format!("Bearer {}", app.token);
+
+    for (name, session) in [
+        ("incremental one", "ses_inc_one"),
+        ("incremental two", "ses_inc_two"),
+    ] {
+        c.post(format!("{base}/api/agents/register"))
+            .header("authorization", &auth)
+            .json(&json!({ "agent_name": name, "session_id": session }))
+            .send()
+            .await
+            .unwrap()
+            .assert_status_success();
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let source_path = dir.path().join("opencode.db");
+    let source = fake_opencode_db(&source_path).await;
+    insert_message(&source, "m1", "ses_inc_one", "cheap", 0.25, 100, 0, 0, 0, 0).await;
+    insert_message(&source, "m2", "ses_inc_two", "cheap", 0.50, 200, 0, 0, 0, 0).await;
+
+    let first: Value = c
+        .post(format!("{base}/api/usage/import"))
+        .header("authorization", &auth)
+        .json(&json!({ "path": source_path }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(first["sessions"], 2);
+    assert_eq!(first["rows"], 2);
+
+    let unchanged: Value = c
+        .post(format!("{base}/api/usage/import"))
+        .header("authorization", &auth)
+        .json(&json!({ "path": source_path }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        unchanged["sessions"], 0,
+        "unchanged source must not rewrite sessions"
+    );
+    assert_eq!(unchanged["rows"], 0);
+
+    insert_message(&source, "m3", "ses_inc_two", "cheap", 0.75, 300, 0, 0, 0, 0).await;
+    source.close().await;
+
+    let changed: Value = c
+        .post(format!("{base}/api/usage/import"))
+        .header("authorization", &auth)
+        .json(&json!({ "path": source_path }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        changed["sessions"], 1,
+        "only the changed session is re-imported"
+    );
+    assert_eq!(
+        changed["rows"], 1,
+        "one bucket row re-inserted for the changed session"
+    );
+
+    let one: Value = c
+        .get(format!(
+            "{base}/api/usage/agents/incremental%20one?range=7d"
+        ))
+        .header("authorization", &auth)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(one["total_tokens"], 100);
+    let two: Value = c
+        .get(format!(
+            "{base}/api/usage/agents/incremental%20two?range=7d"
+        ))
+        .header("authorization", &auth)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(two["total_tokens"], 500);
+    approx(two["cost"].as_f64().unwrap(), 1.25);
+}
+
 fn approx(actual: f64, expected: f64) {
     assert!(
         (actual - expected).abs() < 1e-6,
