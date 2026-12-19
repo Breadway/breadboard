@@ -698,8 +698,7 @@ pub async fn delete_remote_issue(
     repo: &str,
     number: i64,
 ) -> anyhow::Result<()> {
-    let Some(issue) = store::find_issue_by_forgejo(&state.db, provider, repo, number).await?
-    else {
+    let Some(issue) = store::find_issue_by_forgejo(&state.db, provider, repo, number).await? else {
         return Ok(());
     };
     if store::delete_synced_issue(&state.db, issue.id, provider, repo, number).await? {
