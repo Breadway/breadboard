@@ -147,15 +147,25 @@ pub async fn cycle(state: &AppState, cycle_id: i64, name: &str, started: bool) {
 /// local time, send opted-in users one summary of their unread items. Same
 /// shape as `sync::spawn_reconcile`: a `tokio::time::interval` tick, guarded so
 /// it fires at most once per calendar day.
-pub fn spawn_daily_digest(state: AppState) {
+pub fn spawn_daily_digest(state: AppState) -> tokio::task::JoinHandle<()> {
     let hour = u32::from(state.config.notifications.digest_hour.min(23));
+    let mut shutdown = state.shutdown.subscribe();
     tokio::spawn(async move {
         // Check every 10 minutes so a missed tick (sleep, load) still lands in
         // the target hour.
         let mut tick = tokio::time::interval(Duration::from_secs(600));
         let mut last_run: Option<i32> = None;
         loop {
-            tick.tick().await;
+            if *shutdown.borrow() {
+                break;
+            }
+            tokio::select! {
+                _ = crate::shutdown::cancelled(&mut shutdown) => break,
+                _ = tick.tick() => {}
+            }
+            if *shutdown.borrow() {
+                break;
+            }
             let now = Local::now();
             let ordinal = now.year() * 366 + now.ordinal() as i32;
             if now.hour() == hour && last_run != Some(ordinal) {
@@ -163,7 +173,7 @@ pub fn spawn_daily_digest(state: AppState) {
                 send_daily_digest(&state).await;
             }
         }
-    });
+    })
 }
 
 /// Send the digest to every opted-in user with pending items. Public for the
