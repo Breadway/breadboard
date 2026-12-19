@@ -1955,7 +1955,7 @@ async fn reconcile_comment_cap_defers_tied_remainder_to_next_pass() {
 /// A failed issue apply keeps the cursor unchanged even when comment
 /// reconciliation succeeds, so the failed issue and its comments retry.
 #[tokio::test]
-async fn reconcile_apply_failure_keeps_cursor_with_comments_enabled() {
+async fn reconcile_keeps_cursor_when_an_issue_apply_fails() {
     use std::collections::HashMap;
 
     let stamp = (Utc::now() - Duration::seconds(60)).to_rfc3339();
@@ -2029,7 +2029,21 @@ async fn reconcile_apply_failure_keeps_cursor_with_comments_enabled() {
     .unwrap();
 
     sync::reconcile_once(&app.state).await.unwrap();
-    let cursor: Option<String> = sqlx::query_scalar(
+    assert!(
+        store::find_issue_by_forgejo(&app.db, breadboard_core::GitProvider::Forgejo, repo, 1)
+            .await
+            .unwrap()
+            .is_some(),
+        "the good issue applies"
+    );
+    assert!(
+        store::find_issue_by_forgejo(&app.db, breadboard_core::GitProvider::Forgejo, repo, 2)
+            .await
+            .unwrap()
+            .is_none(),
+        "the bad issue failed to apply"
+    );
+    let last_synced: Option<String> = sqlx::query_scalar(
         "SELECT last_synced_at FROM repo_sync_state
          WHERE provider = 'forgejo' AND forgejo_repo = ?1",
     )
@@ -2038,8 +2052,8 @@ async fn reconcile_apply_failure_keeps_cursor_with_comments_enabled() {
     .await
     .unwrap();
     assert!(
-        cursor.is_none(),
-        "apply failure must leave cursor unchanged, got {cursor:?}"
+        last_synced.is_none(),
+        "a failed apply must leave the cursor unadvanced, got {last_synced:?}"
     );
 
     sqlx::query("DROP TRIGGER forced_apply_failure")
@@ -2050,7 +2064,7 @@ async fn reconcile_apply_failure_keeps_cursor_with_comments_enabled() {
     let bad = store::find_issue_by_forgejo(&app.db, breadboard_core::GitProvider::Forgejo, repo, 2)
         .await
         .unwrap()
-        .expect("failed issue retried on next pass");
+        .expect("the failed issue is retried on the next pass");
     assert_eq!(bad.title, "bad issue");
 }
 
