@@ -671,6 +671,7 @@ pub async fn upload(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ArtifactBase64 {
     pub filename: String,
     #[serde(default)]

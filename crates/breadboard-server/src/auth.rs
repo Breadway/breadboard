@@ -714,6 +714,7 @@ pub async fn logout(State(app): State<AppState>, jar: CookieJar) -> Response {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DevLogin {
     login: String,
     #[serde(default)]
@@ -762,6 +763,7 @@ pub async fn me(State(app): State<AppState>, auth: AuthContext) -> AppResult<Jso
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MintAgentToken {
     pub agent_name: String,
 }

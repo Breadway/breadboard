@@ -723,6 +723,15 @@ pub async fn create_epic(db: &SqlitePool, new: &NewEpic) -> AppResult<Epic> {
     if new.key.trim().is_empty() || new.title.trim().is_empty() {
         return Err(AppError::bad_request("key and title are required"));
     }
+    if let Some(project_id) = new.project_id {
+        let exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM projects WHERE id = ?1")
+            .bind(project_id)
+            .fetch_one(db)
+            .await?;
+        if exists == 0 {
+            return Err(AppError::bad_request("unknown project_id"));
+        }
+    }
     let ts = now_rfc3339();
     let row: EpicRow = sqlx::query_as(&format!(
         "INSERT INTO epics (key, title, description, project_id, created_at, updated_at)
@@ -738,6 +747,9 @@ pub async fn create_epic(db: &SqlitePool, new: &NewEpic) -> AppResult<Epic> {
     .map_err(|e| match e {
         sqlx::Error::Database(dbe) if dbe.is_unique_violation() => {
             AppError::Conflict(format!("epic key `{}` already exists", new.key))
+        }
+        sqlx::Error::Database(dbe) if dbe.is_foreign_key_violation() => {
+            AppError::bad_request("unknown project_id")
         }
         other => AppError::Db(other),
     })?;
@@ -1598,6 +1610,34 @@ pub async fn create_issue(
         }
     };
 
+    if let Some(assignee_id) = new.assignee_id {
+        let exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE id = ?1")
+            .bind(assignee_id)
+            .fetch_one(&mut *tx)
+            .await?;
+        if exists == 0 {
+            return Err(AppError::bad_request("unknown assignee_id"));
+        }
+    }
+    if let Some(epic_id) = new.epic_id {
+        let exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM epics WHERE id = ?1")
+            .bind(epic_id)
+            .fetch_one(&mut *tx)
+            .await?;
+        if exists == 0 {
+            return Err(AppError::bad_request("unknown epic_id"));
+        }
+    }
+    if let Some(cycle_id) = cycle_id {
+        let exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM cycles WHERE id = ?1")
+            .bind(cycle_id)
+            .fetch_one(&mut *tx)
+            .await?;
+        if exists == 0 {
+            return Err(AppError::bad_request("unknown cycle_id"));
+        }
+    }
+
     let number: i64 = project.next_number;
     sqlx::query("UPDATE projects SET next_number = next_number + 1 WHERE id = ?1")
         .bind(project.id)
@@ -1660,6 +1700,9 @@ pub async fn update_issue(
     actor_id: Option<i64>,
     source: SyncSource,
 ) -> AppResult<Issue> {
+    if source == SyncSource::Breadboard {
+        patch.validate().map_err(AppError::BadRequest)?;
+    }
     let before = get_issue_by_key(db, key).await?;
 
     // Review requests gate `done` the same way CI does: only an approved
@@ -1681,6 +1724,44 @@ pub async fn update_issue(
     }
 
     let mut tx = crate::db::begin_write(db).await?;
+    if let Some(Some(assignee_id)) = patch.assignee_id {
+        let exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE id = ?1")
+            .bind(assignee_id)
+            .fetch_one(&mut *tx)
+            .await?;
+        if exists == 0 {
+            return Err(AppError::bad_request("unknown assignee_id"));
+        }
+    }
+    if let Some(Some(epic_id)) = patch.epic_id {
+        let exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM epics WHERE id = ?1")
+            .bind(epic_id)
+            .fetch_one(&mut *tx)
+            .await?;
+        if exists == 0 {
+            return Err(AppError::bad_request("unknown epic_id"));
+        }
+    }
+    if let Some(Some(cycle_id)) = patch.cycle_id {
+        let exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM cycles WHERE id = ?1")
+            .bind(cycle_id)
+            .fetch_one(&mut *tx)
+            .await?;
+        if exists == 0 {
+            return Err(AppError::bad_request("unknown cycle_id"));
+        }
+    }
+    if let Some(links) = &patch.links {
+        for link in links {
+            let exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM issues WHERE id = ?1")
+                .bind(link.target_id)
+                .fetch_one(&mut *tx)
+                .await?;
+            if exists == 0 {
+                return Err(AppError::bad_request("unknown link target_id"));
+            }
+        }
+    }
     let mut changed: Vec<(&str, Option<String>, Option<String>)> = Vec::new();
 
     macro_rules! set_col {
@@ -2901,6 +2982,7 @@ pub async fn mark_all_read(db: &SqlitePool, user_id: i64) -> AppResult<()> {
 }
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NotificationPrefs {
     pub assigned: bool,
     pub mention: bool,
@@ -4446,6 +4528,16 @@ pub async fn known_agent_names(db: &SqlitePool) -> AppResult<HashSet<String>> {
     Ok(out)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SessionUpsertMode {
+    /// Registration and writable identity paths: enforce canonical ownership
+    /// and adopt unowned legacy rows only with matching session proof.
+    Claim,
+    /// Administrative ensure paths (pause, pin, launch): refresh or create a
+    /// session row without claiming ownership or refusing another user's row.
+    Preserve,
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn upsert_agent_session(
     db: &SqlitePool,
@@ -4460,12 +4552,122 @@ async fn upsert_agent_session(
     note: Option<&str>,
     ts: &str,
 ) -> AppResult<bool> {
+    upsert_agent_session_inner(
+        db,
+        user_id,
+        name,
+        session_id,
+        session_title,
+        parent_session_id,
+        parent_agent_name,
+        host,
+        pid,
+        note,
+        ts,
+        SessionUpsertMode::Claim,
+    )
+    .await
+}
+
+/// Ensure a session row exists for an administrative action (pause, pin,
+/// launch) without changing an existing owner or refusing a row owned by
+/// another user. New rows inherit an existing canonical owner when there is
+/// one, otherwise the caller becomes the owner.
+#[allow(clippy::too_many_arguments)]
+async fn ensure_agent_session_admin(
+    db: &SqlitePool,
+    user_id: i64,
+    name: &str,
+    session_id: Option<&str>,
+    session_title: Option<&str>,
+    parent_session_id: Option<&str>,
+    parent_agent_name: Option<&str>,
+    host: Option<&str>,
+    pid: Option<i64>,
+    note: Option<&str>,
+    ts: &str,
+) -> AppResult<bool> {
+    upsert_agent_session_inner(
+        db,
+        user_id,
+        name,
+        session_id,
+        session_title,
+        parent_session_id,
+        parent_agent_name,
+        host,
+        pid,
+        note,
+        ts,
+        SessionUpsertMode::Preserve,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn upsert_agent_session_inner(
+    db: &SqlitePool,
+    user_id: i64,
+    name: &str,
+    session_id: Option<&str>,
+    session_title: Option<&str>,
+    parent_session_id: Option<&str>,
+    parent_agent_name: Option<&str>,
+    host: Option<&str>,
+    pid: Option<i64>,
+    note: Option<&str>,
+    ts: &str,
+    mode: SessionUpsertMode,
+) -> AppResult<bool> {
     // The conflict guard is atomic: the UPDATE only applies when the caller
     // owns the row, does not identify itself (older clients), or the holder
     // has stopped heartbeating past the live window. A false WHERE clause
     // leaves the row untouched and rows_affected() == 0, which callers turn
     // into a name-taken refusal.
-    let stale_before = crate::timestamps::format(Utc::now() - chrono::Duration::seconds(AGENT_LIVE_SECS));
+    let mut tx = crate::db::begin_write(db).await?;
+    // Canonical uniqueness (BB-307): a space/hyphen variant of an identity
+    // owned by another user must not create a second owned name. Same-user
+    // updates of the same canonical identity remain allowed. Unowned legacy
+    // rows are adopted only by presenting their existing session_id; absent
+    // that proof they fail closed with a distinct message.
+    let canonical = canonical_agent_identity(name);
+    let owners = canonical_agent_owners_conn(&mut tx, &canonical).await?;
+    let insert_user_id: Option<i64> = match mode {
+        SessionUpsertMode::Claim => {
+            if canonical_owners_have_other(&owners, user_id) {
+                return Err(AppError::Conflict(format!(
+                    "agent identity '{canonical}' is already owned by another user"
+                )));
+            }
+            if canonical_owners_have_unowned(&owners) {
+                if !adopt_unowned_agent_identity_conn(&mut tx, user_id, &canonical, session_id)
+                    .await?
+                {
+                    return Err(unowned_agent_identity_error(&canonical));
+                }
+                let after = canonical_agent_owners_conn(&mut tx, &canonical).await?;
+                if canonical_owners_have_other(&after, user_id) {
+                    return Err(AppError::Conflict(format!(
+                        "agent identity '{canonical}' is already owned by another user"
+                    )));
+                }
+                if canonical_owners_have_unowned(&after) {
+                    return Err(unowned_agent_identity_error(&canonical));
+                }
+            }
+            Some(user_id)
+        }
+        SessionUpsertMode::Preserve => {
+            if owners.is_empty() {
+                Some(user_id)
+            } else {
+                owners.iter().flatten().copied().min()
+            }
+        }
+    };
+    let stale_before =
+        crate::timestamps::format(Utc::now() - chrono::Duration::seconds(AGENT_LIVE_SECS));
+    let preserve_owner = i64::from(matches!(mode, SessionUpsertMode::Preserve));
     let result = sqlx::query(
         "INSERT INTO agent_sessions
             (agent_name, session_id, session_title, parent_session_id, parent_agent_name,
@@ -4490,7 +4692,13 @@ async fn upsert_agent_session(
             host               = COALESCE(excluded.host, agent_sessions.host),
             pid                = COALESCE(excluded.pid, agent_sessions.pid),
             note               = COALESCE(excluded.note, agent_sessions.note),
-            user_id            = COALESCE(agent_sessions.user_id, excluded.user_id),
+            -- Administrative ensure never rewrites an existing owner (even a
+            -- NULL legacy owner); claiming registration keeps the existing
+            -- owner and fills NULL only after the adoption check above.
+            user_id            = CASE
+                WHEN ?12 = 1 THEN agent_sessions.user_id
+                ELSE COALESCE(agent_sessions.user_id, excluded.user_id)
+            END,
             last_seen          = excluded.last_seen
          WHERE ?2 IS NULL
             OR agent_sessions.session_id IS NULL
@@ -4505,11 +4713,13 @@ async fn upsert_agent_session(
     .bind(host)
     .bind(pid)
     .bind(note)
-    .bind(user_id)
+    .bind(insert_user_id)
     .bind(ts)
     .bind(&stale_before)
-    .execute(db)
+    .bind(preserve_owner)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(result.rows_affected() > 0)
 }
 
@@ -4604,6 +4814,93 @@ fn alternatives_suffix(alternatives: &[String]) -> String {
 
 fn canonical_agent_identity(name: &str) -> String {
     names::normalize(name).replace(' ', "-")
+}
+
+/// Every owning user for a canonical agent identity across sessions,
+/// profiles, claims and bound agent tokens. `None` entries are identity rows
+/// with no owner (legacy session rows), which callers treat as a collision so
+/// a spoofed variant cannot inherit an unowned identity.
+async fn canonical_agent_owners_conn(
+    conn: &mut SqliteConnection,
+    canonical: &str,
+) -> AppResult<Vec<Option<i64>>> {
+    Ok(sqlx::query_scalar(
+        "SELECT user_id FROM (
+            SELECT user_id FROM agent_sessions
+             WHERE replace(lower(trim(agent_name)), ' ', '-') = ?1
+            UNION
+            SELECT user_id FROM agent_profiles
+             WHERE replace(lower(trim(agent_name)), ' ', '-') = ?1
+            UNION
+            SELECT claimed_by AS user_id FROM agent_claims
+             WHERE replace(lower(trim(agent_name)), ' ', '-') = ?1
+            UNION
+            SELECT user_id FROM api_tokens
+             WHERE principal_kind = 'agent'
+               AND principal_agent_name IS NOT NULL
+               AND trim(principal_agent_name) <> ''
+               AND replace(lower(trim(principal_agent_name)), ' ', '-') = ?1
+         )",
+    )
+    .bind(canonical)
+    .fetch_all(&mut *conn)
+    .await?)
+}
+
+/// Canonical owners of a named agent identity, across every identity table.
+pub(crate) async fn canonical_agent_owners(
+    db: &SqlitePool,
+    agent_name: &str,
+) -> AppResult<Vec<Option<i64>>> {
+    let mut conn = db.acquire().await?;
+    let canonical = canonical_agent_identity(agent_name);
+    canonical_agent_owners_conn(&mut conn, &canonical).await
+}
+
+/// Adopt unowned legacy session rows for one canonical identity when the
+/// caller presents the existing session_id as possession proof. Updates only
+/// NULL-owner rows whose stored session_id matches the presented proof.
+async fn adopt_unowned_agent_identity_conn(
+    conn: &mut SqliteConnection,
+    user_id: i64,
+    canonical: &str,
+    session_id: Option<&str>,
+) -> AppResult<bool> {
+    let Some(proof) = session_id.map(str::trim).filter(|id| !id.is_empty()) else {
+        return Ok(false);
+    };
+    let adopted = sqlx::query(
+        "UPDATE agent_sessions
+            SET user_id = ?2
+          WHERE replace(lower(trim(agent_name)), ' ', '-') = ?1
+            AND user_id IS NULL
+            AND session_id = ?3",
+    )
+    .bind(canonical)
+    .bind(user_id)
+    .bind(proof)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    Ok(adopted > 0)
+}
+
+fn canonical_owners_have_other(owners: &[Option<i64>], user_id: i64) -> bool {
+    owners
+        .iter()
+        .any(|owner| matches!(owner, Some(id) if *id != user_id))
+}
+
+fn canonical_owners_have_unowned(owners: &[Option<i64>]) -> bool {
+    owners.iter().any(Option::is_none)
+}
+
+fn unowned_agent_identity_error(canonical: &str) -> AppError {
+    AppError::Conflict(format!(
+        "agent identity '{canonical}' is unowned: legacy session rows have no owner; \
+         present the existing session_id to adopt it, or have an operator remove and \
+         re-register it"
+    ))
 }
 
 async fn unavailable_agent_names_conn(
@@ -5259,7 +5556,7 @@ pub async fn complete_agent_launch(
 ) -> AppResult<bool> {
     let ts = now_rfc3339();
     let note = format!("launched on {} · {}", launch.machine, launch.model);
-    let applied = upsert_agent_session(
+    let applied = ensure_agent_session_admin(
         db,
         user_id,
         &launch.agent_name,
@@ -5367,7 +5664,11 @@ pub async fn ensure_agent_writable(
         None,
         &now_rfc3339(),
     )
-    .await?;
+    .await
+    .map_err(|error| match error {
+        AppError::Conflict(message) => AppError::forbidden_msg(message),
+        other => other,
+    })?;
     if !registered {
         return Err(agent_name_taken(db, &name).await);
     }
@@ -5523,8 +5824,9 @@ pub async fn pause_agent(
 
     let ts = now_rfc3339();
     // A claim-only or profile-only name still gets a session row so the pause
-    // flag has somewhere to live; registration preserves that flag.
-    upsert_agent_session(
+    // flag has somewhere to live; the administrative ensure preserves that
+    // row's existing owner (including another user's) and does not claim it.
+    ensure_agent_session_admin(
         db, user_id, &name, None, None, None, None, None, None, None, &ts,
     )
     .await?;
@@ -5631,7 +5933,7 @@ pub async fn pin_agent(
     }
 
     let ts = now_rfc3339();
-    upsert_agent_session(
+    ensure_agent_session_admin(
         db, user_id, &name, None, None, None, None, None, None, None, &ts,
     )
     .await?;
@@ -5890,6 +6192,19 @@ pub async fn rename_agent(
     }
 
     let mut tx = crate::db::begin_write(db).await?;
+    // Canonical uniqueness is rechecked under the rename write lock so a
+    // concurrent cross-user registration cannot race between the check and
+    // the updates (BB-307).
+    let canonical_new = canonical_agent_identity(&new);
+    let owners = canonical_agent_owners_conn(&mut tx, &canonical_new).await?;
+    if canonical_owners_have_other(&owners, user_id) {
+        return Err(AppError::Conflict(format!(
+            "agent identity '{canonical_new}' is already owned by another user"
+        )));
+    }
+    if canonical_owners_have_unowned(&owners) {
+        return Err(unowned_agent_identity_error(&canonical_new));
+    }
     sqlx::query("UPDATE agent_claims SET agent_name = ?2 WHERE lower(agent_name) = ?1")
         .bind(&old)
         .bind(&new)
@@ -7274,32 +7589,37 @@ pub async fn create_chat_pushes(
         }
     }
 
-    for token in mentions(&message.body) {
-        let agents: Vec<(i64, String)> = sqlx::query_as(
-            "SELECT DISTINCT user_id, lower(agent_name) FROM (
-                SELECT user_id, agent_name FROM agent_profiles
-                 WHERE replace(lower(agent_name), ' ', '-') = ?1
-                UNION
-                SELECT claimed_by AS user_id, lower(agent_name) AS agent_name FROM agent_claims
-                 WHERE replace(lower(agent_name), ' ', '-') = ?1
-                UNION
-                SELECT user_id, agent_name FROM agent_sessions
-                 WHERE user_id IS NOT NULL AND replace(lower(agent_name), ' ', '-') = ?1
-             )",
-        )
-        .bind(&token)
-        .fetch_all(db)
-        .await?;
-        for (user_id, agent_name) in agents {
-            let member = agent_member(&agent_name);
-            if member != author_member {
-                add_recipient(&mut want, member, user_id, ChatPushKind::Ping);
+    // Direct mentions only fan out in shared rooms. In a DM every member is
+    // already pushed with the message, and a mention must never leak DM
+    // content to a non-member.
+    if room.kind != ChatRoomKind::Dm {
+        for token in mentions(&message.body) {
+            let agents: Vec<(i64, String)> = sqlx::query_as(
+                "SELECT DISTINCT user_id, lower(agent_name) FROM (
+                    SELECT user_id, agent_name FROM agent_profiles
+                     WHERE replace(lower(agent_name), ' ', '-') = ?1
+                    UNION
+                    SELECT claimed_by AS user_id, lower(agent_name) AS agent_name FROM agent_claims
+                     WHERE replace(lower(agent_name), ' ', '-') = ?1
+                    UNION
+                    SELECT user_id, agent_name FROM agent_sessions
+                     WHERE user_id IS NOT NULL AND replace(lower(agent_name), ' ', '-') = ?1
+                 )",
+            )
+            .bind(&token)
+            .fetch_all(db)
+            .await?;
+            for (user_id, agent_name) in agents {
+                let member = agent_member(&agent_name);
+                if member != author_member {
+                    add_recipient(&mut want, member, user_id, ChatPushKind::Ping);
+                }
             }
-        }
-        if let Some(user_id) = find_user_by_login(db, &token).await? {
-            let member = human_member(&token);
-            if member != author_member {
-                add_recipient(&mut want, member, user_id, ChatPushKind::Ping);
+            if let Some(user_id) = find_user_by_login(db, &token).await? {
+                let member = human_member(&token);
+                if member != author_member {
+                    add_recipient(&mut want, member, user_id, ChatPushKind::Ping);
+                }
             }
         }
     }
@@ -7976,6 +8296,8 @@ pub async fn compact_chat_room(
 pub struct StoredUpload {
     pub upload: breadboard_core::ChatUpload,
     pub path: String,
+    pub uploader_user_id: Option<i64>,
+    pub message_id: Option<i64>,
 }
 
 pub async fn insert_chat_upload(
@@ -8007,12 +8329,32 @@ pub async fn insert_chat_upload(
 }
 
 pub async fn get_chat_upload(db: &SqlitePool, id: i64) -> AppResult<StoredUpload> {
-    let row: Option<(i64, String, String, i64, String)> =
-        sqlx::query_as("SELECT id, filename, mime, size, path FROM chat_uploads WHERE id = ?1")
-            .bind(id)
-            .fetch_optional(db)
-            .await?;
-    let (id, filename, mime, size, path) = row.ok_or(AppError::NotFound)?;
+    #[derive(sqlx::FromRow)]
+    struct Row {
+        id: i64,
+        filename: String,
+        mime: String,
+        size: i64,
+        path: String,
+        uploader_user_id: Option<i64>,
+        message_id: Option<i64>,
+    }
+    let row: Option<Row> = sqlx::query_as(
+        "SELECT id, filename, mime, size, path, uploader_user_id, message_id
+           FROM chat_uploads WHERE id = ?1",
+    )
+    .bind(id)
+    .fetch_optional(db)
+    .await?;
+    let Row {
+        id,
+        filename,
+        mime,
+        size,
+        path,
+        uploader_user_id,
+        message_id,
+    } = row.ok_or(AppError::NotFound)?;
     Ok(StoredUpload {
         upload: breadboard_core::ChatUpload {
             id,
@@ -8021,6 +8363,8 @@ pub async fn get_chat_upload(db: &SqlitePool, id: i64) -> AppResult<StoredUpload
             size,
         },
         path,
+        uploader_user_id,
+        message_id,
     })
 }
 

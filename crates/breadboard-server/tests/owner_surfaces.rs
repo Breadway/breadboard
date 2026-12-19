@@ -76,6 +76,33 @@ async fn non_owner_cannot_reach_agent_chat_usage_or_operator_surfaces() {
         );
     }
 
+    // Triggering an instance-wide reconcile pass uses the service credential
+    // across every enabled repo, so it is owner-only as well.
+    assert_eq!(
+        status(
+            &c,
+            &base,
+            reqwest::Method::POST,
+            "/api/sync/reconcile",
+            &other
+        )
+        .await,
+        reqwest::StatusCode::FORBIDDEN,
+        "reconcile must be owner-only"
+    );
+    assert_eq!(
+        status(
+            &c,
+            &base,
+            reqwest::Method::POST,
+            "/api/sync/reconcile",
+            &owner
+        )
+        .await,
+        reqwest::StatusCode::ACCEPTED,
+        "the owner can still trigger reconcile"
+    );
+
     // Registration is open to a scoped user; it creates an agent they own.
     assert_ne!(
         status(
