@@ -60,8 +60,8 @@ pub async fn start(State(app): State<AppState>) -> AppResult<Json<StartResponse>
     )
     .bind(&device_code)
     .bind(&user_code)
-    .bind(now.to_rfc3339())
-    .bind(expires.to_rfc3339())
+    .bind(crate::timestamps::format(now))
+    .bind(crate::timestamps::format(expires))
     .execute(&app.db)
     .await?;
 
@@ -120,7 +120,7 @@ async fn poll_inner(app: &AppState, device_code: &str) -> AppResult<PollOutcome>
     // secret is stored in device_codes, and the write transaction serializes
     // concurrent polls so exactly one poll receives the token.
     let token = random_token();
-    let now = Utc::now().to_rfc3339();
+    let now = crate::timestamps::now();
     sqlx::query(
         "INSERT INTO api_tokens (user_id, name, token_hash, created_at, principal_kind)
          VALUES (?1, 'cli', ?2, ?3, 'human')",
@@ -235,7 +235,7 @@ pub async fn approve(
 /// Remove expired device codes and web sessions. Runs hourly so abandoned
 /// rows do not accumulate when nobody polls the code again.
 pub async fn sweep_expired(db: &sqlx::SqlitePool) -> AppResult<(u64, u64)> {
-    let now = Utc::now().to_rfc3339();
+    let now = crate::timestamps::now();
     let codes = sqlx::query(
         "DELETE FROM device_codes
           WHERE julianday(expires_at) IS NULL OR julianday(expires_at) <= julianday(?1)",

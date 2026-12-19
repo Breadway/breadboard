@@ -100,7 +100,7 @@ impl AgentEventInsert {
 }
 
 fn now_rfc3339() -> String {
-    Utc::now().to_rfc3339()
+    crate::timestamps::now()
 }
 
 /// Append one event. The caller owns the action; a returned error is a real
@@ -207,7 +207,7 @@ fn parse_bound(value: Option<&str>, label: &str) -> AppResult<Option<String>> {
     };
     let parsed = DateTime::parse_from_rfc3339(raw)
         .map_err(|_| AppError::bad_request(format!("{label} must be an RFC 3339 timestamp")))?;
-    Ok(Some(parsed.with_timezone(&Utc).to_rfc3339()))
+    Ok(Some(crate::timestamps::format(parsed.with_timezone(&Utc))))
 }
 
 fn parse_kinds(value: Option<&str>) -> AppResult<String> {
@@ -300,7 +300,7 @@ pub async fn list_agent_events(
 
 /// Delete rows older than the retention window. Runs at startup and daily.
 pub async fn prune_agent_events(db: &SqlitePool, retain_days: i64) -> AppResult<u64> {
-    let cutoff = (Utc::now() - chrono::Duration::days(retain_days.max(1))).to_rfc3339();
+    let cutoff = crate::timestamps::format(Utc::now() - chrono::Duration::days(retain_days.max(1)));
     let deleted = sqlx::query("DELETE FROM agent_events WHERE at < ?1")
         .bind(cutoff)
         .execute(db)
