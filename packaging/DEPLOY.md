@@ -160,11 +160,11 @@ Stop the server and backup sidecar, chown the volume through a one-off root
 container, then start the new image and verify health:
 
 ```sh
-docker compose -f packaging/compose.yaml --project-directory . stop breadboard litestream
-docker compose -f packaging/compose.yaml --project-directory . run --rm --no-deps \
+docker compose -f packaging/compose.yaml -f packaging/compose.override.yaml --project-directory . stop breadboard litestream
+docker compose -f packaging/compose.yaml -f packaging/compose.override.yaml --project-directory . run --rm --no-deps \
   --user 0 --entrypoint sh breadboard -c \
   'chown -R 10001:10001 /var/lib/breadboard'
-docker compose -f packaging/compose.yaml --project-directory . up -d --build
+docker compose -f packaging/compose.yaml -f packaging/compose.override.yaml --project-directory . up -d --build
 curl -fsS http://127.0.0.1:7280/healthz
 ```
 
