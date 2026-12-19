@@ -21,8 +21,6 @@ dbs:
       # that is itself backed up), not the same volume as the live database.
       - type: file
         path: /var/backups/breadboard/litestream
-        retention: 168h            # keep 7 days of restore points
-        snapshot-interval: 24h     # a fresh full snapshot once a day
 
       # Optional off-box replica. Uncomment and fill in for an S3-compatible
       # target (MinIO / Backblaze B2 / Cloudflare R2 / AWS S3). Credentials
@@ -35,3 +33,8 @@ dbs:
       #   region: auto
       #   retention: 168h
       #   snapshot-interval: 24h
+
+# Litestream 0.5: snapshot retention replaces the old per-replica keys.
+snapshot:
+  interval: 24h
+  retention: 168h

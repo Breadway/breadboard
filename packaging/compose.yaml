@@ -78,7 +78,7 @@ services:
   # other files it creates on the shared volume are root-owned; see the
   # ownership handoff and follow-up note in packaging/DEPLOY.md.
   litestream:
-    image: litestream/litestream:0.3.13
+    image: litestream/litestream:0.5.21@sha256:6b1f965e3f8d6bc6b8b6664f956526b340e10b5f7ae04dc2b51c9cbce097d1a1
     container_name: breadboard-litestream
     restart: unless-stopped
     command: ["replicate"]
