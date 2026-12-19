@@ -1964,8 +1964,8 @@ pub async fn move_issue_project(
 ) -> AppResult<(Issue, Option<ForgejoRef>)> {
     let before = get_issue_by_key(db, key).await?;
     if before.project_id == new_project.id {
-        let old_ref = before.forgejo_ref.clone();
-        return Ok((before, old_ref));
+        // Same project: no key allocation and no old remote link to close.
+        return Ok((before, None));
     }
     let old_ref = before.forgejo_ref.clone();
 
