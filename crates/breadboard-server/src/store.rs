@@ -791,6 +791,28 @@ pub async fn delete_epic(db: &SqlitePool, id: i64) -> AppResult<()> {
     Ok(())
 }
 
+pub(crate) fn empty_epic_progress() -> [(String, i64); 5] {
+    [
+        ("backlog".into(), 0),
+        ("todo".into(), 0),
+        ("doing".into(), 0),
+        ("review".into(), 0),
+        ("done".into(), 0),
+    ]
+}
+
+fn fill_epic_progress(
+    mut counts: [(String, i64); 5],
+    rows: &[(String, i64)],
+) -> [(String, i64); 5] {
+    for (status, n) in rows {
+        if let Some((_, slot)) = counts.iter_mut().find(|(name, _)| name == status) {
+            *slot = *n;
+        }
+    }
+    counts
+}
+
 /// Per-status child-issue counts for an epic (or, with `epic_id = None`, for
 /// issues with no epic; the backlog).
 pub async fn epic_progress(db: &SqlitePool, epic_id: i64) -> AppResult<[(String, i64); 5]> {
@@ -799,19 +821,44 @@ pub async fn epic_progress(db: &SqlitePool, epic_id: i64) -> AppResult<[(String,
             .bind(epic_id)
             .fetch_all(db)
             .await?;
-    let count = |s: &str| {
-        rows.iter()
-            .find(|(st, _)| st == s)
-            .map(|(_, n)| *n)
-            .unwrap_or(0)
-    };
-    Ok([
-        ("backlog".into(), count("backlog")),
-        ("todo".into(), count("todo")),
-        ("doing".into(), count("doing")),
-        ("review".into(), count("review")),
-        ("done".into(), count("done")),
-    ])
+    Ok(fill_epic_progress(empty_epic_progress(), &rows))
+}
+
+/// Per-status child-issue counts for many epics in one grouped query. Every
+/// requested id is present in the map, with zero counts when it has no
+/// children.
+pub async fn epic_progress_for(
+    db: &SqlitePool,
+    epic_ids: &[i64],
+) -> AppResult<HashMap<i64, [(String, i64); 5]>> {
+    let mut out: HashMap<i64, [(String, i64); 5]> = epic_ids
+        .iter()
+        .map(|id| (*id, empty_epic_progress()))
+        .collect();
+    if epic_ids.is_empty() {
+        return Ok(out);
+    }
+    let ids_json = serde_json::to_string(epic_ids)
+        .map_err(|error| AppError::Other(anyhow::anyhow!("encoding epic ids: {error}")))?;
+    let rows: Vec<(i64, String, i64)> = sqlx::query_as(
+        "SELECT epic_id, status, COUNT(*)
+           FROM issues
+          WHERE epic_id IN (SELECT value FROM json_each(?1))
+          GROUP BY epic_id, status",
+    )
+    .bind(&ids_json)
+    .fetch_all(db)
+    .await?;
+    let mut grouped: HashMap<i64, Vec<(String, i64)>> = HashMap::new();
+    for (epic_id, status, n) in rows {
+        grouped.entry(epic_id).or_default().push((status, n));
+    }
+    for (epic_id, counts) in grouped {
+        if let Some(slot) = out.get_mut(&epic_id) {
+            *slot = fill_epic_progress(empty_epic_progress(), &counts);
+        }
+    }
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -3171,10 +3218,16 @@ pub async fn list_issue_claims(db: &SqlitePool, issue_id: i64) -> AppResult<Vec<
 }
 
 pub async fn list_claims(db: &SqlitePool) -> AppResult<Vec<AgentClaim>> {
+    list_claims_filtered(db, None).await
+}
+
+async fn list_claims_filtered(db: &SqlitePool, agent: Option<&str>) -> AppResult<Vec<AgentClaim>> {
     let rows: Vec<AgentClaimRow> = sqlx::query_as(&format!(
-        "{} ORDER BY c.mode = 'intent', c.last_heartbeat DESC",
+        "{} WHERE lower(c.agent_name) = COALESCE(?1, lower(c.agent_name))
+            ORDER BY c.mode = 'intent', c.last_heartbeat DESC",
         agent_claim_join()
     ))
+    .bind(agent)
     .fetch_all(db)
     .await?;
     Ok(rows.into_iter().map(Into::into).collect())
@@ -5106,12 +5159,18 @@ struct LatestLaunchRow {
     created_at: String,
 }
 
-async fn latest_agent_launches(db: &SqlitePool) -> AppResult<Vec<LatestLaunchRow>> {
+async fn latest_agent_launches(
+    db: &SqlitePool,
+    agent: Option<&str>,
+) -> AppResult<Vec<LatestLaunchRow>> {
     let rows = sqlx::query_as(
         "SELECT agent_name, id, machine, area, model, persistent, restart_policy, status,
                 error, requested_by, requested_by_login, created_at
-           FROM agent_launches ORDER BY id DESC",
+           FROM agent_launches
+          WHERE lower(agent_name) = COALESCE(?1, lower(agent_name))
+          ORDER BY id DESC",
     )
+    .bind(agent)
     .fetch_all(db)
     .await?;
     Ok(rows)
@@ -6028,17 +6087,45 @@ pub async fn agent_roster_with_window(
     ephemeral_prune_after_hours: u64,
     subagent_prune_after_hours: u64,
 ) -> AppResult<Vec<AgentRosterEntry>> {
-    let claims = list_claims(db).await?;
-    let usage = claim_usage(db).await?;
-    let chat_members: std::collections::HashSet<String> =
-        sqlx::query_scalar("SELECT member FROM chat_room_members WHERE member LIKE 'agent:%'")
-            .fetch_all(db)
-            .await?
-            .into_iter()
-            .collect();
-    let open_reviewers: std::collections::HashSet<String> = sqlx::query_scalar(
-        "SELECT DISTINCT lower(reviewer) FROM review_requests WHERE state != 'approved'",
+    agent_roster_filtered(
+        db,
+        limits,
+        prune_after_hours,
+        ephemeral_prune_after_hours,
+        subagent_prune_after_hours,
+        None,
     )
+    .await
+}
+
+async fn agent_roster_filtered(
+    db: &SqlitePool,
+    limits: &ClaimLimits,
+    prune_after_hours: u64,
+    ephemeral_prune_after_hours: u64,
+    subagent_prune_after_hours: u64,
+    agent: Option<&str>,
+) -> AppResult<Vec<AgentRosterEntry>> {
+    let claims = list_claims_filtered(db, agent).await?;
+    let usage = claim_usage(db).await?;
+    let chat_member_filter: Option<String> =
+        agent.map(|name| format!("agent:{}", name.to_lowercase()));
+    let chat_members: std::collections::HashSet<String> = sqlx::query_scalar(
+        "SELECT member FROM chat_room_members
+          WHERE member LIKE 'agent:%'
+            AND member = COALESCE(?1, member)",
+    )
+    .bind(chat_member_filter)
+    .fetch_all(db)
+    .await?
+    .into_iter()
+    .collect();
+    let open_reviewers: std::collections::HashSet<String> = sqlx::query_scalar(
+        "SELECT DISTINCT lower(reviewer) FROM review_requests
+          WHERE state != 'approved'
+            AND lower(reviewer) = COALESCE(?1, lower(reviewer))",
+    )
+    .bind(agent)
     .fetch_all(db)
     .await?
     .into_iter()
@@ -6048,17 +6135,27 @@ pub async fn agent_roster_with_window(
                 u.login AS login
            FROM agent_profiles p
            JOIN users u ON u.id = p.user_id
+          WHERE lower(p.agent_name) = COALESCE(?1, lower(p.agent_name))
           ORDER BY p.updated_at ASC",
     )
+    .bind(agent)
     .fetch_all(db)
     .await?;
-    let sessions: Vec<AgentSessionRow> =
-        sqlx::query_as(&agent_session_join()).fetch_all(db).await?;
+    let session_sql = format!(
+        "{} WHERE lower(s.agent_name) = COALESCE(?1, lower(s.agent_name))",
+        agent_session_join()
+    );
+    let sessions: Vec<AgentSessionRow> = sqlx::query_as(&session_sql)
+        .bind(agent)
+        .fetch_all(db)
+        .await?;
     let hidden: Vec<AgentHiddenRow> = sqlx::query_as(
         "SELECT h.agent_name, h.hidden_by, u.login AS hidden_by_login, h.hidden_at
            FROM agent_hidden h
-           LEFT JOIN users u ON u.id = h.hidden_by",
+           LEFT JOIN users u ON u.id = h.hidden_by
+          WHERE lower(h.agent_name) = COALESCE(?1, lower(h.agent_name))",
     )
+    .bind(agent)
     .fetch_all(db)
     .await?;
 
@@ -6164,8 +6261,11 @@ pub async fn agent_roster_with_window(
             "SELECT d.agent_name, d.id, i.key AS issue_key, i.title AS issue_title, d.note,
                     d.dispatched_by_login, d.dispatched_by_agent_name
                FROM issue_dispatches d JOIN issues i ON i.id = d.issue_id
-              WHERE d.status = 'active' ORDER BY d.id ASC",
+              WHERE d.status = 'active'
+                AND lower(d.agent_name) = COALESCE(?1, lower(d.agent_name))
+              ORDER BY d.id ASC",
         )
+        .bind(agent)
         .fetch_all(db)
         .await?;
         for row in queued {
@@ -6187,7 +6287,7 @@ pub async fn agent_roster_with_window(
     // launch still gets a card so the failure is visible where the operator
     // looks for the agent.
     {
-        let launches = latest_agent_launches(db).await?;
+        let launches = latest_agent_launches(db, agent).await?;
         let mut seen: HashSet<String> = HashSet::new();
         for launch in &launches {
             let key = launch.agent_name.to_lowercase();
@@ -6303,40 +6403,46 @@ pub async fn agent_roster_with_window(
     // session id. An unresolvable name or unregistered parent keeps only the
     // raw link, so the UI can show it instead of dropping the edge. This never
     // participates in sorting.
-    let by_session: HashMap<String, String> = roster
-        .iter()
-        .filter_map(|entry| {
-            entry
-                .session_id
-                .as_ref()
-                .map(|session| (session.clone(), entry.agent_name.clone()))
-        })
-        .collect();
-    let by_name: HashMap<String, Option<String>> = roster
-        .iter()
-        .map(|entry| (entry.agent_name.to_lowercase(), entry.session_id.clone()))
-        .collect();
-    for entry in &mut roster {
-        if let Some(parent) = entry
-            .parent_agent_name
-            .as_deref()
-            .map(str::trim)
-            .filter(|parent| !parent.is_empty())
-            .map(str::to_lowercase)
-        {
-            if let Some(session) = by_name.get(&parent) {
-                if parent != entry.agent_name {
-                    entry.orchestrator = Some(parent);
-                    entry.orchestrator_session_id = session.clone();
-                    continue;
+    if agent.is_some() {
+        for entry in &mut roster {
+            resolve_orchestrator_targeted(db, entry).await?;
+        }
+    } else {
+        let by_session: HashMap<String, String> = roster
+            .iter()
+            .filter_map(|entry| {
+                entry
+                    .session_id
+                    .as_ref()
+                    .map(|session| (session.clone(), entry.agent_name.clone()))
+            })
+            .collect();
+        let by_name: HashMap<String, Option<String>> = roster
+            .iter()
+            .map(|entry| (entry.agent_name.to_lowercase(), entry.session_id.clone()))
+            .collect();
+        for entry in &mut roster {
+            if let Some(parent) = entry
+                .parent_agent_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|parent| !parent.is_empty())
+                .map(str::to_lowercase)
+            {
+                if let Some(session) = by_name.get(&parent) {
+                    if parent != entry.agent_name {
+                        entry.orchestrator = Some(parent);
+                        entry.orchestrator_session_id = session.clone();
+                        continue;
+                    }
                 }
             }
-        }
-        if let Some(parent) = entry.parent_session_id.clone() {
-            if let Some(orchestrator) = by_session.get(&parent) {
-                if orchestrator != &entry.agent_name {
-                    entry.orchestrator = Some(orchestrator.clone());
-                    entry.orchestrator_session_id = Some(parent);
+            if let Some(parent) = entry.parent_session_id.clone() {
+                if let Some(orchestrator) = by_session.get(&parent) {
+                    if orchestrator != &entry.agent_name {
+                        entry.orchestrator = Some(orchestrator.clone());
+                        entry.orchestrator_session_id = Some(parent);
+                    }
                 }
             }
         }
@@ -6363,16 +6469,92 @@ pub async fn agent_roster_with_window(
     Ok(roster)
 }
 
+/// Session id (if any) for a roster-visible agent name, without building the
+/// whole roster. `None` means the name is not on the roster; `Some(None)` means
+/// it is present via a claim, profile, dispatch or launch with no session row.
+async fn roster_name_session(db: &SqlitePool, name: &str) -> AppResult<Option<Option<String>>> {
+    let session: Option<Option<String>> = sqlx::query_scalar(
+        "SELECT session_id FROM agent_sessions
+          WHERE lower(agent_name) = lower(?1)
+          ORDER BY last_seen DESC, agent_name ASC
+          LIMIT 1",
+    )
+    .bind(name)
+    .fetch_optional(db)
+    .await?;
+    if let Some(session_id) = session {
+        return Ok(Some(session_id));
+    }
+    let exists: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM (
+            SELECT 1 FROM agent_claims WHERE lower(agent_name) = lower(?1)
+            UNION ALL
+            SELECT 1 FROM agent_profiles WHERE lower(agent_name) = lower(?1)
+            UNION ALL
+            SELECT 1 FROM issue_dispatches
+             WHERE status = 'active' AND lower(agent_name) = lower(?1)
+            UNION ALL
+            SELECT 1 FROM agent_launches WHERE lower(agent_name) = lower(?1)
+         ) LIMIT 1",
+    )
+    .bind(name)
+    .fetch_optional(db)
+    .await?;
+    Ok(exists.map(|_| None))
+}
+
+/// Resolve one roster entry's orchestrator with targeted lookups, matching
+/// the full-roster resolution rules without loading other entries.
+async fn resolve_orchestrator_targeted(
+    db: &SqlitePool,
+    entry: &mut AgentRosterEntry,
+) -> AppResult<()> {
+    if let Some(parent) = entry
+        .parent_agent_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|parent| !parent.is_empty())
+        .map(str::to_lowercase)
+    {
+        if parent != entry.agent_name {
+            if let Some(session) = roster_name_session(db, &parent).await? {
+                entry.orchestrator = Some(parent);
+                entry.orchestrator_session_id = session;
+                return Ok(());
+            }
+        }
+    }
+    if let Some(parent) = entry.parent_session_id.clone() {
+        if let Some(orchestrator) = agent_name_for_session(db, &parent)
+            .await?
+            .map(|name| name.to_lowercase())
+        {
+            if orchestrator != entry.agent_name {
+                entry.orchestrator = Some(orchestrator);
+                entry.orchestrator_session_id = Some(parent);
+            }
+        }
+    }
+    Ok(())
+}
+
 pub async fn roster_entry(
     db: &SqlitePool,
     name: &str,
     limits: &ClaimLimits,
 ) -> AppResult<Option<AgentRosterEntry>> {
     let name = names::normalize(name);
-    Ok(agent_roster(db, limits)
-        .await?
-        .into_iter()
-        .find(|entry| entry.agent_name == name))
+    Ok(agent_roster_filtered(
+        db,
+        limits,
+        AGENT_ABANDONED_AFTER_HOURS,
+        AGENT_EPHEMERAL_AFTER_HOURS,
+        AGENT_SUBAGENT_AFTER_HOURS,
+        Some(&name),
+    )
+    .await?
+    .into_iter()
+    .next())
 }
 
 /// Append a claim lifecycle row to the issue's activity timeline. Heartbeats

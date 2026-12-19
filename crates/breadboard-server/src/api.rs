@@ -88,14 +88,18 @@ pub struct EpicView {
     total: i64,
 }
 
-async fn epic_view(app: &AppState, epic: Epic) -> AppResult<EpicView> {
-    let counts = store::epic_progress(&app.db, epic.id).await?;
-    let total = counts.iter().map(|(_, n)| n).sum();
-    Ok(EpicView {
+fn epic_view_with_progress(epic: Epic, counts: [(String, i64); 5]) -> EpicView {
+    let total = counts.iter().map(|(_, n)| *n).sum();
+    EpicView {
         epic,
         progress: counts.into_iter().collect(),
         total,
-    })
+    }
+}
+
+async fn epic_view(app: &AppState, epic: Epic) -> AppResult<EpicView> {
+    let counts = store::epic_progress(&app.db, epic.id).await?;
+    Ok(epic_view_with_progress(epic, counts))
 }
 
 async fn require_epic_access(
@@ -122,10 +126,18 @@ pub async fn list_epics(
     user: AuthUser,
 ) -> AppResult<Json<Vec<EpicView>>> {
     let owner = auth::is_instance_owner(&app, user.0.id).await?;
-    let mut out = Vec::new();
-    for e in store::list_epics_for(&app.db, user.0.id, owner).await? {
-        out.push(epic_view(&app, e).await?);
-    }
+    let epics = store::list_epics_for(&app.db, user.0.id, owner).await?;
+    let ids: Vec<i64> = epics.iter().map(|epic| epic.id).collect();
+    let mut progress = store::epic_progress_for(&app.db, &ids).await?;
+    let out = epics
+        .into_iter()
+        .map(|epic| {
+            let counts = progress
+                .remove(&epic.id)
+                .unwrap_or_else(store::empty_epic_progress);
+            epic_view_with_progress(epic, counts)
+        })
+        .collect();
     Ok(Json(out))
 }
 
