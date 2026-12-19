@@ -58,6 +58,9 @@ services:
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
+      # Existing volumes from the old root-running image are root-owned; run
+      # the uid 10001 ownership handoff in packaging/DEPLOY.md Updating before
+      # starting this image on an existing deployment.
       - breadboard-data:/var/lib/breadboard
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:7280/healthz"]
@@ -71,6 +74,9 @@ services:
   # changes to the replica configured in packaging/litestream.yml. The default
   # replica is a file replica under /var/backups/breadboard, bind-mounted from
   # BREADBOARD_BACKUP_DIR on the host. Restore procedure: packaging/DEPLOY.md.
+  # Litestream still runs as its image default root user, so shadow WAL and
+  # other files it creates on the shared volume are root-owned; see the
+  # ownership handoff and follow-up note in packaging/DEPLOY.md.
   litestream:
     image: litestream/litestream:0.3.13
     container_name: breadboard-litestream
@@ -89,4 +95,5 @@ services:
       - breadboard
 
 volumes:
+  # Existing root-owned volumes need the chown handoff in packaging/DEPLOY.md.
   breadboard-data:
