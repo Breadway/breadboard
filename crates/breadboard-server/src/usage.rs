@@ -353,12 +353,11 @@ pub async fn import_now(
 /// Start the periodic importer. Does nothing when no database path is
 /// configured. A missing file is not an error: the agent host may simply not
 /// have written one yet.
-pub fn spawn_importer(state: AppState) {
-    let Some(path) = state.config.usage.opencode_db.clone() else {
-        return;
-    };
+pub fn spawn_importer(state: AppState) -> Option<tokio::task::JoinHandle<()>> {
+    let path = state.config.usage.opencode_db.clone()?;
     let minutes = state.config.usage.import_interval_mins.max(1);
-    tokio::spawn(async move {
+    let mut shutdown = state.shutdown.subscribe();
+    Some(tokio::spawn(async move {
         let mut tick = tokio::time::interval(StdDuration::from_secs(minutes * 60));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         // Skip the interval's immediate first tick: importing 100k+ OpenCode
@@ -366,7 +365,16 @@ pub fn spawn_importer(state: AppState) {
         // probes. The on-demand route still imports immediately.
         tick.tick().await;
         loop {
-            tick.tick().await;
+            if *shutdown.borrow() {
+                break;
+            }
+            tokio::select! {
+                _ = crate::shutdown::cancelled(&mut shutdown) => break,
+                _ = tick.tick() => {}
+            }
+            if *shutdown.borrow() {
+                break;
+            }
             if !path.exists() {
                 tracing::debug!(path = %path.display(), "usage importer: no OpenCode database yet");
                 continue;
@@ -383,7 +391,7 @@ pub fn spawn_importer(state: AppState) {
                 }
             }
         }
-    });
+    }))
 }
 
 // ---------------------------------------------------------------------------
@@ -612,7 +620,11 @@ async fn read_source_watermarks(source: &sqlx::SqlitePool) -> AppResult<SourceWa
     .await
     .unwrap_or(0);
     let can_skip = has_time_updated > 0;
-    let message_ts = if can_skip { "time_updated" } else { "time_created" };
+    let message_ts = if can_skip {
+        "time_updated"
+    } else {
+        "time_created"
+    };
     let message_rows: Vec<(String, i64, i64)> = sqlx::query_as(&format!(
         "SELECT session_id, COALESCE(MAX({message_ts}), 0), COUNT(*)
            FROM session_message
@@ -1295,8 +1307,14 @@ async fn agent_summary(
 
     let now = Utc::now();
     let month_from = bucket_start(now - chrono::Duration::days(30));
-    let allowance_rows =
-        allowance_buckets(db, UsageScope::Agent(&name), billing, &month_from).await?;
+    let allowance_from = allowance_range_start(window.from.as_deref(), &month_from);
+    let allowance_rows = allowance_buckets(
+        db,
+        UsageScope::Agent(&name),
+        billing,
+        allowance_from.as_deref(),
+    )
+    .await?;
     let rollup = rollup_allowance(allowance_rows, billing, window, now, &month_from);
 
     let totals = totals_from_rows(
@@ -1441,8 +1459,14 @@ async fn issue_summary(
 
     let now = Utc::now();
     let month_from = bucket_start(now - chrono::Duration::days(30));
-    let allowance_rows =
-        allowance_buckets(db, UsageScope::Issue(key), billing, &month_from).await?;
+    let allowance_from = allowance_range_start(window.from.as_deref(), &month_from);
+    let allowance_rows = allowance_buckets(
+        db,
+        UsageScope::Issue(key),
+        billing,
+        allowance_from.as_deref(),
+    )
+    .await?;
     let rollup = rollup_allowance(allowance_rows, billing, window, now, &month_from);
 
     let totals = totals_from_rows(
@@ -1496,6 +1520,18 @@ enum UsageScope<'a> {
     Issue(&'a str),
 }
 
+/// Fetch allowance rows from the earlier of the selected window start and the
+/// rolling monthly window, so a range longer than 30 days keeps its full
+/// allowance total while the monthly window still reads from its own start.
+/// `None` (range all) fetches the full history.
+fn allowance_range_start(window_from: Option<&str>, month_from: &str) -> Option<String> {
+    match window_from {
+        Some(from) if from < month_from => Some(from.to_string()),
+        Some(_) => Some(month_from.to_string()),
+        None => None,
+    }
+}
+
 /// Providers configured with allowance billing, lowercased for a SQL `IN`.
 fn allowance_provider_keys(billing: &UsageConfig) -> Vec<String> {
     let mut keys: Vec<String> = billing
@@ -1509,14 +1545,14 @@ fn allowance_provider_keys(billing: &UsageConfig) -> Vec<String> {
     keys
 }
 
-/// Allowance-provider buckets since the start of the rolling monthly cycle.
-/// Billing is computed in Rust so a config change re-interprets history with no
-/// re-import.
+/// Allowance-provider buckets since the requested lower bound (the earlier of
+/// the selected range start and the rolling monthly cycle). Billing is
+/// computed in Rust so a config change re-interprets history with no re-import.
 async fn allowance_buckets(
     db: &sqlx::SqlitePool,
     scope: UsageScope<'_>,
     billing: &UsageConfig,
-    month_from: &str,
+    from: Option<&str>,
 ) -> AppResult<Vec<AllowanceBucketRow>> {
     let providers = allowance_provider_keys(billing);
     if providers.is_empty() {
@@ -1537,7 +1573,7 @@ async fn allowance_buckets(
                 "SELECT {RESOLVED_AGENT_SQL} AS agent_name, u.provider, u.model, u.day, {sums}
                    FROM usage_sessions u
                   WHERE lower({RESOLVED_AGENT_SQL}) = lower(?1)
-                    AND u.day >= ?2
+                    AND u.day >= COALESCE(?2, '')
                     AND lower(u.provider) IN ({list})
                   GROUP BY {RESOLVED_AGENT_SQL}, u.provider, u.model, u.day"
             ),
@@ -1550,7 +1586,7 @@ async fn allowance_buckets(
                    JOIN usage_issue_links c ON c.session_id = u.session_id
                    JOIN issues i ON i.id = c.issue_id
                   WHERE i.key = ?1
-                    AND u.day >= ?2
+                    AND u.day >= COALESCE(?2, '')
                     AND lower(u.provider) IN ({list})
                   GROUP BY {RESOLVED_AGENT_SQL}, u.provider, u.model, u.day"
             ),
@@ -1559,7 +1595,7 @@ async fn allowance_buckets(
     };
     let mut query = sqlx::query_as::<_, AllowanceBucketRow>(&sql)
         .bind(subject)
-        .bind(month_from);
+        .bind(from);
     for provider in &providers {
         query = query.bind(provider);
     }
@@ -1631,8 +1667,8 @@ fn rollup_allowance(
             model: row.model.clone(),
             ..AllowanceModelAcc::default()
         });
-        acc.range_tokens += tokens.total();
         if in_range {
+            acc.range_tokens += tokens.total();
             acc.range_usd += charge.usd;
             acc.range_unrated += charge.unrated_tokens;
         }
@@ -1642,7 +1678,9 @@ fn rollup_allowance(
         if row.day >= week_from {
             acc.week_usd += charge.usd;
         }
-        acc.month_usd += charge.usd;
+        if row.day.as_str() >= month_from {
+            acc.month_usd += charge.usd;
+        }
 
         if in_range {
             let agent = by_agent.entry(row.agent_name.clone()).or_default();
@@ -2211,7 +2249,7 @@ async fn load_threshold(db: &sqlx::SqlitePool, default_threshold: f64) -> AppRes
 }
 
 fn now_rfc3339() -> String {
-    Utc::now().to_rfc3339()
+    crate::timestamps::now()
 }
 
 #[cfg(test)]
