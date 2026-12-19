@@ -7,7 +7,6 @@
 
 use std::path::{Component, Path as FsPath};
 
-use axum::body::Body;
 use axum::extract::{Multipart, Path, State};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::Response;
@@ -224,17 +223,27 @@ pub async fn purge_expired(state: &AppState) -> AppResult<usize> {
 
 /// Startup sweep plus a daily re-check. Expired evidence is removed on both
 /// the database row and the file, never just hidden.
-pub fn spawn_expiry_sweep(state: AppState) {
+pub fn spawn_expiry_sweep(state: AppState) -> tokio::task::JoinHandle<()> {
+    let mut shutdown = state.shutdown.subscribe();
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(24 * 60 * 60));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
-            tick.tick().await;
+            if *shutdown.borrow() {
+                break;
+            }
+            tokio::select! {
+                _ = crate::shutdown::cancelled(&mut shutdown) => break,
+                _ = tick.tick() => {}
+            }
+            if *shutdown.borrow() {
+                break;
+            }
             if let Err(error) = purge_expired(&state).await {
                 tracing::warn!(%error, "artifact expiry sweep failed");
             }
         }
-    });
+    })
 }
 
 fn safe_join(base: &FsPath, stored: &str) -> AppResult<std::path::PathBuf> {
@@ -322,18 +331,104 @@ pub(crate) struct UploadInput {
     pub session_id: Option<String>,
 }
 
+/// Metadata for a multipart upload whose bytes are already spooled on disk.
+pub(crate) struct UploadFileInput {
+    pub filename: String,
+    pub mime: Option<String>,
+    pub spooled: crate::files::SpooledFile,
+    pub kind: ArtifactKind,
+    pub comment_id: Option<i64>,
+    pub review_ref: Option<String>,
+    pub agent_name: Option<String>,
+    pub session_id: Option<String>,
+}
+
+struct ArtifactFields {
+    filename: String,
+    mime: Option<String>,
+    kind: ArtifactKind,
+    comment_id: Option<i64>,
+    review_ref: Option<String>,
+    agent_name: Option<String>,
+    session_id: Option<String>,
+}
+
+enum UploadSource {
+    Bytes(Vec<u8>),
+    Spooled(crate::files::SpooledFile),
+}
+
+impl UploadSource {
+    fn len(&self) -> usize {
+        match self {
+            UploadSource::Bytes(bytes) => bytes.len(),
+            UploadSource::Spooled(spooled) => spooled.size(),
+        }
+    }
+
+    async fn store(self, dest: &FsPath) -> AppResult<()> {
+        match self {
+            UploadSource::Bytes(bytes) => tokio::fs::write(dest, &bytes)
+                .await
+                .map_err(|e| AppError::Other(anyhow::anyhow!("writing artifact: {e}"))),
+            UploadSource::Spooled(spooled) => spooled
+                .persist_to(dest)
+                .await
+                .map_err(|e| AppError::Other(anyhow::anyhow!("writing artifact: {e}"))),
+        }
+    }
+}
+
 pub(crate) async fn save_artifact(
     app: &AppState,
     user: &AuthContext,
     key: &str,
     input: UploadInput,
 ) -> AppResult<IssueArtifact> {
+    let fields = ArtifactFields {
+        filename: input.filename,
+        mime: input.mime,
+        kind: input.kind,
+        comment_id: input.comment_id,
+        review_ref: input.review_ref,
+        agent_name: input.agent_name,
+        session_id: input.session_id,
+    };
+    save_artifact_source(app, user, key, fields, UploadSource::Bytes(input.bytes)).await
+}
+
+async fn save_artifact_file(
+    app: &AppState,
+    user: &AuthContext,
+    key: &str,
+    input: UploadFileInput,
+) -> AppResult<IssueArtifact> {
+    let fields = ArtifactFields {
+        filename: input.filename,
+        mime: input.mime,
+        kind: input.kind,
+        comment_id: input.comment_id,
+        review_ref: input.review_ref,
+        agent_name: input.agent_name,
+        session_id: input.session_id,
+    };
+    save_artifact_source(app, user, key, fields, UploadSource::Spooled(input.spooled)).await
+}
+
+async fn save_artifact_source(
+    app: &AppState,
+    user: &AuthContext,
+    key: &str,
+    input: ArtifactFields,
+    source: UploadSource,
+) -> AppResult<IssueArtifact> {
     let issue = store::get_issue_by_key(&app.db, key).await?;
-    if input.bytes.is_empty() {
+    let size = source.len();
+    if size == 0 {
         return Err(AppError::bad_request("file is empty"));
     }
     let limit = kind_limit(input.kind);
-    if input.bytes.len() > limit {
+    if size > limit {
         return Err(AppError::TooLarge(format!(
             "{} artifacts are limited to {} MB",
             input.kind.as_str(),
@@ -391,9 +486,7 @@ pub(crate) async fn save_artifact(
         storage_ext(&display, input.kind)
     );
     let full_path = safe_join(&app.config.uploads_dir(), &stored)?;
-    tokio::fs::write(&full_path, &input.bytes)
-        .await
-        .map_err(|e| AppError::Other(anyhow::anyhow!("writing artifact: {e}")))?;
+    source.store(&full_path).await?;
 
     let inserted = insert_artifact(
         &app.db,
@@ -403,7 +496,7 @@ pub(crate) async fn save_artifact(
         review_ref.as_deref(),
         &display,
         &mime,
-        input.bytes.len() as i64,
+        size as i64,
         &stored,
         &uploader_agent,
         session_id.as_deref(),
@@ -467,7 +560,7 @@ pub async fn upload(
     access::require_issue_edit(&app.db, user.user.id, &key).await?;
     let mut filename = "file".to_string();
     let mut mime = None;
-    let mut bytes = Vec::new();
+    let mut spooled = None;
     let mut kind = None;
     let mut comment_id = None;
     let mut review_ref = None;
@@ -475,7 +568,7 @@ pub async fn upload(
     let mut session_id = None;
     let mut seen_file = false;
 
-    while let Some(field) = multipart
+    while let Some(mut field) = multipart
         .next_field()
         .await
         .map_err(|e| AppError::bad_request(format!("bad multipart: {e}")))?
@@ -484,11 +577,24 @@ pub async fn upload(
             Some("file") => {
                 filename = field.file_name().unwrap_or("file").to_string();
                 mime = field.content_type().map(str::to_string);
-                bytes = field
-                    .bytes()
+                spooled = Some(
+                    crate::files::spool_field(
+                        &mut field,
+                        &app.config.uploads_dir(),
+                        MAX_ARTIFACT_BYTES,
+                    )
                     .await
-                    .map_err(|e| AppError::bad_request(format!("reading file: {e}")))?
-                    .to_vec();
+                    .map_err(|e| match e {
+                        crate::files::SpoolError::TooLarge => AppError::TooLarge(format!(
+                            "artifacts are limited to {} MB",
+                            MAX_ARTIFACT_BYTES / (1024 * 1024)
+                        )),
+                        crate::files::SpoolError::Io(e) => {
+                            AppError::Other(anyhow::anyhow!("writing upload: {e}"))
+                        }
+                        crate::files::SpoolError::Multipart(m) => AppError::bad_request(m),
+                    })?,
+                );
                 seen_file = true;
             }
             Some("kind") => {
@@ -544,14 +650,15 @@ pub async fn upload(
         return Err(AppError::bad_request("no file field"));
     }
     let kind = kind.ok_or_else(|| AppError::bad_request("kind is required"))?;
-    let saved = save_artifact(
+    let spooled = spooled.ok_or_else(|| AppError::bad_request("no file field"))?;
+    let saved = save_artifact_file(
         &app,
         &user,
         &key,
-        UploadInput {
+        UploadFileInput {
             filename,
             mime,
-            bytes,
+            spooled,
             kind,
             comment_id,
             review_ref,
@@ -637,7 +744,7 @@ pub async fn download(
         return Err(AppError::Expired);
     }
     let path = safe_join(&app.config.uploads_dir(), &stored.path)?;
-    let bytes = tokio::fs::read(&path)
+    let body = crate::files::stream_file_body(&path)
         .await
         .map_err(|_| AppError::NotFound)?;
     let raster =
@@ -664,6 +771,6 @@ pub async fn download(
         );
     }
     builder
-        .body(Body::from(bytes))
+        .body(body)
         .map_err(|e| AppError::Other(anyhow::anyhow!("building artifact response: {e}")))
 }

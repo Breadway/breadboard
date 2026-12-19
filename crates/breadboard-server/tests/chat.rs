@@ -1,6 +1,7 @@
 //! Chat: shared rooms, custom rooms, DMs, and agent/human authoring.
 
 mod common;
+use axum::{routing::post, Router};
 use common as tu;
 use serde_json::{json, Value};
 
@@ -345,6 +346,57 @@ async fn uploads_attach_to_messages() {
     assert_eq!(reuse.status(), 400);
 }
 
+/// Multipart uploads stream through a spool file and download in chunks, so a
+/// payload larger than one stream chunk round-trips byte for byte.
+#[tokio::test]
+async fn multipart_upload_streams_large_payload_and_downloads_intact() {
+    let app = tu::spawn().await;
+    let c = reqwest::Client::new();
+    let base = format!("http://{}", app.addr);
+    let auth = format!("Bearer {}", app.token);
+
+    let payload: Vec<u8> = (0..150_000).map(|i| (i % 251) as u8).collect();
+    let boundary = "----bb332stream";
+    let mut body = Vec::new();
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"blob.bin\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(&payload);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+    let upload: Value = c
+        .post(format!("{base}/api/chat/uploads"))
+        .header("authorization", &auth)
+        .header(
+            "content-type",
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(body)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let upload_id = upload["id"].as_i64().unwrap();
+    assert_eq!(upload["size"], payload.len() as i64);
+
+    let downloaded = c
+        .get(format!("{base}/api/chat/uploads/{upload_id}"))
+        .header("authorization", &auth)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(downloaded.status(), 200);
+    assert_eq!(
+        downloaded.bytes().await.unwrap().as_ref(),
+        payload.as_slice()
+    );
+}
+
 /// Read cursors: unread counts drop when a room is read, and your own
 /// messages never count as unread.
 #[tokio::test]
@@ -686,4 +738,118 @@ async fn zero_everyone_window_pings_every_agent() {
             "human:other"
         ]
     );
+}
+
+
+async fn fake_summary() -> axum::Json<Value> {
+    axum::Json(json!({
+        "choices": [{ "message": { "content": "compacted summary" } }]
+    }))
+}
+
+/// Compaction must not hide older messages that did not fit into the
+/// summary transcript window.
+#[tokio::test]
+async fn compaction_hides_only_messages_included_in_transcript() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = Router::new().route("/v1/chat/completions", post(fake_summary));
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    let app = tu::spawn_with_config(move |cfg| {
+        cfg.summary.url = format!("http://{addr}/v1/chat/completions");
+    })
+    .await;
+    let c = reqwest::Client::new();
+    let base = format!("http://{}", app.addr);
+    let auth = format!("Bearer {}", app.token);
+    setup(&c, &base, &auth).await;
+
+    // Lobby is a shared room. 13 bodies of 2000 chars overflow the 24,000
+    // char transcript budget, so the oldest messages cannot be included.
+    let mut message_ids = Vec::new();
+    for n in 0..13 {
+        let sent: Value = c
+            .post(format!("{base}/api/chat/messages"))
+            .header("authorization", &auth)
+            .json(&json!({
+                "body": format!("message {n} {}", "x".repeat(1980))
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        message_ids.push(sent["id"].as_i64().unwrap());
+    }
+    let rooms: Value = c
+        .get(format!("{base}/api/chat/rooms"))
+        .header("authorization", &auth)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let lobby = rooms
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == "lobby")
+        .unwrap();
+    let room_id = lobby["id"].as_i64().unwrap();
+
+    let compact = c
+        .post(format!("{base}/api/chat/rooms/{room_id}/compact"))
+        .header("authorization", &auth)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(compact.status(), 201);
+    let summary: Value = compact.json().await.unwrap();
+    assert_eq!(summary["body"], "compacted summary");
+    assert_eq!(summary["message_kind"], "summary");
+
+    let oldest = message_ids[0];
+    let newest = *message_ids.last().unwrap();
+    let oldest_compacted: Option<String> =
+        sqlx::query_scalar("SELECT compacted_at FROM chat_messages WHERE id = ?1")
+            .bind(oldest)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+    assert!(
+        oldest_compacted.is_none(),
+        "oldest message exceeded the transcript window and must stay visible"
+    );
+    let newest_compacted: Option<String> =
+        sqlx::query_scalar("SELECT compacted_at FROM chat_messages WHERE id = ?1")
+            .bind(newest)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+    assert!(
+        newest_compacted.is_some(),
+        "newest message was summarized and should be hidden"
+    );
+    let hidden: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM chat_messages
+          WHERE room_id = ?1 AND message_kind = 'message' AND compacted_at IS NOT NULL",
+    )
+    .bind(room_id)
+    .fetch_one(&app.db)
+    .await
+    .unwrap();
+    assert!(hidden > 0 && hidden < 13, "only the transcript subset hides: {hidden}");
+    let visible: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM chat_messages
+          WHERE room_id = ?1 AND message_kind = 'message' AND compacted_at IS NULL",
+    )
+    .bind(room_id)
+    .fetch_one(&app.db)
+    .await
+    .unwrap();
+    assert_eq!(visible, 13 - hidden, "unsummarized history remains visible");
 }

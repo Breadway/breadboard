@@ -301,6 +301,15 @@ where
     }
 }
 
+#[derive(sqlx::FromRow)]
+struct BearerTokenRow {
+    id: i64,
+    user_id: i64,
+    principal_kind: String,
+    principal_agent_name: Option<String>,
+    last_used: Option<String>,
+}
+
 /// Resolve a bearer token or session cookie to its authenticated context.
 /// Shared by the extractors and the owner-only route guard so both enforce
 /// the same credentials.
@@ -310,13 +319,21 @@ pub async fn authenticate_context(app: &AppState, headers: &HeaderMap) -> AppRes
     if let Some(value) = headers.get(header::AUTHORIZATION) {
         if let Some(token) = value.to_str().ok().and_then(|v| v.strip_prefix("Bearer ")) {
             let hash = sha256_hex(token.trim());
-            let row: Option<(i64, i64, String, Option<String>)> = sqlx::query_as(
-                "SELECT id, user_id, principal_kind, principal_agent_name FROM api_tokens WHERE token_hash = ?1",
+            let row: Option<BearerTokenRow> = sqlx::query_as(
+                "SELECT id, user_id, principal_kind, principal_agent_name, last_used
+                   FROM api_tokens WHERE token_hash = ?1",
             )
             .bind(&hash)
             .fetch_optional(&app.db)
             .await?;
-            if let Some((token_id, uid, kind, bound_agent_name)) = row {
+            if let Some(row) = row {
+                let BearerTokenRow {
+                    id: token_id,
+                    user_id: uid,
+                    principal_kind: kind,
+                    principal_agent_name: bound_agent_name,
+                    last_used,
+                } = row;
                 let Some(principal) = PrincipalKind::parse(&kind) else {
                     return Err(AppError::Unauthorized);
                 };
@@ -329,12 +346,23 @@ pub async fn authenticate_context(app: &AppState, headers: &HeaderMap) -> AppRes
                         .filter(|name| !name.is_empty()),
                     PrincipalKind::Human => None,
                 };
-                sqlx::query("UPDATE api_tokens SET last_used = ?2 WHERE token_hash = ?1")
-                    .bind(&hash)
-                    .bind(Utc::now().to_rfc3339())
-                    .execute(&app.db)
-                    .await
-                    .ok();
+                // Throttle last_used to at most once per hour per token so
+                // read-only polling traffic does not turn every bearer request
+                // into a write transaction on the single-writer SQLite pool.
+                let now = Utc::now();
+                let last_used_is_fresh = last_used
+                    .as_deref()
+                    .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+                    .map(|value| now - value.with_timezone(&Utc) < Duration::hours(1))
+                    .unwrap_or(false);
+                if !last_used_is_fresh {
+                    sqlx::query("UPDATE api_tokens SET last_used = ?2 WHERE token_hash = ?1")
+                        .bind(&hash)
+                        .bind(now.to_rfc3339())
+                        .execute(&app.db)
+                        .await
+                        .ok();
+                }
                 return Ok(AuthContext {
                     user: store::get_user(&app.db, uid).await?,
                     principal,
