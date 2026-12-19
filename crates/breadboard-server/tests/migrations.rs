@@ -839,3 +839,128 @@ async fn migration_0038_repairs_the_remaining_borrowed_commit_identities() {
         assert!(!activity.contains("crumb cartographer"), "{activity}");
     }
 }
+
+/// BB-335: migration 0042 drops the dead kill columns, enforces enum values on
+/// new writes, and normalizes stored timestamps to fixed-width UTC with Z.
+#[tokio::test]
+async fn migration_0042_drops_dead_columns_guards_enums_and_normalizes_timestamps() {
+    let tmp = tempfile::tempdir().unwrap();
+    let pool = SqlitePool::connect(&format!(
+        "sqlite://{}?mode=rwc",
+        tmp.path().join("schema-hygiene.db").display()
+    ))
+    .await
+    .unwrap();
+    for sql in migrations_before("0042") {
+        sqlx::raw_sql(&sql).execute(&pool).await.unwrap();
+    }
+
+    sqlx::query(
+        "INSERT INTO users (forgejo_id, login, display_name) VALUES (1, 'tester', 'Tester')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO projects (id, key, name, next_number) VALUES (1, 'SCHEMA', 'Schema', 3)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO issues
+            (id, key, project_id, title, created_at, updated_at)
+         VALUES (1, 'SCHEMA-1', 1, 'mixed timestamps',
+                 '2026-01-01T00:00:00Z', '2026-01-01T00:00:00.123456+00:00')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO agent_sessions
+            (agent_name, first_seen, last_seen, killed, killed_by, killed_at)
+         VALUES ('legacy', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00.5Z',
+                 1, 1, '2026-01-01T00:00:00Z')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    sqlx::raw_sql(include_str!("../../../migrations/0042_schema_hygiene.sql"))
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let columns: Vec<String> = sqlx::query_scalar("SELECT name FROM pragma_table_info('agent_sessions')")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    for gone in ["killed", "killed_by", "killed_at"] {
+        assert!(!columns.iter().any(|c| c == gone), "{gone} should be dropped");
+    }
+    let sessions: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM agent_sessions WHERE agent_name = 'legacy'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(sessions, 1, "dropping kill columns must keep the session row");
+
+    let (created_at, updated_at): (String, String) = sqlx::query_as(
+        "SELECT created_at, updated_at FROM issues WHERE id = 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(created_at, "2026-01-01T00:00:00.000000000Z");
+    assert_eq!(updated_at, "2026-01-01T00:00:00.123000000Z");
+
+    let (first_seen, last_seen): (String, String) = sqlx::query_as(
+        "SELECT first_seen, last_seen FROM agent_sessions WHERE agent_name = 'legacy'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(first_seen, "2026-01-01T00:00:00.000000000Z");
+    assert_eq!(last_seen, "2026-01-01T00:00:00.500000000Z");
+
+    let bad_status = sqlx::query(
+        "INSERT INTO issues (key, project_id, title, status, created_at, updated_at)
+         VALUES ('SCHEMA-2', 1, 'bad', 'bogus', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap_err();
+    assert!(
+        bad_status.to_string().contains("invalid enum value in issues"),
+        "{bad_status}"
+    );
+    let bad_update = sqlx::query("UPDATE issues SET status = 'bogus' WHERE id = 1")
+        .execute(&pool)
+        .await
+        .unwrap_err();
+    assert!(
+        bad_update.to_string().contains("invalid enum value in issues"),
+        "{bad_update}"
+    );
+    let bad_claim = sqlx::query(
+        "INSERT INTO agent_claims
+            (issue_id, claimed_by, agent_name, mode, claimed_at, updated_at, last_heartbeat)
+         VALUES (1, 1, 'legacy', 'bogus', '2026-01-01T00:00:00Z',
+                 '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap_err();
+    assert!(
+        bad_claim.to_string().contains("invalid enum value in agent_claims"),
+        "{bad_claim}"
+    );
+
+    sqlx::query(
+        "INSERT INTO issues (key, project_id, title, status, priority, created_at, updated_at)
+         VALUES ('SCHEMA-2', 1, 'valid', 'todo', 'high',
+                 '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+}

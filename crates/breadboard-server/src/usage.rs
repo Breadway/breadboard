@@ -2000,7 +2000,7 @@ async fn load_threshold(db: &sqlx::SqlitePool, default_threshold: f64) -> AppRes
 }
 
 fn now_rfc3339() -> String {
-    Utc::now().to_rfc3339()
+    crate::timestamps::now()
 }
 
 #[cfg(test)]
