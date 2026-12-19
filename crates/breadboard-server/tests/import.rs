@@ -117,7 +117,7 @@ fn request() -> ImportRequest {
 #[tokio::test]
 async fn import_mirrors_and_repeated_import_does_not_duplicate() {
     let (app, fake) = harness(false).await;
-    let first = import::run(&app.state, &request()).await.unwrap();
+    let first = import::run(&app.state, 1, &request()).await.unwrap();
     assert_eq!(first.issues_created, ["TST-1"]);
     assert!(first.pending_writebacks.is_empty());
     assert_eq!(
@@ -129,7 +129,7 @@ async fn import_mirrors_and_repeated_import_does_not_duplicate() {
             .number,
         41
     );
-    let second = import::run(&app.state, &request()).await.unwrap();
+    let second = import::run(&app.state, 1, &request()).await.unwrap();
     assert!(second.skipped.iter().any(|s| s == "issue: Task"));
     assert_eq!(fake.creates.load(Ordering::SeqCst), 1);
 }
@@ -140,8 +140,8 @@ async fn concurrent_imports_create_and_mirror_one_card() {
     let req_a = request();
     let req_b = request();
     let (a, b) = tokio::join!(
-        import::run(&app.state, &req_a),
-        import::run(&app.state, &req_b)
+        import::run(&app.state, 1, &req_a),
+        import::run(&app.state, 1, &req_b)
     );
     assert!(a.unwrap().pending_writebacks.is_empty());
     assert!(b.unwrap().pending_writebacks.is_empty());
@@ -157,14 +157,14 @@ async fn concurrent_imports_create_and_mirror_one_card() {
 #[tokio::test]
 async fn denied_write_is_reported_and_retry_links_existing_card() {
     let (app, fake) = harness(true).await;
-    let first = import::run(&app.state, &request()).await.unwrap();
+    let first = import::run(&app.state, 1, &request()).await.unwrap();
     assert_eq!(first.pending_writebacks.len(), 1);
     assert_eq!(first.pending_writebacks[0].key, "TST-1");
     assert!(first.pending_writebacks[0].error.contains("403"));
     fake.deny.store(false, Ordering::SeqCst);
     let mut repair = request();
     repair.repair = true;
-    let retry = import::run(&app.state, &repair).await.unwrap();
+    let retry = import::run(&app.state, 1, &repair).await.unwrap();
     assert!(retry.skipped.iter().any(|s| s == "issue: Task"));
     assert!(retry.pending_writebacks.is_empty());
     assert_eq!(
@@ -197,14 +197,14 @@ async fn existing_unlinked_card_is_repaired_without_changing_its_key() {
     .unwrap();
     let mut repair = request();
     repair.repair = true;
-    let result = import::run(&app.state, &repair).await.unwrap();
+    let result = import::run(&app.state, 1, &repair).await.unwrap();
     assert!(result.pending_writebacks.is_empty());
     let repaired = store::get_issue_by_key(&app.db, "TST-1").await.unwrap();
     assert_eq!(repaired.id, local.id);
     assert_eq!(repaired.body, "preserve body");
     assert_eq!(repaired.priority, breadboard_core::Priority::High);
     assert_eq!(repaired.forgejo_ref.unwrap().number, 41);
-    import::run(&app.state, &repair).await.unwrap();
+    import::run(&app.state, 1, &repair).await.unwrap();
     assert_eq!(fake.creates.load(Ordering::SeqCst), 1);
 }
 
@@ -241,7 +241,7 @@ async fn repair_ignores_pull_request_cards_with_the_same_title() {
 
     let mut repair = request();
     repair.repair = true;
-    let result = import::run(&app.state, &repair).await.unwrap();
+    let result = import::run(&app.state, 1, &repair).await.unwrap();
     assert!(result.pending_writebacks.is_empty());
     assert_eq!(result.remote_would_create, Vec::<String>::new());
     assert_eq!(
@@ -275,12 +275,13 @@ async fn repositoryless_import_stays_local() {
             provider: Default::default(),
             visibility: None,
         },
-        None,
+        Some(1),
     )
     .await
     .unwrap();
     let result = import::run(
         &app.state,
+        1,
         &ImportRequest {
             project: "ROAD".into(),
             markdown: "# Epic\n- [ ] Task".into(),
@@ -303,7 +304,7 @@ async fn import_rejects_repeated_titles_instead_of_collapsing_items() {
     let (app, _) = harness(false).await;
     let mut req = request();
     req.markdown = "# Epic\n- [ ] Same\n- [x] Same".into();
-    assert!(import::run(&app.state, &req)
+    assert!(import::run(&app.state, 1, &req)
         .await
         .unwrap_err()
         .to_string()
@@ -327,7 +328,7 @@ async fn repair_dry_run_lists_existing_unlinked_keys_without_writeback() {
     let mut req = request();
     req.repair = true;
     req.dry_run = true;
-    let result = import::run(&app.state, &req).await.unwrap();
+    let result = import::run(&app.state, 1, &req).await.unwrap();
     assert_eq!(result.remote_would_create, ["TST-1"]);
     assert_eq!(fake.creates.load(Ordering::SeqCst), 0);
 }
@@ -359,7 +360,7 @@ async fn repair_retry_finds_remote_marker_when_the_link_failed() {
     }));
     let mut req = request();
     req.repair = true;
-    let result = import::run(&app.state, &req).await.unwrap();
+    let result = import::run(&app.state, 1, &req).await.unwrap();
     assert!(result.pending_writebacks.is_empty());
     assert_eq!(
         fake.creates.load(Ordering::SeqCst),
@@ -407,7 +408,7 @@ async fn repair_done_card_closes_existing_marker_issue() {
 
     let mut req = request();
     req.repair = true;
-    let result = import::run(&app.state, &req).await.unwrap();
+    let result = import::run(&app.state, 1, &req).await.unwrap();
 
     assert!(result.pending_writebacks.is_empty());
     assert_eq!(
@@ -429,8 +430,87 @@ async fn checked_import_item_is_done_locally_and_closed_remotely() {
     let (app, fake) = harness(false).await;
     let mut req = request();
     req.markdown = "# Epic\n- [x] Task".into();
-    import::run(&app.state, &req).await.unwrap();
+    import::run(&app.state, 1, &req).await.unwrap();
     let local = store::get_issue_by_key(&app.db, "TST-1").await.unwrap();
     assert_eq!(local.status, breadboard_core::Status::Done);
     assert_eq!(&*fake.states.lock().unwrap(), &["closed"]);
+}
+
+#[tokio::test]
+async fn import_requires_edit_access_to_the_target_project() {
+    let (app, _fake) = harness(false).await;
+    let c = reqwest::Client::new();
+    let base = format!("http://{}", app.addr);
+    let owner = format!("Bearer {}", app.token);
+
+    let friend_token = "friend-import-token";
+    let friend_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (forgejo_id, login, display_name) VALUES (2, 'friend', 'Friend') RETURNING id",
+    )
+    .fetch_one(&app.db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO api_tokens (user_id, name, token_hash, created_at, principal_kind) VALUES (?1, 'test', ?2, '2026-01-01T00:00:00Z', 'human')",
+    )
+    .bind(friend_id)
+    .bind(breadboard_server::auth::sha256_hex(friend_token))
+    .execute(&app.db)
+    .await
+    .unwrap();
+    let friend = format!("Bearer {friend_token}");
+    let project = store::get_project_by_key(&app.db, "TST").await.unwrap();
+
+    // A signed-in user with no share on the project is refused.
+    let denied = c
+        .post(format!("{base}/api/import"))
+        .header("authorization", &friend)
+        .json(&json!({ "project": "TST", "markdown": "# Epic\n- [ ] Task" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), reqwest::StatusCode::FORBIDDEN);
+    assert!(store::get_issue_by_key(&app.db, "TST-1").await.is_err());
+
+    // Read access is not edit access: a viewer is still refused.
+    let shared = c
+        .post(format!("{base}/api/projects/{}/shares", project.id))
+        .header("authorization", &owner)
+        .json(&json!({ "login": "friend", "role": "viewer" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(shared.status(), reqwest::StatusCode::CREATED);
+    let viewer_denied = c
+        .post(format!("{base}/api/import"))
+        .header("authorization", &friend)
+        .json(&json!({ "project": "TST", "markdown": "# Epic\n- [ ] Task" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(viewer_denied.status(), reqwest::StatusCode::FORBIDDEN);
+    assert!(store::get_issue_by_key(&app.db, "TST-1").await.is_err());
+
+    // Promoting the share to editor grants import access.
+    let promoted = c
+        .patch(format!(
+            "{base}/api/projects/{}/shares/{friend_id}",
+            project.id
+        ))
+        .header("authorization", &owner)
+        .json(&json!({ "role": "editor" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(promoted.status(), reqwest::StatusCode::NO_CONTENT);
+    let allowed = c
+        .post(format!("{base}/api/import"))
+        .header("authorization", &friend)
+        .json(&json!({ "project": "TST", "markdown": "# Epic\n- [ ] Task" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(allowed.status(), reqwest::StatusCode::OK);
+    let body: serde_json::Value = allowed.json().await.unwrap();
+    assert_eq!(body["issues_created"], json!(["TST-1"]));
 }

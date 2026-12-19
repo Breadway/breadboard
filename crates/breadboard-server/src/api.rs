@@ -1041,8 +1041,11 @@ pub struct ReconcileResponse {
 }
 pub async fn reconcile_now(
     State(app): State<AppState>,
-    _user: AuthUser,
+    user: AuthUser,
 ) -> AppResult<(StatusCode, Json<ReconcileResponse>)> {
+    if !auth::is_instance_owner(&app, user.0.id).await? {
+        return Err(AppError::Forbidden);
+    }
     tokio::spawn(async move {
         if let Err(e) = sync::reconcile_once(&app).await {
             tracing::warn!(error = %e, "manual reconcile failed");
@@ -1095,10 +1098,10 @@ pub async fn mark_all_notifications_read(
 
 pub async fn import_markdown(
     State(app): State<AppState>,
-    _user: AuthUser,
+    user: AuthUser,
     Json(req): Json<crate::import::ImportRequest>,
 ) -> AppResult<Json<crate::import::ImportResult>> {
-    Ok(Json(crate::import::run(&app, &req).await?))
+    Ok(Json(crate::import::run(&app, user.0.id, &req).await?))
 }
 
 pub async fn get_notification_prefs(
