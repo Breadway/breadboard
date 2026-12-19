@@ -77,6 +77,20 @@ async fn fake_opencode_db(path: &std::path::Path) -> sqlx::SqlitePool {
     pool
 }
 
+/// Current OpenCode schema includes `session_message.time_updated`, which the
+/// importer uses to skip unchanged sessions.
+async fn fake_opencode_db_modern(path: &std::path::Path) -> sqlx::SqlitePool {
+    let pool = fake_opencode_db(path).await;
+    sqlx::query(
+        "ALTER TABLE session_message
+         ADD COLUMN time_updated INTEGER NOT NULL DEFAULT 0",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn insert_message(
     pool: &sqlx::SqlitePool,
@@ -1629,7 +1643,7 @@ async fn importer_only_rewrites_changed_sessions() {
 
     let dir = tempfile::tempdir().unwrap();
     let source_path = dir.path().join("opencode.db");
-    let source = fake_opencode_db(&source_path).await;
+    let source = fake_opencode_db_modern(&source_path).await;
     insert_message(&source, "m1", "ses_inc_one", "cheap", 0.25, 100, 0, 0, 0, 0).await;
     insert_message(&source, "m2", "ses_inc_two", "cheap", 0.50, 200, 0, 0, 0, 0).await;
 
