@@ -860,8 +860,8 @@ override note.
 | --- | --- | --- |
 | `POST` | `/auth/device` | start: `{ device_code, user_code, verification_uri, verification_uri_complete, expires_in, interval }` |
 | `GET` | `/auth/device?user_code=…` | approval page (bounces through Forgejo OAuth if not signed in) |
-| `POST` | `/auth/device/approve` | **session-authed**: `{ user_code }`; mints a `cli` token and attaches it to the pending code |
-| `POST` | `/auth/device/token` | poll: `{ device_code }` → `200 { access_token }` (one-time), `202 { status: "authorization_pending" }`, `410` expired, `404` unknown |
+| `POST` | `/auth/device/approve` | **session-authed**: `{ user_code }`; atomically marks the pending code approved (one approving writer wins; concurrent approvals return `already_approved`) and stores no token |
+| `POST` | `/auth/device/token` | poll: `{ device_code }` → `200 { access_token }` (one-time `cli` token minted in the same transaction as consuming the approved code), `202 { status: "authorization_pending" }`, `410` expired, `404` unknown. Expired device codes and web sessions are swept hourly |
 
 ### Notifications
 
