@@ -467,16 +467,26 @@ pub async fn escalate_once(state: &AppState) -> AppResult<usize> {
 }
 
 /// Escalation loop: at most once per request per untouched window.
-pub fn spawn_escalation(state: AppState) {
+pub fn spawn_escalation(state: AppState) -> tokio::task::JoinHandle<()> {
+    let mut shutdown = state.shutdown.subscribe();
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(300));
         loop {
-            tick.tick().await;
+            if *shutdown.borrow() {
+                break;
+            }
+            tokio::select! {
+                _ = crate::shutdown::cancelled(&mut shutdown) => break,
+                _ = tick.tick() => {}
+            }
+            if *shutdown.borrow() {
+                break;
+            }
             if let Err(error) = escalate_once(&state).await {
                 tracing::warn!(%error, "review escalation pass failed");
             }
         }
-    });
+    })
 }
 
 fn publish(app: &AppState, request: &ReviewRequestRecord, escalated: bool) {

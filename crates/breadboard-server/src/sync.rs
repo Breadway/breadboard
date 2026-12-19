@@ -1089,23 +1089,36 @@ pub async fn reconcile_once(state: &AppState) -> anyhow::Result<()> {
 }
 
 /// Spawn the background reconcile loop.
-pub fn spawn_reconcile(state: AppState) {
+pub fn spawn_reconcile(state: AppState) -> tokio::task::JoinHandle<()> {
     let interval_mins = state.config.forgejo.reconcile_interval_mins.max(1);
+    let mut shutdown = state.shutdown.subscribe();
     tokio::spawn(async move {
         // Let startup traffic settle: a restart should not immediately walk
         // every repo while clients are loading the board for the first time.
-        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        tokio::select! {
+            _ = crate::shutdown::cancelled(&mut shutdown) => return,
+            _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => {}
+        }
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(interval_mins * 60));
         // A pass that overruns the interval must not fire the missed ticks back
         // to back; wait a full interval after it finishes instead.
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
-            tick.tick().await;
+            if *shutdown.borrow() {
+                break;
+            }
+            tokio::select! {
+                _ = crate::shutdown::cancelled(&mut shutdown) => break,
+                _ = tick.tick() => {}
+            }
+            if *shutdown.borrow() {
+                break;
+            }
             if let Err(e) = reconcile_once(&state).await {
                 tracing::warn!(error = %e, "reconcile loop error");
             }
         }
-    });
+    })
 }
 
 // --- helpers -------------------------------------------------------------

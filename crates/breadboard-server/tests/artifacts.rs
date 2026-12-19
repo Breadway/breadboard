@@ -220,6 +220,57 @@ async fn multipart_upload_records_human_uploader() {
     assert_eq!(missing.status(), 400);
 }
 
+/// Multipart artifacts stream through a spool file and download in chunks,
+/// including payloads larger than one stream chunk.
+#[tokio::test]
+async fn multipart_large_artifact_downloads_intact() {
+    let (_app, c, base, auth, key) = setup().await;
+    let payload: Vec<u8> = (0..150_000).map(|i| (i % 251) as u8).collect();
+    let boundary = "----bb332artifact";
+    let mut body = Vec::new();
+    body.extend_from_slice(
+        format!("--{boundary}\r\nContent-Disposition: form-data; name=\"kind\"\r\n\r\nci-log\r\n")
+            .as_bytes(),
+    );
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"run.log\"\r\nContent-Type: text/plain\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(&payload);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+    let created: Value = c
+        .post(format!("{base}/api/issues/{key}/artifacts"))
+        .header("authorization", &auth)
+        .header(
+            "content-type",
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(body)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(created["size"], payload.len() as i64);
+    let id = created["id"].as_i64().unwrap();
+
+    let downloaded = c
+        .get(format!("{base}/api/artifacts/{id}"))
+        .header("authorization", &auth)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(downloaded.status(), 200);
+    assert_eq!(
+        downloaded.bytes().await.unwrap().as_ref(),
+        payload.as_slice()
+    );
+}
+
 #[tokio::test]
 async fn html_and_text_artifacts_download_as_attachments_with_nosniff() {
     let (_app, c, base, auth, key) = setup().await;

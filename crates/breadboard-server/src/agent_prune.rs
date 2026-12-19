@@ -408,8 +408,12 @@ pub fn maintenance_interval(mins: u64) -> Option<StdDuration> {
 /// Cheap: one indexed select and no writes when nothing qualifies. Setting the
 /// interval to `0` disables only the periodic runs; the startup pass still
 /// brings a restarted server back to a clean roster.
-pub fn spawn_pruner(state: AppState) {
+pub fn spawn_pruner(state: AppState) -> tokio::task::JoinHandle<()> {
+    let mut shutdown = state.shutdown.subscribe();
     tokio::spawn(async move {
+        if *shutdown.borrow() {
+            return;
+        }
         run_maintenance(&state, "startup").await;
         let Some(period) = maintenance_interval(state.config.agents.maintenance_interval_mins)
         else {
@@ -419,10 +423,19 @@ pub fn spawn_pruner(state: AppState) {
         let mut tick = tokio::time::interval(period);
         tick.tick().await; // the first tick is immediate; startup already ran
         loop {
-            tick.tick().await;
+            if *shutdown.borrow() {
+                break;
+            }
+            tokio::select! {
+                _ = crate::shutdown::cancelled(&mut shutdown) => break,
+                _ = tick.tick() => {}
+            }
+            if *shutdown.borrow() {
+                break;
+            }
             run_maintenance(&state, "periodic").await;
         }
-    });
+    })
 }
 
 /// One maintenance pass: reap stale claims, then prune the agents they were

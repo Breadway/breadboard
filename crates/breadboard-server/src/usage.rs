@@ -353,12 +353,11 @@ pub async fn import_now(
 /// Start the periodic importer. Does nothing when no database path is
 /// configured. A missing file is not an error: the agent host may simply not
 /// have written one yet.
-pub fn spawn_importer(state: AppState) {
-    let Some(path) = state.config.usage.opencode_db.clone() else {
-        return;
-    };
+pub fn spawn_importer(state: AppState) -> Option<tokio::task::JoinHandle<()>> {
+    let path = state.config.usage.opencode_db.clone()?;
     let minutes = state.config.usage.import_interval_mins.max(1);
-    tokio::spawn(async move {
+    let mut shutdown = state.shutdown.subscribe();
+    Some(tokio::spawn(async move {
         let mut tick = tokio::time::interval(StdDuration::from_secs(minutes * 60));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         // Skip the interval's immediate first tick: importing 100k+ OpenCode
@@ -366,7 +365,16 @@ pub fn spawn_importer(state: AppState) {
         // probes. The on-demand route still imports immediately.
         tick.tick().await;
         loop {
-            tick.tick().await;
+            if *shutdown.borrow() {
+                break;
+            }
+            tokio::select! {
+                _ = crate::shutdown::cancelled(&mut shutdown) => break,
+                _ = tick.tick() => {}
+            }
+            if *shutdown.borrow() {
+                break;
+            }
             if !path.exists() {
                 tracing::debug!(path = %path.display(), "usage importer: no OpenCode database yet");
                 continue;
@@ -383,7 +391,7 @@ pub fn spawn_importer(state: AppState) {
                 }
             }
         }
-    });
+    }))
 }
 
 // ---------------------------------------------------------------------------
