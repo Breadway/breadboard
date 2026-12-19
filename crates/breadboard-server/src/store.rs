@@ -2517,15 +2517,117 @@ pub async fn github_installation_for_repo(db: &SqlitePool, repo: &str) -> AppRes
 }
 
 pub async fn delete_issue(db: &SqlitePool, key: &str) -> AppResult<()> {
-    let affected = sqlx::query("DELETE FROM issues WHERE key = ?1")
+    #[derive(sqlx::FromRow)]
+    struct Row {
+        provider: String,
+        forgejo_repo: Option<String>,
+        forgejo_number: Option<i64>,
+    }
+    let mut tx = crate::db::begin_write(db).await?;
+    let row: Option<Row> =
+        sqlx::query_as("SELECT provider, forgejo_repo, forgejo_number FROM issues WHERE key = ?1")
+            .bind(key)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let Some(row) = row else {
+        return Err(AppError::NotFound);
+    };
+    sqlx::query(
+        "INSERT OR REPLACE INTO issue_tombstones
+            (key, provider, forgejo_repo, forgejo_number, deleted_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+    )
+    .bind(key)
+    .bind(&row.provider)
+    .bind(&row.forgejo_repo)
+    .bind(row.forgejo_number)
+    .bind(now_rfc3339())
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("DELETE FROM issues WHERE key = ?1")
         .bind(key)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// True when the remote ref belongs to an issue deleted locally. A tombstone
+/// suppresses re-import from webhooks, reconcile, or a repo re-add.
+pub async fn issue_tombstoned(
+    db: &SqlitePool,
+    provider: GitProvider,
+    repo: &str,
+    number: i64,
+) -> AppResult<bool> {
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM issue_tombstones
+          WHERE provider = ?1 AND forgejo_repo = ?2 AND forgejo_number = ?3",
+    )
+    .bind(provider.as_str())
+    .bind(repo)
+    .bind(number)
+    .fetch_one(db)
+    .await?;
+    Ok(count > 0)
+}
+
+/// Synced local cards for one repo as `(issue id, key, remote number)`.
+pub async fn synced_issue_refs(
+    db: &SqlitePool,
+    provider: GitProvider,
+    repo: &str,
+) -> AppResult<Vec<(i64, String, i64)>> {
+    let rows: Vec<(i64, String, i64)> = sqlx::query_as(
+        "SELECT id, key, forgejo_number FROM issues
+          WHERE provider = ?1 AND forgejo_repo = ?2 AND forgejo_number IS NOT NULL",
+    )
+    .bind(provider.as_str())
+    .bind(repo)
+    .fetch_all(db)
+    .await?;
+    Ok(rows)
+}
+
+/// Delete a synced local row whose remote issue vanished or was deleted.
+/// Guards the remote ref in the DELETE so a concurrent project move cannot
+/// remove a card that now points at a different ref. No tombstone is written:
+/// a restored or recreated remote issue should be importable again.
+pub async fn delete_synced_issue(
+    db: &SqlitePool,
+    id: i64,
+    provider: GitProvider,
+    repo: &str,
+    number: i64,
+) -> AppResult<bool> {
+    let affected = sqlx::query(
+        "DELETE FROM issues
+          WHERE id = ?1 AND provider = ?2 AND forgejo_repo = ?3 AND forgejo_number = ?4",
+    )
+    .bind(id)
+    .bind(provider.as_str())
+    .bind(repo)
+    .bind(number)
+    .execute(db)
+    .await?
+    .rows_affected();
+    Ok(affected > 0)
+}
+
+/// Delete one remote-synced comment by its external id. Local comments with a
+/// null external id are never touched.
+pub async fn delete_synced_comment(
+    db: &SqlitePool,
+    issue_id: i64,
+    external_id: i64,
+) -> AppResult<bool> {
+    let affected = sqlx::query("DELETE FROM comments WHERE issue_id = ?1 AND external_id = ?2")
+        .bind(issue_id)
+        .bind(external_id)
         .execute(db)
         .await?
         .rows_affected();
-    if affected == 0 {
-        return Err(AppError::NotFound);
-    }
-    Ok(())
+    Ok(affected > 0)
 }
 
 pub async fn list_comments(db: &SqlitePool, issue_id: i64) -> AppResult<Vec<Comment>> {

@@ -175,6 +175,28 @@ impl Forgejo {
         Ok(out)
     }
 
+    /// Full issues-and-PRs snapshot (all states), paginated, for reconcile
+    /// deletion detection. Returns `(issues, complete)`; `complete` is false
+    /// when the page cap was hit and absence therefore proves nothing.
+    pub async fn issues_snapshot(
+        &self,
+        owner: &str,
+        repo: &str,
+    ) -> anyhow::Result<(Vec<RemoteIssue>, bool)> {
+        const MAX_PAGES: u32 = 50;
+        let mut out = Vec::new();
+        for page in 1..=MAX_PAGES {
+            let url = format!("/repos/{owner}/{repo}/issues?state=all&limit=50&page={page}");
+            let batch: Vec<RemoteIssue> = self.json(self.req(reqwest::Method::GET, &url)).await?;
+            let n = batch.len();
+            out.extend(batch);
+            if n < 50 {
+                return Ok((out, true));
+            }
+        }
+        Ok((out, false))
+    }
+
     pub async fn get_issue(
         &self,
         owner: &str,
