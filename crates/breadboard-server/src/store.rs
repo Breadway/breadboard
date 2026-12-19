@@ -1046,6 +1046,23 @@ pub const SYNCED_FIELDS: &[&str] = &[
     "milestone",
 ];
 
+/// Audited values longer than this keep a bounded preview plus the full
+/// value's SHA-256 and character count instead of duplicating whole documents.
+const SYNC_LOG_VALUE_CHARS: usize = 1000;
+
+fn sync_log_value(value: Option<&str>) -> Option<String> {
+    let value = value?;
+    let chars = value.chars().count();
+    if chars <= SYNC_LOG_VALUE_CHARS {
+        return Some(value.to_string());
+    }
+    let preview: String = value.chars().take(SYNC_LOG_VALUE_CHARS).collect();
+    Some(format!(
+        "{preview}... [truncated: {chars} chars, sha256:{}]",
+        crate::auth::sha256_hex(value)
+    ))
+}
+
 async fn hydrate(db: &SqlitePool, r: IssueRow) -> AppResult<Issue> {
     let labels: Vec<String> =
         sqlx::query_scalar("SELECT label FROM issue_labels WHERE issue_id = ?1 ORDER BY label")
@@ -1774,8 +1791,8 @@ pub async fn update_issue(
             )
             .bind(before.id)
             .bind(field)
-            .bind(old)
-            .bind(new)
+            .bind(sync_log_value(old.as_deref()))
+            .bind(sync_log_value(new.as_deref()))
             .bind(source.as_str())
             .bind(actor_id)
             .bind(&ts)
@@ -2567,6 +2584,9 @@ pub async fn list_comments(db: &SqlitePool, issue_id: i64) -> AppResult<Vec<Comm
         .collect())
 }
 
+pub const DEFAULT_ACTIVITY_PAGE: u32 = 500;
+pub const MAX_ACTIVITY_PAGE: u32 = 2000;
+
 /// One `sync_log` entry with the actor's login resolved, oldest first.
 #[derive(serde::Serialize)]
 pub struct ActivityEntry {
@@ -2578,7 +2598,12 @@ pub struct ActivityEntry {
     pub at: chrono::DateTime<chrono::Utc>,
 }
 
-pub async fn issue_activity(db: &SqlitePool, issue_id: i64) -> AppResult<Vec<ActivityEntry>> {
+pub async fn issue_activity(
+    db: &SqlitePool,
+    issue_id: i64,
+    limit: u32,
+    offset: u32,
+) -> AppResult<Vec<ActivityEntry>> {
     #[derive(FromRow)]
     struct Row {
         field: String,
@@ -2596,9 +2621,12 @@ pub async fn issue_activity(db: &SqlitePool, issue_id: i64) -> AppResult<Vec<Act
          LEFT JOIN users u ON u.id = s.actor_id
          LEFT JOIN issues i ON i.id = s.issue_id
          LEFT JOIN users r ON r.id = i.reporter_id
-         WHERE s.issue_id = ?1 ORDER BY s.at, s.id",
+         WHERE s.issue_id = ?1 ORDER BY s.at, s.id
+         LIMIT ?2 OFFSET ?3",
     )
     .bind(issue_id)
+    .bind(i64::from(limit))
+    .bind(i64::from(offset))
     .fetch_all(db)
     .await?;
     Ok(rows

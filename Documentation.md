@@ -416,7 +416,7 @@ assignment always takes precedence. Changing project selections never moves exis
 issues. Markdown imports use the same issue-creation rule.
 | `POST` | `/api/issues` | create; `title` required. `project` (key or id) is required once more than one project exists; with exactly one project it may be omitted. There is no catch-all default. Key allocated from the project's counter. The local row is committed and returned `201` without waiting for Forgejo; `x-breadboard-writeback: pending` means a background writeback was scheduled (a failed one retries on the next reconcile pass), `none` means the project is not mapped to an enabled repo |
 | `GET` | `/api/issues/{key}` | issue + `comments[]` + `sessions[]` (`{ issue_id, key, title, status, session_id, agent_name, first_seen, last_seen, last_state }`, most recent action first). The issue also carries `last_handoff` when a release note exists |
-| `GET` | `/api/issues/{key}/activity` | `sync_log` timeline: `{ field, old_value, new_value, source, actor, at }[]` |
+| `GET` | `/api/issues/{key}/activity` | `sync_log` timeline, oldest first: `{ field, old_value, new_value, source, actor, at }[]`. Pagination: `limit` (default 500, max 2000) and `offset`. Stored values longer than 1000 characters keep a bounded preview plus the full value's sha256 and character count |
 | `GET` | `/api/issues/{key}/sessions` | sessions that touched the issue, most recent action first. The link survives release |
 | `GET` | `/api/issues/{key}/handoffs` | release handoff notes for the issue, newest first: `{ id, issue_id, key, session_id, agent_name, mode, state, note, created_at }[]` (up to 50) |
 | `GET` | `/api/sessions/{session_id}/issues` | back-link: the issues one session touched, most recent action first |
@@ -1095,7 +1095,9 @@ issues **and** PRs); apply anything the webhook path missed, then advance
 **Conflict resolution:** per-field, the side with the newer issue-level
 `updated_at` wins; a value that already matches is a no-op (this absorbs the
 webhook echo of a writeback). Applied changes append a `sync_log` row
-(`field`, `old_value`, `new_value`, `source`, `actor_id`, `at`). When Forgejo is
+(`field`, `old_value`, `new_value`, `source`, `actor_id`, `at`). Values longer
+than 1000 characters are stored as a truncated preview with the full value's
+sha256 and character count so the audit table does not duplicate whole bodies. When Forgejo is
 the newer side its value is applied; when breadboard is the newer side no change
 is applied and writeback (or the next breadboard edit) resolves it.
 

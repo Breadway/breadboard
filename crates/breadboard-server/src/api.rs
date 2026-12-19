@@ -503,13 +503,27 @@ pub async fn add_comment(
     Ok((StatusCode::CREATED, Json(stored)))
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub struct ActivityQuery {
+    pub limit: Option<u32>,
+    pub offset: Option<u32>,
+}
+
 pub async fn issue_activity(
     State(app): State<AppState>,
     user: AuthUser,
     Path(key): Path<String>,
+    Query(query): Query<ActivityQuery>,
 ) -> AppResult<Json<Vec<store::ActivityEntry>>> {
     let issue = access::require_issue_read(&app.db, user.0.id, &key).await?;
-    Ok(Json(store::issue_activity(&app.db, issue.id).await?))
+    let limit = query
+        .limit
+        .unwrap_or(store::DEFAULT_ACTIVITY_PAGE)
+        .clamp(1, store::MAX_ACTIVITY_PAGE);
+    let offset = query.offset.unwrap_or(0);
+    Ok(Json(
+        store::issue_activity(&app.db, issue.id, limit, offset).await?,
+    ))
 }
 
 pub async fn patch_issue(
