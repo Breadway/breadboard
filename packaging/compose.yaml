@@ -59,6 +59,12 @@ services:
       - "host.docker.internal:host-gateway"
     volumes:
       - breadboard-data:/var/lib/breadboard
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:7280/healthz"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
 
   # Continuous backup of the SQLite database via Litestream. It reads the same
   # data volume (so it sees breadboard.db plus the -wal/-shm files) and streams
