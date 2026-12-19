@@ -1,0 +1,87 @@
+name: beta release build
+
+# GitHub-hosted build half of the beta (rc) track (INFRA-327
+# breadboard switch): same build and staging steps as
+# scripts/ci-bakery-release.sh beta. Publishing stays with the
+# hestia bakery publisher (group entry, beta track). The
+# feature-branch trigger is temporary verification scaffolding,
+# removed before merge.
+on:
+  push:
+    tags: ["v*-rc.*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Label for the workflow artifacts (no tag is created)"
+        required: true
+        default: "manual"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Tauri build prerequisites
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libwebkit2gtk-4.1-dev libgtk-3-dev \
+            libayatana-appindicator3-dev librsvg2-dev libssl-dev pkg-config libxdo-dev
+
+      - uses: dtolnay/rust-toolchain@1.96.0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: install tauri-cli
+        run: cargo install tauri-cli --locked
+
+      - name: set version from tag
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+            BASE_VERSION="${GITHUB_REF_NAME#v}"
+            BASE_VERSION="${BASE_VERSION%%-rc.*}"
+            python3 - "$BASE_VERSION" <<'PY'
+          import sys, tomllib
+          for path in ['Cargo.toml', 'apps/desktop/Cargo.toml']:
+              with open(path, 'rb') as source:
+                  manifest = tomllib.load(source)
+              version = manifest.get('workspace', {}).get('package', manifest.get('package', {}))['version']
+              if version != sys.argv[1]:
+                  raise SystemExit(f'{path} version does not match release tag')
+          PY
+          else
+            echo "VERSION=0.0.0-rc.manual" >> "$GITHUB_ENV"
+          fi
+
+      - name: build web and clients
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+        run: |
+          set -euo pipefail
+          npm ci
+          npm run build
+          cargo build --release --locked -p breadboard-cli --target-dir target
+          (cd apps/desktop && cargo tauri build --ci --bundles deb --config "{\"version\":\"${VERSION}\"}" -- --locked)
+
+      - name: stage bakery artifacts
+        run: |
+          set -euo pipefail
+          BAKERY_STAGE_ROOT="$PWD/stage-out" VERSION="${VERSION}" \
+            CLI_BINARY="$PWD/target/release/breadboard" \
+            DESKTOP_BINARY="$PWD/target/release/breadboard-desktop" \
+            bash scripts/stage-bakery.sh
+          find stage-out -type f | sort
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: breadboard-staging
+          path: stage-out/

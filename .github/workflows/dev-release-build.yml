@@ -1,0 +1,77 @@
+name: dev release build
+
+# GitHub-hosted build half of the dev track (INFRA-327 breadboard
+# switch pilot): same build and staging steps as
+# scripts/ci-bakery-release.sh dev, without the publish half
+# (the hestia bakery publisher consumes the staged artifact).
+on:
+  push:
+    branches: ['main']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Tauri build prerequisites
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libwebkit2gtk-4.1-dev libgtk-3-dev \
+            libayatana-appindicator3-dev librsvg2-dev libssl-dev pkg-config libxdo-dev
+
+      - uses: dtolnay/rust-toolchain@1.96.0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: install tauri-cli
+        run: cargo install tauri-cli --locked
+
+      - name: compute dev version
+        run: |
+          set -euo pipefail
+          LATEST_TAG="$(git ls-remote --tags --refs origin 'v*' \
+            | awk -F/ '{print $NF}' | sed 's/^v//' | (grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' || true) | sort -V | tail -1)"
+          if [ -n "${LATEST_TAG}" ]; then
+            CUR="${LATEST_TAG}"
+          else
+            CUR="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
+          fi
+          IFS=. read -r MA MI PA <<< "$CUR"
+          SHA="$(git rev-parse --short HEAD)"
+          TS="$(date -u +%Y%m%d%H%M%S)"
+          echo "VERSION=${MA}.${MI}.$((PA + 1))-dev.${TS}+${SHA}" >> "$GITHUB_ENV"
+
+      - name: build web and clients
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+        run: |
+          set -euo pipefail
+          npm ci
+          npm run build
+          cargo build --release --locked -p breadboard-cli --target-dir target
+          (cd apps/desktop && cargo tauri build --ci --bundles deb --config "{\"version\":\"${VERSION}\"}" -- --locked)
+
+      - name: stage bakery artifacts
+        run: |
+          set -euo pipefail
+          BAKERY_STAGE_ROOT="$PWD/stage-out" VERSION="${VERSION}" \
+            CLI_BINARY="$PWD/target/release/breadboard" \
+            DESKTOP_BINARY="$PWD/target/release/breadboard-desktop" \
+            bash scripts/stage-bakery.sh
+          find stage-out -type f | sort
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: breadboard-staging
+          path: stage-out/
