@@ -67,7 +67,7 @@ EOF
 chmod 600 .env
 mkdir -p /var/backups/breadboard
 
-docker compose -f packaging/compose.yaml --project-directory . up -d --build
+docker compose -f packaging/compose.yaml -f packaging/compose.override.yaml --project-directory . up -d --build
 curl -s localhost:7280/healthz
 ```
 
@@ -80,7 +80,7 @@ to change that (e.g. `0.0.0.0:7280` for another host to reach it).
 ```sh
 podman build -t breadboard:local -f packaging/Containerfile .   # on a dev box
 podman save breadboard:local | ssh host 'docker load'
-ssh host 'cd ~/breadboard && docker compose -f packaging/compose.yaml --project-directory . up -d'
+ssh host 'cd ~/breadboard && docker compose -f packaging/compose.yaml -f packaging/compose.override.yaml --project-directory . up -d'
 ```
 
 ## 4. Reverse proxy
@@ -145,7 +145,7 @@ does not itself activate a hook or remove the existing repository hooks.
 
 ```sh
 git pull
-docker compose -f packaging/compose.yaml --project-directory . up -d --build
+docker compose -f packaging/compose.yaml -f packaging/compose.override.yaml --project-directory . up -d --build
 ```
 
 ### Existing-volume ownership handoff (uid 10001)
@@ -226,8 +226,8 @@ replication and point-in-time restore.
 Check that replication is healthy:
 
 ```sh
-docker compose -f packaging/compose.yaml --project-directory . logs litestream
-docker compose -f packaging/compose.yaml --project-directory . run --rm \
+docker compose -f packaging/compose.yaml -f packaging/compose.override.yaml --project-directory . logs litestream
+docker compose -f packaging/compose.yaml -f packaging/compose.override.yaml --project-directory . run --rm \
   litestream snapshots /var/lib/breadboard/breadboard.db
 ```
 
@@ -236,13 +236,13 @@ docker compose -f packaging/compose.yaml --project-directory . run --rm \
 1. Stop the server so nothing writes during the restore:
 
    ```sh
-   docker compose -f packaging/compose.yaml --project-directory . stop breadboard
+   docker compose -f packaging/compose.yaml -f packaging/compose.override.yaml --project-directory . stop breadboard
    ```
 
 2. Restore the latest replica into a scratch file (not over the live db yet):
 
    ```sh
-   docker compose -f packaging/compose.yaml --project-directory . run --rm \
+   docker compose -f packaging/compose.yaml -f packaging/compose.override.yaml --project-directory . run --rm \
      litestream restore -o /var/lib/breadboard/breadboard.restored.db \
      /var/lib/breadboard/breadboard.db
    ```
@@ -274,10 +274,10 @@ docker compose -f packaging/compose.yaml --project-directory . run --rm \
 4. Swap it in and restart:
 
    ```sh
-   docker compose -f packaging/compose.yaml --project-directory . run --rm \
+   docker compose -f packaging/compose.yaml -f packaging/compose.override.yaml --project-directory . run --rm \
      --entrypoint sh litestream -c \
      'mv /var/lib/breadboard/breadboard.restored.db /var/lib/breadboard/breadboard.db'
-   docker compose -f packaging/compose.yaml --project-directory . up -d
+   docker compose -f packaging/compose.yaml -f packaging/compose.override.yaml --project-directory . up -d
    ```
 
 To rehearse this without touching production, restore into a scratch
