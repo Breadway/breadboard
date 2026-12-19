@@ -4,7 +4,6 @@
 //! milestone 7 → `bread.board.*`). Synced-field changes are logged to
 //! `sync_log` by the store layer; Forgejo writeback lands in milestone 4.
 
-use axum::body::Body;
 use axum::extract::{Multipart, Path, Query, State};
 use axum::http::StatusCode;
 use axum::http::{header, HeaderMap, HeaderValue};
@@ -515,13 +514,27 @@ pub async fn add_comment(
     Ok((StatusCode::CREATED, Json(stored)))
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub struct ActivityQuery {
+    pub limit: Option<u32>,
+    pub offset: Option<u32>,
+}
+
 pub async fn issue_activity(
     State(app): State<AppState>,
     user: AuthUser,
     Path(key): Path<String>,
+    Query(query): Query<ActivityQuery>,
 ) -> AppResult<Json<Vec<store::ActivityEntry>>> {
     let issue = access::require_issue_read(&app.db, user.0.id, &key).await?;
-    Ok(Json(store::issue_activity(&app.db, issue.id).await?))
+    let limit = query
+        .limit
+        .unwrap_or(store::DEFAULT_ACTIVITY_PAGE)
+        .clamp(1, store::MAX_ACTIVITY_PAGE);
+    let offset = query.offset.unwrap_or(0);
+    Ok(Json(
+        store::issue_activity(&app.db, issue.id, limit, offset).await?,
+    ))
 }
 
 pub async fn patch_issue(
@@ -623,7 +636,8 @@ pub async fn delete_issue(
     Path(key): Path<String>,
 ) -> AppResult<StatusCode> {
     let issue = access::require_issue_edit(&app.db, user.0.id, &key).await?;
-    store::delete_issue(&app.db, &key).await?;
+    let paths = store::delete_issue(&app.db, &key).await?;
+    crate::uploads::remove_stored(&app.config.uploads_dir(), &paths).await;
     app.bus.publish(BoardEvent::CardDeleted {
         id: issue.id,
         key: issue.key.clone(),
@@ -1538,9 +1552,10 @@ pub async fn delete_chat_room(
             "the lobby cannot be deleted",
         ));
     }
-    if !store::delete_chat_room(&app.db, id).await? {
+    let Some(paths) = store::delete_chat_room(&app.db, id).await? else {
         return Err(crate::error::AppError::NotFound);
-    }
+    };
+    crate::uploads::remove_stored(&app.config.uploads_dir(), &paths).await;
     app.bus.publish(BoardEvent::ChatRoomDeleted { id });
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1671,9 +1686,10 @@ pub async fn delete_chat_message(
         }
     };
 
-    if !store::delete_chat_message(&app.db, id, &actor).await? {
+    let Some(paths) = store::delete_chat_message(&app.db, id, &actor).await? else {
         return Err(crate::error::AppError::NotFound);
-    }
+    };
+    crate::uploads::remove_stored(&app.config.uploads_dir(), &paths).await;
     app.bus.publish(BoardEvent::ChatMessage {
         room_id: message.room_id,
         id,
@@ -1703,7 +1719,13 @@ pub async fn compact_chat_room(
     let summary = crate::summary::summarize(&app.config.summary, &room, &messages)
         .await
         .map_err(|e| crate::error::AppError::Upstream(e.to_string()))?;
-    let message = store::compact_chat_room(&app.db, room.id, &summary).await?;
+    let message = store::compact_chat_room(
+        &app.db,
+        room.id,
+        &summary.text,
+        &summary.included_message_ids,
+    )
+    .await?;
     app.bus.publish(BoardEvent::ChatMessage {
         room_id: room.id,
         id: message.id,
@@ -1824,7 +1846,7 @@ async fn save_upload(
     tokio::fs::write(dir.join(&stored), bytes)
         .await
         .map_err(|e| AppError::Other(anyhow::anyhow!("writing upload: {e}")))?;
-    let upload = store::insert_chat_upload(
+    match store::insert_chat_upload(
         &app.db,
         user_id,
         &display,
@@ -1832,8 +1854,14 @@ async fn save_upload(
         bytes.len() as i64,
         &stored,
     )
-    .await?;
-    Ok(Json(upload))
+    .await
+    {
+        Ok(upload) => Ok(Json(upload)),
+        Err(error) => {
+            let _ = tokio::fs::remove_file(dir.join(&stored)).await;
+            Err(error)
+        }
+    }
 }
 
 pub async fn upload_chat_file(
@@ -1841,7 +1869,7 @@ pub async fn upload_chat_file(
     user: AuthUser,
     mut multipart: Multipart,
 ) -> AppResult<(StatusCode, Json<breadboard_core::ChatUpload>)> {
-    while let Some(field) = multipart
+    while let Some(mut field) = multipart
         .next_field()
         .await
         .map_err(|e| AppError::bad_request(format!("bad multipart: {e}")))?
@@ -1851,14 +1879,65 @@ pub async fn upload_chat_file(
         }
         let filename = field.file_name().unwrap_or("file").to_string();
         let mime = field.content_type().map(str::to_string);
-        let bytes = field
-            .bytes()
+        let dir = app.config.uploads_dir();
+        let spooled = crate::files::spool_field(&mut field, &dir, MAX_UPLOAD_BYTES)
             .await
-            .map_err(|e| AppError::bad_request(format!("reading file: {e}")))?;
-        let saved = save_upload(&app, user.0.id, &filename, mime.as_deref(), &bytes).await?;
+            .map_err(|e| match e {
+                crate::files::SpoolError::TooLarge => {
+                    AppError::bad_request("file is larger than 10 MB")
+                }
+                crate::files::SpoolError::Io(e) => {
+                    AppError::Other(anyhow::anyhow!("writing upload: {e}"))
+                }
+                crate::files::SpoolError::Multipart(m) => AppError::bad_request(m),
+            })?;
+        let saved = save_upload_file(&app, user.0.id, &filename, mime.as_deref(), spooled).await?;
         return Ok((StatusCode::CREATED, saved));
     }
     Err(AppError::bad_request("no file field"))
+}
+
+async fn save_upload_file(
+    app: &AppState,
+    user_id: i64,
+    filename: &str,
+    mime: Option<&str>,
+    spooled: crate::files::SpooledFile,
+) -> AppResult<Json<breadboard_core::ChatUpload>> {
+    let size = spooled.size();
+    if size == 0 {
+        return Err(AppError::bad_request("file is empty"));
+    }
+    if size > MAX_UPLOAD_BYTES {
+        return Err(AppError::bad_request("file is larger than 10 MB"));
+    }
+    let display = safe_display_name(filename);
+    let mime = guess_mime(&display, mime);
+    let stored = format!("{}.{}", crate::auth::random_token(), storage_ext(&display));
+    let dir = app.config.uploads_dir();
+    tokio::fs::create_dir_all(&dir)
+        .await
+        .map_err(|e| AppError::Other(anyhow::anyhow!("creating upload dir: {e}")))?;
+    spooled
+        .persist_to(&dir.join(&stored))
+        .await
+        .map_err(|e| AppError::Other(anyhow::anyhow!("writing upload: {e}")))?;
+    match store::insert_chat_upload(
+        &app.db,
+        user_id,
+        &display,
+        &mime,
+        size as i64,
+        &stored,
+    )
+    .await
+    {
+        Ok(upload) => Ok(Json(upload)),
+        Err(error) => {
+            let _ = tokio::fs::remove_file(dir.join(&stored)).await;
+            Err(error)
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -1902,7 +1981,7 @@ pub async fn get_chat_upload(
 ) -> AppResult<Response> {
     let stored = store::get_chat_upload(&app.db, id).await?;
     let path = app.config.uploads_dir().join(&stored.path);
-    let bytes = tokio::fs::read(&path)
+    let body = crate::files::stream_file_body(&path)
         .await
         .map_err(|_| AppError::NotFound)?;
     let inline = matches!(
@@ -1922,7 +2001,7 @@ pub async fn get_chat_upload(
         );
     }
     builder
-        .body(Body::from(bytes))
+        .body(body)
         .map_err(|e| AppError::Other(anyhow::anyhow!("building upload response: {e}")))
 }
 pub async fn post_chat_message(

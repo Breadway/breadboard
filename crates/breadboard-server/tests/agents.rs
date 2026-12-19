@@ -630,6 +630,67 @@ async fn completion_follows_board_done() {
     );
 }
 
+/// An invalid heartbeat message is refused before the claim update commits,
+/// so the state, note and heartbeat stay exactly as they were.
+#[tokio::test]
+async fn heartbeat_rejects_long_message_before_committing() {
+    let app = tu::spawn().await;
+    let c = reqwest::Client::new();
+    let base = format!("http://{}", app.addr);
+    let auth = format!("Bearer {}", app.token);
+
+    ensure_project(&c, &base, &auth).await;
+    let created = create_issue(&c, &base, &auth, "heartbeat validation").await;
+    let key = created["key"].as_str().unwrap().to_string();
+    let claim: Value = c
+        .post(format!("{base}/api/issues/{key}/claim"))
+        .header("authorization", &auth)
+        .json(&json!({ "agent_name": "Validating Loaf", "state": "implementing", "note": "starting" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let claim_id = claim["id"].as_i64().unwrap();
+    let heartbeat = claim["last_heartbeat"].as_str().unwrap().to_string();
+
+    let bad = c
+        .put(format!("{base}/api/issues/{key}/claim"))
+        .header("authorization", &auth)
+        .json(&json!({
+            "state": "awaiting-review",
+            "note": "must not persist",
+            "message": "x".repeat(121)
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), 400);
+
+    let claims: Value = c
+        .get(format!("{base}/api/agents"))
+        .header("authorization", &auth)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let row = claims
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["id"] == claim_id)
+        .expect("claim still present");
+    assert_eq!(row["state"], "implementing", "state must not commit on 400");
+    assert_eq!(row["note"], "starting", "note must not commit on 400");
+    assert_eq!(
+        row["last_heartbeat"], heartbeat,
+        "heartbeat must not advance on 400"
+    );
+}
+
 /// An agent can carry a one-line message, set at claim time or later, and
 /// clear it with an empty value.
 #[tokio::test]
