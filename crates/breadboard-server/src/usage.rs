@@ -242,8 +242,9 @@ pub async fn list_agent_usage(
     // while that name is still on the roster; otherwise their history shows
     // under the `unattributed` bucket rather than disappearing.
     let mut names: Vec<String> = sqlx::query_scalar(&format!(
-        "SELECT DISTINCT {RESOLVED_AGENT_SQL} AS resolved
-           FROM usage_sessions u
+        "{RESOLVED_CTE}
+         SELECT DISTINCT agent_name AS resolved
+           FROM resolved_usage
           ORDER BY 1"
     ))
     .fetch_all(&app.db)
@@ -728,30 +729,39 @@ pub async fn session_for_agent(
 /// becomes `unattributed`, which keeps its history without putting a dead name
 /// back in the agent list.
 ///
-/// Every query using this fragment must alias `usage_sessions` as `u`.
-const RESOLVED_AGENT_SQL: &str = r#"
-    COALESCE(
-        (SELECT s.agent_name
-           FROM agent_sessions s
-          WHERE s.session_id = u.session_id
-          ORDER BY s.last_seen DESC, s.agent_name ASC
-          LIMIT 1),
-        (SELECT lower(c.agent_name)
-           FROM agent_claims c
-          WHERE c.session_id = u.session_id
-          ORDER BY c.last_heartbeat DESC, c.agent_name ASC
-          LIMIT 1),
-        CASE
-            WHEN u.agent_name IS NOT NULL
-             AND EXISTS (
-                    SELECT 1
-                      FROM agent_sessions r
-                     WHERE lower(r.agent_name) = lower(u.agent_name)
-                 )
-            THEN lower(u.agent_name)
-            ELSE 'unattributed'
-        END
-    )
+/// Resolution is materialized once per query over distinct `(session_id,
+/// agent_name)` pairs, then joined onto usage rows, instead of running the
+/// correlated subqueries inside every aggregate. Every query using it must
+/// alias `usage_sessions` as `u` and join `resolved_usage r` on both session id
+/// and stored agent name.
+const RESOLVED_CTE: &str = r#"
+WITH resolved_usage AS MATERIALIZED (
+    SELECT src.session_id,
+           src.agent_name AS stored_agent_name,
+           COALESCE(
+               (SELECT s.agent_name
+                  FROM agent_sessions s
+                 WHERE s.session_id = src.session_id
+                 ORDER BY s.last_seen DESC, s.agent_name ASC
+                 LIMIT 1),
+               (SELECT lower(c.agent_name)
+                  FROM agent_claims c
+                 WHERE c.session_id = src.session_id
+                 ORDER BY c.last_heartbeat DESC, c.agent_name ASC
+                 LIMIT 1),
+               CASE
+                   WHEN src.agent_name IS NOT NULL
+                    AND EXISTS (
+                           SELECT 1
+                             FROM agent_sessions r
+                            WHERE lower(r.agent_name) = lower(src.agent_name)
+                        )
+                   THEN lower(src.agent_name)
+                   ELSE 'unattributed'
+               END
+           ) AS agent_name
+      FROM (SELECT DISTINCT session_id, agent_name FROM usage_sessions) src
+)
 "#;
 
 /// Tokens in rows that reported no cost. `cost = 0` with tokens is "unpriced"
@@ -1038,7 +1048,8 @@ async fn agent_summary(
 ) -> AppResult<UsageSummary> {
     let name = name.trim().to_lowercase();
     let totals_rows: Vec<ProviderTotalsRow> = sqlx::query_as(&format!(
-        "SELECT u.provider,
+        "{RESOLVED_CTE}
+         SELECT u.provider,
             CAST(COALESCE(SUM(u.input_tokens), 0) AS INTEGER) AS input_tokens,
             CAST(COALESCE(SUM(u.output_tokens), 0) AS INTEGER) AS output_tokens,
             CAST(COALESCE(SUM(u.reasoning_tokens), 0) AS INTEGER) AS reasoning_tokens,
@@ -1046,8 +1057,10 @@ async fn agent_summary(
             CAST(COALESCE(SUM(u.cache_write_tokens), 0) AS INTEGER) AS cache_write_tokens,
             CAST(COALESCE(SUM(u.cost), 0.0) AS REAL) AS cost,
             CAST(COALESCE(SUM({ZERO_COST_TOKENS_SQL}), 0) AS INTEGER) AS zero_cost_tokens
-         FROM usage_sessions u
-         WHERE lower({RESOLVED_AGENT_SQL}) = lower(?1)
+         FROM resolved_usage r
+         JOIN usage_sessions u ON u.session_id = r.session_id
+                              AND u.agent_name IS r.stored_agent_name
+         WHERE lower(r.agent_name) = lower(?1)
            AND (?2 IS NULL OR u.day >= ?2)
            AND u.day < date(?3, '+1 day')
          GROUP BY u.provider"
@@ -1059,9 +1072,12 @@ async fn agent_summary(
     .await?;
 
     let session_count: i64 = sqlx::query_scalar(&format!(
-        "SELECT COUNT(DISTINCT u.session_id)
-           FROM usage_sessions u
-          WHERE lower({RESOLVED_AGENT_SQL}) = lower(?1)
+        "{RESOLVED_CTE}
+         SELECT COUNT(DISTINCT u.session_id)
+           FROM resolved_usage r
+           JOIN usage_sessions u ON u.session_id = r.session_id
+                                AND u.agent_name IS r.stored_agent_name
+          WHERE lower(r.agent_name) = lower(?1)
             AND (?2 IS NULL OR u.day >= ?2)
             AND u.day < date(?3, '+1 day')"
     ))
@@ -1072,7 +1088,8 @@ async fn agent_summary(
     .await?;
 
     let model_rows: Vec<ModelRow> = sqlx::query_as(&format!(
-        "SELECT u.model, u.provider,
+        "{RESOLVED_CTE}
+         SELECT u.model, u.provider,
                 CAST(COALESCE(SUM(u.input_tokens), 0) AS INTEGER) AS input_tokens,
                 CAST(COALESCE(SUM(u.output_tokens), 0) AS INTEGER) AS output_tokens,
                 CAST(COALESCE(SUM(u.reasoning_tokens), 0) AS INTEGER) AS reasoning_tokens,
@@ -1080,8 +1097,10 @@ async fn agent_summary(
                 CAST(COALESCE(SUM(u.cache_write_tokens), 0) AS INTEGER) AS cache_write_tokens,
                 CAST(COALESCE(SUM(u.cost), 0.0) AS REAL) AS cost,
                 CAST(COALESCE(SUM({ZERO_COST_TOKENS_SQL}), 0) AS INTEGER) AS zero_cost_tokens
-         FROM usage_sessions u
-         WHERE lower({RESOLVED_AGENT_SQL}) = lower(?1)
+         FROM resolved_usage r
+         JOIN usage_sessions u ON u.session_id = r.session_id
+                              AND u.agent_name IS r.stored_agent_name
+         WHERE lower(r.agent_name) = lower(?1)
            AND (?2 IS NULL OR u.day >= ?2)
            AND u.day < date(?3, '+1 day')
          GROUP BY u.model, u.provider"
@@ -1222,7 +1241,8 @@ async fn issue_summary(
     .await?;
 
     let agent_rows: Vec<AgentRow> = sqlx::query_as(&format!(
-        "SELECT {RESOLVED_AGENT_SQL} AS agent_name, u.provider,
+        "{RESOLVED_CTE}
+         SELECT r.agent_name AS agent_name, u.provider,
                 CAST(COALESCE(SUM(u.input_tokens), 0) AS INTEGER) AS input_tokens,
                 CAST(COALESCE(SUM(u.output_tokens), 0) AS INTEGER) AS output_tokens,
                 CAST(COALESCE(SUM(u.reasoning_tokens), 0) AS INTEGER) AS reasoning_tokens,
@@ -1230,13 +1250,15 @@ async fn issue_summary(
                 CAST(COALESCE(SUM(u.cache_write_tokens), 0) AS INTEGER) AS cache_write_tokens,
                 CAST(COALESCE(SUM(u.cost), 0.0) AS REAL) AS cost,
                 CAST(COALESCE(SUM({ZERO_COST_TOKENS_SQL}), 0) AS INTEGER) AS zero_cost_tokens
-         FROM usage_sessions u
+         FROM resolved_usage r
+         JOIN usage_sessions u ON u.session_id = r.session_id
+                              AND u.agent_name IS r.stored_agent_name
          JOIN usage_issue_links c ON c.session_id = u.session_id
          JOIN issues i ON i.id = c.issue_id
          WHERE i.key = ?1
            AND (?2 IS NULL OR u.day >= ?2)
            AND u.day < date(?3, '+1 day')
-         GROUP BY {RESOLVED_AGENT_SQL}, u.provider"
+         GROUP BY r.agent_name, u.provider"
     ))
     .bind(key)
     .bind(&window.from)
@@ -1357,25 +1379,31 @@ async fn allowance_buckets(
     let (sql, subject) = match scope {
         UsageScope::Agent(name) => (
             format!(
-                "SELECT {RESOLVED_AGENT_SQL} AS agent_name, u.provider, u.model, u.day, {sums}
-                   FROM usage_sessions u
-                  WHERE lower({RESOLVED_AGENT_SQL}) = lower(?1)
+                "{RESOLVED_CTE}
+                 SELECT r.agent_name AS agent_name, u.provider, u.model, u.day, {sums}
+                   FROM resolved_usage r
+                   JOIN usage_sessions u ON u.session_id = r.session_id
+                                        AND u.agent_name IS r.stored_agent_name
+                  WHERE lower(r.agent_name) = lower(?1)
                     AND u.day >= COALESCE(?2, '')
                     AND lower(u.provider) IN ({list})
-                  GROUP BY {RESOLVED_AGENT_SQL}, u.provider, u.model, u.day"
+                  GROUP BY r.agent_name, u.provider, u.model, u.day"
             ),
             name.to_string(),
         ),
         UsageScope::Issue(key) => (
             format!(
-                "SELECT {RESOLVED_AGENT_SQL} AS agent_name, u.provider, u.model, u.day, {sums}
-                   FROM usage_sessions u
+                "{RESOLVED_CTE}
+                 SELECT r.agent_name AS agent_name, u.provider, u.model, u.day, {sums}
+                   FROM resolved_usage r
+                   JOIN usage_sessions u ON u.session_id = r.session_id
+                                        AND u.agent_name IS r.stored_agent_name
                    JOIN usage_issue_links c ON c.session_id = u.session_id
                    JOIN issues i ON i.id = c.issue_id
                   WHERE i.key = ?1
                     AND u.day >= COALESCE(?2, '')
                     AND lower(u.provider) IN ({list})
-                  GROUP BY {RESOLVED_AGENT_SQL}, u.provider, u.model, u.day"
+                  GROUP BY r.agent_name, u.provider, u.model, u.day"
             ),
             key.to_string(),
         ),
@@ -1668,8 +1696,9 @@ async fn session_rows(
     billing: &UsageConfig,
 ) -> AppResult<Vec<SessionUsage>> {
     let rows: Vec<SessionBucketRow> = sqlx::query_as(&format!(
-        "SELECT u.session_id,
-                MIN({RESOLVED_AGENT_SQL}) AS agent_name,
+        "{RESOLVED_CTE}
+         SELECT u.session_id,
+                MIN(r.agent_name) AS agent_name,
                 u.provider,
                 u.model,
                 u.day,
@@ -1680,8 +1709,10 @@ async fn session_rows(
                 CAST(COALESCE(SUM(u.cache_write_tokens), 0) AS INTEGER) AS cache_write_tokens,
                 CAST(COALESCE(SUM(u.cost), 0.0) AS REAL) AS cost,
                 CAST(COALESCE(SUM({ZERO_COST_TOKENS_SQL}), 0) AS INTEGER) AS zero_cost_tokens
-         FROM usage_sessions u
-         WHERE (?1 IS NULL OR lower({RESOLVED_AGENT_SQL}) = lower(?1))
+         FROM resolved_usage r
+         JOIN usage_sessions u ON u.session_id = r.session_id
+                              AND u.agent_name IS r.stored_agent_name
+         WHERE (?1 IS NULL OR lower(r.agent_name) = lower(?1))
            AND (?2 IS NULL OR u.session_id IN (
                 SELECT DISTINCT l.session_id FROM usage_issue_links l
                 JOIN issues i ON i.id = l.issue_id
