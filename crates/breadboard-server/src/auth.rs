@@ -358,7 +358,7 @@ pub async fn authenticate_context(app: &AppState, headers: &HeaderMap) -> AppRes
                 if !last_used_is_fresh {
                     sqlx::query("UPDATE api_tokens SET last_used = ?2 WHERE token_hash = ?1")
                         .bind(&hash)
-                        .bind(now.to_rfc3339())
+                        .bind(crate::timestamps::format(now))
                         .execute(&app.db)
                         .await
                         .ok();
@@ -522,20 +522,23 @@ async fn create_session(app: &AppState, user_id: i64) -> AppResult<Cookie<'stati
     )
     .bind(sha256_hex(&token))
     .bind(user_id)
-    .bind(now.to_rfc3339())
-    .bind(expires.to_rfc3339())
+    .bind(crate::timestamps::format(now))
+    .bind(crate::timestamps::format(expires))
     .execute(&app.db)
     .await?;
 
-    let secure = app.config.public_url.starts_with("https://");
     let cookie = Cookie::build((SESSION_COOKIE, token))
         .http_only(true)
         .same_site(SameSite::Lax)
         .path("/")
-        .secure(secure)
+        .secure(cookies_secure(app))
         .max_age(CookieDuration::days(SESSION_TTL_DAYS))
         .build();
     Ok(cookie)
+}
+
+fn cookies_secure(app: &AppState) -> bool {
+    app.config.public_url.starts_with("https://")
 }
 
 fn clear_cookie(name: &'static str) -> Cookie<'static> {
@@ -573,10 +576,12 @@ pub async fn login(
         urlencoding::encode(&state),
     );
 
+    let secure = cookies_secure(&app);
     let state_cookie = Cookie::build((STATE_COOKIE, state))
         .http_only(true)
         .same_site(SameSite::Lax)
         .path("/")
+        .secure(secure)
         .max_age(CookieDuration::minutes(10))
         .build();
 
@@ -587,6 +592,7 @@ pub async fn login(
                 .http_only(true)
                 .same_site(SameSite::Lax)
                 .path("/")
+                .secure(secure)
                 .max_age(CookieDuration::minutes(10))
                 .build(),
         );
@@ -788,7 +794,7 @@ pub async fn mint_agent_token(
     .bind(auth.user.id)
     .bind(format!("agent:{agent_name}"))
     .bind(sha256_hex(&token))
-    .bind(Utc::now().to_rfc3339())
+    .bind(crate::timestamps::now())
     .bind(&agent_name)
     .execute(&app.db)
     .await?;
@@ -806,11 +812,12 @@ pub async fn mint_agent_token(
 // GitHub sign-in and App installation
 // ---------------------------------------------------------------------------
 
-fn short_cookie(name: &'static str, value: String) -> Cookie<'static> {
+fn short_cookie(app: &AppState, name: &'static str, value: String) -> Cookie<'static> {
     Cookie::build((name, value))
         .http_only(true)
         .same_site(SameSite::Lax)
         .path("/")
+        .secure(cookies_secure(app))
         .max_age(CookieDuration::minutes(10))
         .build()
 }
@@ -841,9 +848,9 @@ pub async fn github_login(
         urlencoding::encode(&state),
     );
 
-    let mut jar = jar.add(short_cookie(GH_STATE_COOKIE, state));
+    let mut jar = jar.add(short_cookie(&app, GH_STATE_COOKIE, state));
     if let Some(next) = safe_next(q.next.as_deref()) {
-        jar = jar.add(short_cookie(GH_NEXT_COOKIE, next));
+        jar = jar.add(short_cookie(&app, GH_NEXT_COOKIE, next));
     }
     Ok((jar, Redirect::to(&url)).into_response())
 }
@@ -946,9 +953,9 @@ pub async fn github_install(
         urlencoding::encode(app.github.app_slug()),
         urlencoding::encode(&state),
     );
-    let mut jar = jar.add(short_cookie(INSTALL_STATE_COOKIE, state));
+    let mut jar = jar.add(short_cookie(&app, INSTALL_STATE_COOKIE, state));
     if let Some(next) = safe_next(q.next.as_deref()) {
-        jar = jar.add(short_cookie(INSTALL_NEXT_COOKIE, next));
+        jar = jar.add(short_cookie(&app, INSTALL_NEXT_COOKIE, next));
     }
     Ok((jar, Redirect::to(&url)).into_response())
 }
