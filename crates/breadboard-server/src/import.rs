@@ -20,6 +20,7 @@ static IMPORT_LOCKS: OnceLock<std::sync::Mutex<HashMap<i64, Arc<tokio::sync::Mut
     OnceLock::new();
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ImportRequest {
     /// Project key to file everything under.
     pub project: String,
@@ -125,10 +126,11 @@ fn strip_md(s: &str) -> String {
     out.trim().to_string()
 }
 
-pub async fn run(state: &AppState, req: &ImportRequest) -> AppResult<ImportResult> {
+pub async fn run(state: &AppState, user_id: i64, req: &ImportRequest) -> AppResult<ImportResult> {
     let project = store::get_project_by_key(&state.db, &req.project)
         .await
         .map_err(|_| AppError::bad_request(format!("unknown project `{}`", req.project)))?;
+    crate::access::require_edit_project(&state.db, user_id, project.id).await?;
     let lock = IMPORT_LOCKS
         .get_or_init(Default::default)
         .lock()

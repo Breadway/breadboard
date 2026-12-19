@@ -412,6 +412,10 @@ pub async fn apply_issue(
     let fg_updated_at = crate::timestamps::normalize_or_warn(&fg.updated_at, "forgejo.updated_at");
 
     let Some(before) = existing else {
+        if store::issue_tombstoned(&state.db, provider, repo, fg.number).await? {
+            tracing::info!(number = fg.number, %repo, "skipping import of locally deleted issue");
+            return Ok(());
+        }
         // New to breadboard, but first check whether this is the echo of an
         // issue breadboard itself just created (writeback_new_issue's own
         // link_issue call can lose this race to the webhook). If so, claim
@@ -664,6 +668,50 @@ pub async fn apply_comment(
         id: issue.id,
         key: issue.key,
     });
+    Ok(())
+}
+
+/// Delete one remote-synced comment by external id (an `issue_comment`
+/// deleted webhook). Local comments without an external id are never touched.
+pub async fn delete_remote_comment(
+    state: &AppState,
+    provider: GitProvider,
+    repo: &str,
+    issue_number: i64,
+    external_id: i64,
+) -> anyhow::Result<()> {
+    let Some(issue) = store::find_issue_by_forgejo(&state.db, provider, repo, issue_number).await?
+    else {
+        return Ok(());
+    };
+    if store::delete_synced_comment(&state.db, issue.id, external_id).await? {
+        state.bus.publish(BoardEvent::CardUpdated {
+            id: issue.id,
+            key: issue.key,
+        });
+    }
+    Ok(())
+}
+
+/// Remove the local card when its remote issue is deleted (issue deleted
+/// webhook or reconcile snapshot). Writes no tombstone, so a restored remote
+/// issue can be imported again.
+pub async fn delete_remote_issue(
+    state: &AppState,
+    provider: GitProvider,
+    repo: &str,
+    number: i64,
+) -> anyhow::Result<()> {
+    let Some(issue) = store::find_issue_by_forgejo(&state.db, provider, repo, number).await? else {
+        return Ok(());
+    };
+    if store::delete_synced_issue(&state.db, issue.id, provider, repo, number).await? {
+        state.bus.publish(BoardEvent::CardDeleted {
+            id: issue.id,
+            key: issue.key.clone(),
+        });
+        tracing::info!(%repo, number, key = %issue.key, "removed local issue deleted on remote");
+    }
     Ok(())
 }
 
@@ -1101,6 +1149,48 @@ pub async fn reconcile_once(state: &AppState) -> anyhow::Result<()> {
                     {
                         tracing::warn!(%repo, number = fg.number, error = %e, "reconcile apply failed");
                     }
+                }
+                // Vanished remote issues: only a complete full snapshot can
+                // prove absence, and only synced local cards need checking.
+                match store::synced_issue_refs(&state.db, provider, &repo).await {
+                    Ok(local) if !local.is_empty() => {
+                        match client.issues_snapshot(owner, name).await {
+                            Ok((snapshot, true)) => {
+                                let on_remote: HashSet<i64> =
+                                    snapshot.iter().map(|issue| issue.number).collect();
+                                for (id, key, number) in local {
+                                    if on_remote.contains(&number) {
+                                        continue;
+                                    }
+                                    match store::delete_synced_issue(
+                                        &state.db, id, provider, &repo, number,
+                                    )
+                                    .await
+                                    {
+                                        Ok(true) => {
+                                            state.bus.publish(BoardEvent::CardDeleted {
+                                                id,
+                                                key: key.clone(),
+                                            });
+                                            tracing::info!(%repo, number, key = %key, "reconcile removed local card missing on remote");
+                                        }
+                                        Ok(false) => {}
+                                        Err(e) => {
+                                            tracing::warn!(%repo, number, key = %key, error = %e, "deleting vanished remote issue failed");
+                                        }
+                                    }
+                                }
+                            }
+                            Ok((_, false)) => {
+                                tracing::warn!(%repo, "reconcile snapshot truncated; skipping vanished issue detection");
+                            }
+                            Err(e) => {
+                                tracing::warn!(%repo, error = %e, "reconcile snapshot failed; skipping vanished issue detection");
+                            }
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(e) => tracing::warn!(%repo, error = %e, "listing synced issues failed"),
                 }
                 store::set_repo_synced_at(&state.db, provider, &repo, &started)
                     .await

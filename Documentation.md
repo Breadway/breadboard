@@ -405,7 +405,7 @@ neither is valid.
 | `GET` | `/api/connections` | `{ forgejo_configured, github_configured, forgejo: { connected, login?, avatar_url? }, github: { … }, github_installations: [{ id, account_login, account_type }] }` |
 | `GET` | `/api/users?q=` | search users by login or display name (minimum 2 characters, max 20) for the share dialog |
 | `GET` | `/api/projects` | projects the user can read: `{ id, key, name, forgejo_repo, provider, owner_id, visibility, member_count, next_number, archived }` |
-| `POST` | `/api/projects` | `{ key, name, forgejo_repo?, provider?, visibility? }`; `key` = uppercase letters/digits; `visibility` defaults to `private`; creator becomes owner; `forgejo_repo` accepts `owner/name`, `github:owner/name` or `forgejo:owner/name`; `201` |
+| `POST` | `/api/projects` | `{ key, name, forgejo_repo?, provider?, visibility? }`; `key` = uppercase letters/digits; `visibility` defaults to `private`; creator becomes owner; `forgejo_repo` accepts `owner/name`, `github:owner/name` or `forgejo:owner/name` (each segment ASCII letters/digits/`.`/`_`/`-`, never `.` or `..`); `201` |
 | `GET` | `/api/projects/{id}` | one project (owner or member, or public) |
 | `PATCH` | `/api/projects/{id}` | `{ name?, archived?, visibility?, provider?, forgejo_repo? }` (`forgejo_repo: null` detaches; a `github:`/`forgejo:` prefix sets the provider). Owner only |
 | `GET` | `/api/projects/{id}/shares` | owner plus explicit members: `[{ user_id, login, display_name, avatar_url, role }]`; owner role is `owner`, members are `editor` or `viewer` |
@@ -429,7 +429,7 @@ selecting that project's id. No selected cycle means no default. Multiple matchi
 open cycles return `409 conflict`; callers must provide `cycle_id`. Explicit cycle
 assignment always takes precedence. Changing project selections never moves existing
 issues. Markdown imports use the same issue-creation rule.
-| `POST` | `/api/issues` | create; `title` required. `project` (key or id) is required once more than one project exists; with exactly one project it may be omitted. There is no catch-all default. Key allocated from the project's counter. The local row is committed and returned `201` without waiting for Forgejo; `x-breadboard-writeback: pending` means a background writeback was scheduled (a failed one retries on the next reconcile pass), `none` means the project is not mapped to an enabled repo |
+| `POST` | `/api/issues` | create; `title` required. `project` (key or id) is required once more than one project exists; with exactly one project it may be omitted. There is no catch-all default. Key allocated from the project's counter. `estimate` is 0..1000, at most 50 labels of 1..50 characters each, and unknown request fields are rejected with `422`; invalid `assignee_id`/`epic_id`/`cycle_id` return `400`. The local row is committed and returned `201` without waiting for Forgejo; `x-breadboard-writeback: pending` means a background writeback was scheduled (a failed one retries on the next reconcile pass), `none` means the project is not mapped to an enabled repo |
 | `GET` | `/api/issues/{key}` | issue + `comments[]` + `sessions[]` (`{ issue_id, key, title, status, session_id, agent_name, first_seen, last_seen, last_state }`, most recent action first). The issue also carries `last_handoff` when a release note exists |
 | `GET` | `/api/issues/{key}/activity` | `sync_log` timeline, oldest first: `{ field, old_value, new_value, source, actor, at }[]`. Pagination: `limit` (default 500, max 2000) and `offset`. Stored values longer than 1000 characters keep a bounded preview plus the full value's sha256 and character count |
 | `GET` | `/api/issues/{key}/sessions` | sessions that touched the issue, most recent action first. The link survives release |
@@ -461,7 +461,7 @@ issues. Markdown imports use the same issue-creation rule.
 | `GET` | `/api/maintenance/freezes` | freeze and blackout periods overlapping `from`/`to`, optional `project`. The calendar renders these; overlaps never block a proposal or a decision |
 | `POST` | `/api/maintenance/freezes` | **operator only** (human principal credential, as for decisions): `{ label, starts_at, ends_at, project? }`. `201` |
 | `PATCH` | `/api/issues/{key}` | partial update (see IssuePatch below); synced-field changes append `sync_log` rows. The response does not wait for Forgejo; `x-breadboard-writeback: pending` means the push runs in the background |
-| `DELETE` | `/api/issues/{key}` | `204`, emits `card.deleted` |
+| `DELETE` | `/api/issues/{key}` | `204`, emits `card.deleted`. Records an `issue_tombstones` row for the key and its remote ref so later sync cannot re-import that ref; the remote issue itself is left untouched |
 | `PUT` | `/api/issues/{key}/project` | `{ project }` (key or id): moves the issue to a different project: re-keys it from the target project's counter and clears any Forgejo link (it belonged to the old project's repo). Best-effort closes the old linked Forgejo issue with a note, then re-creates it fresh on the new project's repo if one is mapped. Emits `card.updated` |
 | `POST` | `/api/issues/{key}/comments` | `{ body }`: adds a comment; pushed to Forgejo if the issue is linked. `201` |
 | `POST` | `/api/issues/{key}/claim` | agent claim: `{ agent_name, message?, mode?, session_id?, state?, note?, branch?, worktree?, repo?, pr_url?, pr_number?, head_sha? }`. `mode` is `exclusive` (default) or `intent`. Exclusive is first-wins (`409` on conflict) and moves a `backlog`/`todo` card to `doing` plus assigns it; taking the work also removes that same agent's queued intent. Exclusive also enforces the live budgets (10 per agent name, 100 per orchestrator tree) and returns `409` naming the limit and what to release; intents are not capped. While an issue is dispatched to a named agent (BB-155), only that name may take the exclusive claim (checked inside the same claim transaction); other names get `409` naming the dispatched agent, and the dispatched agent's successful claim completes the dispatch. Intents are not gated by dispatch. Intent is a soft reservation that never blocks, moves or assigns. `pr_url`, when present, must be an absolute http(s) URL. Re-claiming your own intent updates it. A claim carrying a `session_id` also upserts that session's link on the issue. Emits `agent.claimed`. `201` |
@@ -514,12 +514,12 @@ issues. Markdown imports use the same issue-creation rule.
 | `POST` | `/api/automation/runs/{id}/finish` | close an acquired run: `{ success, detail? }` marks it `ran` or `failed`. Only a `started` row transitions; an unknown or already terminal run is `404` and keeps its recorded outcome. Any authenticated caller |
 | `GET` | `/api/agents/{name}/events` | per-agent activity timeline, newest first: `{ events[], has_more, next_before }`; each event is `{ id, agent_name, kind, issue_id?, issue_key?, pr_url?, pr_number?, room_id?, message_id?, summary, detail?, actor?, at }`. `kind` is `registered`, `claimed`, `released`, `state_change`, `paused`, `removed`, `pr_opened`, `pr_merged`, `ci_result`, `chat_sent` or `handoff`. Filter with a comma-separated `kind`, bound with RFC 3339 `since` / `until`, and page with `limit` (1-200, default 50) plus `before` from the previous page's `next_before`. Rows are written where the action happens and retained for 90 days; a kind whose action does not exist yet simply has no rows |
 | `GET` | `/api/repos` | synced repos visible to the user: `{ provider, repo, project_key, enabled, last_synced_at }` |
-| `POST` | `/api/repos` | `{ repo, key, name?, provider? }`: maps the repo to a project (created if absent), enables sync, kicks an initial import. `repo` accepts `owner/name`, `github:owner/name` or `forgejo:owner/name`; the prefix wins over `provider`. `provider` is `forgejo` (default) or `github`; a GitHub repo must be covered by an App installation. `201` |
+| `POST` | `/api/repos` | `{ repo, key, name?, provider? }`: maps the repo to a project (created if absent), enables sync, kicks an initial import. `repo` accepts `owner/name`, `github:owner/name` or `forgejo:owner/name` (segments ASCII letters/digits/`.`/`_`/`-`, never `.` or `..`); the prefix wins over `provider`. `provider` is `forgejo` (default) or `github`; a GitHub repo must be covered by an App installation. `201` |
 | `DELETE` | `/api/repos/{owner}/{name}?provider=` | disables sync for the repo (keeps imported data). `204` |
 | `GET` | `/api/github/repos` | repositories visible to the signed-in user through linked GitHub App installations: `[{ full_name, private, installation }]` |
 | `POST` | `/api/github/connect` | first-run helper: `{ repos: [{ repo, key?, name? }] }`; connects each App-visible repo to a private project, deriving a unique key from the repo name when `key` is omitted. Existing mappings are returned unchanged; per-repo failures are collected in `errors[]`. Returns `{ connected: RepoView[], errors: string[] }` |
-| `POST` | `/api/sync/reconcile` | run a reconcile pass now (background). `202 { "ok": true }` |
-| `POST` | `/api/import` | `{ project, markdown, dry_run?, repair? }`: headings → epics, checklist items → issues (`[x]` creates closed/done remotely too); returns created/skipped entries, `remote_would_create[]`, and `pending_writebacks[]` (`key`, `error`). Ordinary imports mirror only cards created in that request. Set `repair: true` to retry existing unlinked matches; combine with `dry_run: true` to list local keys that would be created remotely without writing. Duplicate item titles in one outline and multiply-matched existing cards are rejected as ambiguous. |
+| `POST` | `/api/sync/reconcile` | run a reconcile pass now (background). Instance owner only (`403` for other authenticated users). `202 { "ok": true }` |
+| `POST` | `/api/import` | `{ project, markdown, dry_run?, repair? }`: headings → epics, checklist items → issues (`[x]` creates closed/done remotely too); returns created/skipped entries, `remote_would_create[]`, and `pending_writebacks[]` (`key`, `error`). Requires edit access to the target project (`403` for non-members and viewers). Ordinary imports mirror only cards created in that request. Set `repair: true` to retry existing unlinked matches; combine with `dry_run: true` to list local keys that would be created remotely without writing. Duplicate item titles in one outline and multiply-matched existing cards are rejected as ambiguous. |
 | `POST` | `/webhooks/forgejo` | inbound sync: **no session auth**; HMAC-SHA256 over the raw body in `X-Forgejo-Signature` (or `X-Gitea-Signature`), verified against `forgejo.webhook_secret`. Handles `issues`, `issue_comment` and `pull_request` events for enabled repos; always `200` once authenticated (reconcile is the safety net); `401` on a bad signature |
 | `POST` | `/webhooks/github` | GitHub App webhook: **no session auth**; HMAC-SHA256 in `X-Hub-Signature-256` (`sha256=` prefix), verified against `github.webhook_secret`. Handles `issues`, `issue_comment`, `pull_request` and `installation` events; unknown or disabled repos are `200` |
 
@@ -590,7 +590,11 @@ full but prices only the cycle the allowance applies to.
 
 **IssuePatch**: every field optional; absent = unchanged. `title`, `body`,
 `status`, `priority` take a value. `estimate`, `assignee_id`, `epic_id`,
-`cycle_id` accept `null` to clear. `labels` and `links` replace the whole set.
+`cycle_id` accept `null` to clear. `estimate` is 0..1000, and `labels` allows
+at most 50 non-blank labels of 50 characters each; unknown fields, including
+nested objects such as `links[]`, are rejected with `422`. `labels` and `links`
+replace the whole set; invalid foreign ids
+(`assignee_id`, `epic_id`, `cycle_id`, or a link `target_id`) return `400`.
 
 ### Agent launches and runners (BB-156)
 
@@ -1079,8 +1083,10 @@ webhooks → `POST /webhooks/forgejo`, HMAC-verified against
 
 **Reconcile:** every `forgejo.reconcile_interval_mins` minutes, per enabled repo,
 `GET .../issues?since=<repo_sync_state.last_synced_at>&state=all` (paginated,
-issues **and** PRs); apply anything the webhook path missed, then advance
-`last_synced_at`. `POST /api/sync/reconcile` runs a pass on demand.
+issues **and** PRs) applies anything the webhook path missed, then advances
+`last_synced_at`. When synced cards exist the pass also reads a full paginated
+snapshot of issues and PRs to detect remote deletions (see **Deletions**).
+`POST /api/sync/reconcile` runs a pass on demand.
 
 **Writeback:** with `forgejo.api_token` set:
 
@@ -1140,8 +1146,20 @@ recognises it two ways and never duplicates it:
 A comment that originates in Forgejo is inserted once (keyed by `external_id`)
 and is never written back: only `POST /api/issues/{key}/comments` triggers
 writeback, and the webhook path does not. Redelivery and edits (same Forgejo id,
-new body) update the row in place. Known gaps: comment deletions and comments on
-an issue whose creation webhook was missed are not reconciled (webhook only).
+new body) update the row in place. An `issue_comment` `deleted` webhook removes
+the synced local comment by `external_id` on both providers. Known gaps:
+comment deletions whose webhook was missed, and comments on an issue whose
+creation webhook was missed, are not reconciled (webhook only).
+
+**Deletions:** local `DELETE /api/issues/{key}` writes an `issue_tombstones`
+row carrying the key and remote ref; webhook, reconcile and a repo re-add skip
+that ref on import, and the remote issue is left untouched. Remote deletions
+flow back locally: `issues` and `issue_comment` `deleted` webhooks remove the
+synced card or comment, and each reconcile pass with synced cards takes a
+complete full snapshot of issues and PRs (all states) and removes local synced
+cards absent from it. A truncated snapshot at the page cap skips vanished-issue
+detection. Remote-deleted cards are removed without a tombstone so a restored
+or recreated remote issue can be imported again.
 
 **Scope:** only repos in `repo_sync_state` with `enabled = 1`, each mapped to a
 project via `projects.forgejo_repo` (`POST /api/repos`). Issues in an enabled

@@ -21,13 +21,28 @@ pub fn parse_repo_ref(input: &str) -> anyhow::Result<(Option<GitProvider>, Strin
     } else {
         (None, trimmed)
     };
+    validate_repo_ref(repo).map_err(|_| anyhow!("repo must be `owner/name`, got {input:?}"))?;
+    Ok((provider, repo.to_string()))
+}
+
+/// Validate a bare `owner/name` repo reference. Segments are restricted to
+/// characters that cannot reshape a URL path or inject query/fragment syntax.
+pub fn validate_repo_ref(repo: &str) -> anyhow::Result<()> {
     let (owner, name) = repo
         .split_once('/')
-        .ok_or_else(|| anyhow!("repo must be `owner/name`, got {input:?}"))?;
-    if owner.is_empty() || name.is_empty() || name.contains('/') {
-        return Err(anyhow!("repo must be `owner/name`, got {input:?}"));
+        .ok_or_else(|| anyhow!("repo must be `owner/name`, got {repo:?}"))?;
+    let valid_segment = |segment: &str| {
+        !segment.is_empty()
+            && segment != "."
+            && segment != ".."
+            && segment
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    };
+    if !valid_segment(owner) || !valid_segment(name) {
+        return Err(anyhow!("repo must be `owner/name`, got {repo:?}"));
     }
-    Ok((provider, repo.to_string()))
+    Ok(())
 }
 
 #[cfg(test)]
@@ -52,6 +67,24 @@ mod tests {
         assert!(parse_repo_ref("rocket").is_err());
         assert!(parse_repo_ref("github:").is_err());
         assert!(parse_repo_ref("owner/name/extra").is_err());
+        assert_eq!(
+            parse_repo_ref("Owner_1/repo.name-2").unwrap(),
+            (None, "Owner_1/repo.name-2".to_string())
+        );
+        for bad in [
+            "owner/repo?x=1",
+            "owner/repo#frag",
+            "owner/repo%2Fx",
+            "owner/repo name",
+            "own er/repo",
+            "../repo",
+            "owner/..",
+            "/repo",
+            "owner/",
+            "owner/name/extra",
+        ] {
+            assert!(parse_repo_ref(bad).is_err(), "must reject {bad:?}");
+        }
     }
 }
 
@@ -84,6 +117,20 @@ impl GitClient {
                 app,
                 installation_id,
             } => app.issues_since(*installation_id, owner, repo, since).await,
+        }
+    }
+
+    pub async fn issues_snapshot(
+        &self,
+        owner: &str,
+        repo: &str,
+    ) -> anyhow::Result<(Vec<RemoteIssue>, bool)> {
+        match self {
+            GitClient::Forgejo(f) => f.issues_snapshot(owner, repo).await,
+            GitClient::GitHub {
+                app,
+                installation_id,
+            } => app.issues_snapshot(*installation_id, owner, repo).await,
         }
     }
 
