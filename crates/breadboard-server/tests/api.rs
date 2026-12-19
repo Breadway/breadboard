@@ -536,3 +536,164 @@ async fn list_issues_pages_and_batches_hydration() {
     assert_eq!(linked["links"][0]["target_id"], target);
     assert_eq!(linked["links"][0]["kind"], "relates-to");
 }
+
+/// A PATCH computes its field diff and review gate only after taking the
+/// write lock, so an update committed while it was waiting is seen and logged
+/// as the old value instead of being diffed against a stale snapshot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn issue_patch_diffs_against_the_row_under_its_write_lock() {
+    let app = tu::spawn().await;
+    let c = reqwest::Client::new();
+    let base = format!("http://{}", app.addr);
+    let auth = format!("Bearer {}", app.token);
+    c.post(format!("{base}/api/projects"))
+        .header("authorization", &auth)
+        .json(&json!({ "key": "PATCH", "name": "patch race" }))
+        .send()
+        .await
+        .unwrap();
+    let created: Value = c
+        .post(format!("{base}/api/issues"))
+        .header("authorization", &auth)
+        .json(&json!({ "title": "original", "project": "PATCH" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let key = created["key"].as_str().unwrap().to_string();
+    let issue_id = created["id"].as_i64().unwrap();
+
+    // Hold the write lock and commit a title change after the patch starts.
+    let mut holder = app.db.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    sqlx::query("UPDATE issues SET title = 'first writer' WHERE id = ?1")
+        .bind(issue_id)
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+
+    let db = app.db.clone();
+    let task_key = key.clone();
+    let task = tokio::spawn(async move {
+        let patch = breadboard_core::dto::IssuePatch {
+            title: Some("original".into()),
+            ..Default::default()
+        };
+        breadboard_server::store::update_issue(
+            &db,
+            &task_key,
+            &patch,
+            None,
+            breadboard_core::SyncSource::Breadboard,
+        )
+        .await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    holder.commit().await.unwrap();
+
+    let result = tokio::time::timeout(std::time::Duration::from_secs(10), task)
+        .await
+        .expect("patch waited out the busy writer")
+        .expect("patch task did not panic");
+    assert!(result.is_ok(), "patch failed: {result:?}");
+    let persisted = breadboard_server::store::get_issue_by_key(&app.db, &key)
+        .await
+        .unwrap();
+    assert_eq!(
+        persisted.title, "original",
+        "the requested title must apply over the committed intermediate title"
+    );
+    let logs: Vec<(Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT old_value, new_value FROM sync_log \
+         WHERE issue_id = ?1 AND field = 'title' ORDER BY id",
+    )
+    .bind(issue_id)
+    .fetch_all(&app.db)
+    .await
+    .unwrap();
+    assert_eq!(
+        logs,
+        vec![(
+            Some("first writer".to_string()),
+            Some("original".to_string())
+        )],
+        "sync_log must record the value observed under the write lock"
+    );
+}
+
+/// The outstanding-review gate is checked after taking the write lock, so a
+/// review request committed while a done patch waits still blocks it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn done_patch_checks_outstanding_review_under_its_write_lock() {
+    let app = tu::spawn().await;
+    let c = reqwest::Client::new();
+    let base = format!("http://{}", app.addr);
+    let auth = format!("Bearer {}", app.token);
+    c.post(format!("{base}/api/projects"))
+        .header("authorization", &auth)
+        .json(&json!({ "key": "GATE", "name": "review gate race" }))
+        .send()
+        .await
+        .unwrap();
+    let created: Value = c
+        .post(format!("{base}/api/issues"))
+        .header("authorization", &auth)
+        .json(&json!({ "title": "waiting", "project": "GATE" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let key = created["key"].as_str().unwrap().to_string();
+    let issue_id = created["id"].as_i64().unwrap();
+
+    let mut holder = app.db.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    sqlx::query(
+        "INSERT INTO review_requests
+            (issue_id, requested_by, reviewer, reviewer_kind, state, requested_at, updated_at)
+         VALUES (?1, 1, 'reviewer', 'human', 'requested', ?2, ?2)",
+    )
+    .bind(issue_id)
+    .bind(chrono::Utc::now().to_rfc3339())
+    .execute(&mut *holder)
+    .await
+    .unwrap();
+
+    let db = app.db.clone();
+    let task_key = key.clone();
+    let task = tokio::spawn(async move {
+        let patch = breadboard_core::dto::IssuePatch {
+            status: Some(breadboard_core::Status::Done),
+            ..Default::default()
+        };
+        breadboard_server::store::update_issue(
+            &db,
+            &task_key,
+            &patch,
+            Some(1),
+            breadboard_core::SyncSource::Breadboard,
+        )
+        .await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    holder.commit().await.unwrap();
+
+    let result = tokio::time::timeout(std::time::Duration::from_secs(10), task)
+        .await
+        .expect("done patch waited out the busy writer")
+        .expect("done task did not panic");
+    assert!(
+        result.is_err(),
+        "done must be refused while a review request is outstanding"
+    );
+    let persisted = breadboard_server::store::get_issue_by_key(&app.db, &key)
+        .await
+        .unwrap();
+    assert_eq!(
+        persisted.status,
+        breadboard_core::Status::Backlog,
+        "the refused status change must not be applied"
+    );
+}

@@ -236,18 +236,37 @@ pub async fn get(db: &SqlitePool, id: i64) -> AppResult<ReviewRequestRecord> {
 
 /// Whether an unresolved request still blocks this issue from being done.
 pub async fn has_outstanding(db: &SqlitePool, issue_id: i64) -> AppResult<bool> {
+    let mut conn = db.acquire().await?;
+    has_outstanding_on(&mut conn, issue_id).await
+}
+
+/// [`has_outstanding`] on a caller-held connection, so a write transaction
+/// can check the gate under its write lock.
+pub async fn has_outstanding_on(
+    conn: &mut sqlx::SqliteConnection,
+    issue_id: i64,
+) -> AppResult<bool> {
     let count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM review_requests \
          WHERE issue_id = ?1 AND state IN ('requested', 'accepted', 'changes_requested')",
     )
     .bind(issue_id)
-    .fetch_one(db)
+    .fetch_one(&mut *conn)
     .await?;
     Ok(count > 0)
 }
 
 pub async fn first_outstanding(
     db: &SqlitePool,
+    issue_id: i64,
+) -> AppResult<Option<ReviewRequestRecord>> {
+    let mut conn = db.acquire().await?;
+    first_outstanding_on(&mut conn, issue_id).await
+}
+
+/// [`first_outstanding`] on a caller-held connection.
+pub async fn first_outstanding_on(
+    conn: &mut sqlx::SqliteConnection,
     issue_id: i64,
 ) -> AppResult<Option<ReviewRequestRecord>> {
     let sql = format!(
@@ -257,7 +276,7 @@ pub async fn first_outstanding(
     );
     let row: Option<ReviewRow> = sqlx::query_as(&sql)
         .bind(issue_id)
-        .fetch_optional(db)
+        .fetch_optional(&mut *conn)
         .await?;
     Ok(row.map(ReviewRow::into_record))
 }
