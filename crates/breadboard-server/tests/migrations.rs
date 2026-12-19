@@ -840,10 +840,10 @@ async fn migration_0038_repairs_the_remaining_borrowed_commit_identities() {
     }
 }
 
-/// BB-335: migration 0042 drops the dead kill columns, enforces enum values on
+/// BB-335: migration 0045 drops the dead kill columns, enforces enum values on
 /// new writes, and normalizes stored timestamps to fixed-width UTC with Z.
 #[tokio::test]
-async fn migration_0042_drops_dead_columns_guards_enums_and_normalizes_timestamps() {
+async fn migration_0045_drops_dead_columns_guards_enums_and_normalizes_timestamps() {
     let tmp = tempfile::tempdir().unwrap();
     let pool = SqlitePool::connect(&format!(
         "sqlite://{}?mode=rwc",
@@ -851,7 +851,7 @@ async fn migration_0042_drops_dead_columns_guards_enums_and_normalizes_timestamp
     ))
     .await
     .unwrap();
-    for sql in migrations_before("0042") {
+    for sql in migrations_before("0045") {
         sqlx::raw_sql(&sql).execute(&pool).await.unwrap();
     }
 
@@ -919,30 +919,37 @@ async fn migration_0042_drops_dead_columns_guards_enums_and_normalizes_timestamp
     .await
     .unwrap();
 
-    sqlx::raw_sql(include_str!("../../../migrations/0042_schema_hygiene.sql"))
+    sqlx::raw_sql(include_str!("../../../migrations/0045_schema_hygiene.sql"))
         .execute(&pool)
         .await
         .unwrap();
 
-    let columns: Vec<String> = sqlx::query_scalar("SELECT name FROM pragma_table_info('agent_sessions')")
-        .fetch_all(&pool)
-        .await
-        .unwrap();
+    let columns: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM pragma_table_info('agent_sessions')")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
     for gone in ["killed", "killed_by", "killed_at"] {
-        assert!(!columns.iter().any(|c| c == gone), "{gone} should be dropped");
+        assert!(
+            !columns.iter().any(|c| c == gone),
+            "{gone} should be dropped"
+        );
     }
-    let sessions: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM agent_sessions WHERE agent_name = 'legacy'")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    assert_eq!(sessions, 1, "dropping kill columns must keep the session row");
+    let sessions: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM agent_sessions WHERE agent_name = 'legacy'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        sessions, 1,
+        "dropping kill columns must keep the session row"
+    );
 
-    let (created_at, updated_at): (String, String) = sqlx::query_as(
-        "SELECT created_at, updated_at FROM issues WHERE id = 1",
-    )
-    .fetch_one(&pool)
-    .await
-    .unwrap();
+    let (created_at, updated_at): (String, String) =
+        sqlx::query_as("SELECT created_at, updated_at FROM issues WHERE id = 1")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
     assert_eq!(created_at, "2026-01-01T00:00:00.000000000Z");
     assert_eq!(updated_at, "2026-01-01T00:00:00.123000000Z");
 
@@ -955,32 +962,33 @@ async fn migration_0042_drops_dead_columns_guards_enums_and_normalizes_timestamp
     assert_eq!(first_seen, "2026-01-01T00:00:00.000000000Z");
     assert_eq!(last_seen, "2026-01-01T00:00:00.500000000Z");
 
-    let event_at: String = sqlx::query_scalar("SELECT at FROM agent_events WHERE agent_name = 'legacy'")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+    let event_at: String =
+        sqlx::query_scalar("SELECT at FROM agent_events WHERE agent_name = 'legacy'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
     assert_eq!(event_at, "2026-01-01T00:00:00.988000000Z");
     let sync_at: String = sqlx::query_scalar("SELECT at FROM sync_log WHERE field = 'title'")
         .fetch_one(&pool)
         .await
         .unwrap();
     assert_eq!(sync_at, "2026-01-01T00:00:00.000000000Z");
-    let (session_first, session_last, last_state): (String, String, Option<String>) = sqlx::query_as(
-        "SELECT first_seen, last_seen, last_state FROM issue_sessions
+    let (session_first, session_last, last_state): (String, String, Option<String>) =
+        sqlx::query_as(
+            "SELECT first_seen, last_seen, last_state FROM issue_sessions
           WHERE issue_id = 1 AND session_id = 'ses_legacy'",
-    )
-    .fetch_one(&pool)
-    .await
-    .unwrap();
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
     assert_eq!(session_first, "2026-01-01T00:00:00.000000000Z");
     assert_eq!(session_last, "2026-01-01T00:00:00.250000000Z");
     assert_eq!(last_state.as_deref(), Some("implementing"));
-    let handoff_created: String = sqlx::query_scalar(
-        "SELECT created_at FROM handoff_notes WHERE session_id = 'ses_legacy'",
-    )
-    .fetch_one(&pool)
-    .await
-    .unwrap();
+    let handoff_created: String =
+        sqlx::query_scalar("SELECT created_at FROM handoff_notes WHERE session_id = 'ses_legacy'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
     assert_eq!(handoff_created, "2026-01-01T00:00:00.000000000Z");
 
     let bad_status = sqlx::query(
@@ -991,7 +999,9 @@ async fn migration_0042_drops_dead_columns_guards_enums_and_normalizes_timestamp
     .await
     .unwrap_err();
     assert!(
-        bad_status.to_string().contains("invalid enum value in issues"),
+        bad_status
+            .to_string()
+            .contains("invalid enum value in issues"),
         "{bad_status}"
     );
     let bad_update = sqlx::query("UPDATE issues SET status = 'bogus' WHERE id = 1")
@@ -999,7 +1009,9 @@ async fn migration_0042_drops_dead_columns_guards_enums_and_normalizes_timestamp
         .await
         .unwrap_err();
     assert!(
-        bad_update.to_string().contains("invalid enum value in issues"),
+        bad_update
+            .to_string()
+            .contains("invalid enum value in issues"),
         "{bad_update}"
     );
     let bad_claim = sqlx::query(
@@ -1012,7 +1024,9 @@ async fn migration_0042_drops_dead_columns_guards_enums_and_normalizes_timestamp
     .await
     .unwrap_err();
     assert!(
-        bad_claim.to_string().contains("invalid enum value in agent_claims"),
+        bad_claim
+            .to_string()
+            .contains("invalid enum value in agent_claims"),
         "{bad_claim}"
     );
     let bad_handoff_mode = sqlx::query(
@@ -1045,12 +1059,11 @@ async fn migration_0042_drops_dead_columns_guards_enums_and_normalizes_timestamp
             .contains("invalid enum value in handoff_notes"),
         "{bad_handoff_state}"
     );
-    let bad_handoff_update = sqlx::query(
-        "UPDATE handoff_notes SET state = 'bogus' WHERE session_id = 'ses_legacy'",
-    )
-    .execute(&pool)
-    .await
-    .unwrap_err();
+    let bad_handoff_update =
+        sqlx::query("UPDATE handoff_notes SET state = 'bogus' WHERE session_id = 'ses_legacy'")
+            .execute(&pool)
+            .await
+            .unwrap_err();
     assert!(
         bad_handoff_update
             .to_string()
@@ -1108,19 +1121,17 @@ async fn migration_0042_drops_dead_columns_guards_enums_and_normalizes_timestamp
     .execute(&pool)
     .await
     .unwrap();
-    let handoff_rows: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM handoff_notes WHERE session_id = 'ses_legacy'",
-    )
-    .fetch_one(&pool)
-    .await
-    .unwrap();
+    let handoff_rows: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM handoff_notes WHERE session_id = 'ses_legacy'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
     assert_eq!(handoff_rows, 1, "valid handoff row must be preserved");
-    let (handoff_mode, handoff_state): (String, String) = sqlx::query_as(
-        "SELECT mode, state FROM handoff_notes WHERE session_id = 'ses_legacy'",
-    )
-    .fetch_one(&pool)
-    .await
-    .unwrap();
+    let (handoff_mode, handoff_state): (String, String) =
+        sqlx::query_as("SELECT mode, state FROM handoff_notes WHERE session_id = 'ses_legacy'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
     assert_eq!(handoff_mode, "intent");
     assert_eq!(handoff_state, "done");
 
