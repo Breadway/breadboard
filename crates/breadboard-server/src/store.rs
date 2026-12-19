@@ -1834,11 +1834,14 @@ pub async fn move_issue_project(
     let old_ref = before.forgejo_ref.clone();
 
     let mut tx = crate::db::begin_write(db).await?;
-    let n: i64 = new_project.next_number;
-    sqlx::query("UPDATE projects SET next_number = next_number + 1 WHERE id = ?1")
-        .bind(new_project.id)
-        .execute(&mut *tx)
-        .await?;
+    let n: i64 = sqlx::query_scalar(
+        "UPDATE projects SET next_number = next_number + 1 WHERE id = ?1 RETURNING next_number",
+    )
+    .bind(new_project.id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .map(|next: i64| next - 1)
+    .ok_or(AppError::NotFound)?;
     let new_key = format!("{}-{}", new_project.key, n);
     let ts = now_rfc3339();
 
@@ -2060,11 +2063,14 @@ pub async fn import_issue(
     } else {
         None
     };
-    let n: i64 = project.next_number;
-    sqlx::query("UPDATE projects SET next_number = next_number + 1 WHERE id = ?1")
-        .bind(project.id)
-        .execute(&mut *tx)
-        .await?;
+    let n: i64 = sqlx::query_scalar(
+        "UPDATE projects SET next_number = next_number + 1 WHERE id = ?1 RETURNING next_number",
+    )
+    .bind(project.id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .map(|next: i64| next - 1)
+    .ok_or(AppError::NotFound)?;
     let key = format!("{}-{}", project.key, n);
 
     let row: IssueRow = sqlx::query_as(&format!(
