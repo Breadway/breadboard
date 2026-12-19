@@ -107,13 +107,39 @@ BEGIN
     SELECT RAISE(ABORT, 'invalid enum value in repo_sync_state');
 END;
 
--- Normalize stored RFC3339 timestamps to fixed millisecond UTC with Z.
+CREATE TRIGGER handoff_notes_enum_insert BEFORE INSERT ON handoff_notes
+WHEN NEW.mode NOT IN ('exclusive', 'intent') OR NEW.state NOT IN ('planned', 'implementing', 'awaiting-review', 'reworking', 'awaiting-ci', 'awaiting-merge', 'verifying', 'blocked', 'needs-user', 'done')
+BEGIN
+    SELECT RAISE(ABORT, 'invalid enum value in handoff_notes');
+END;
+
+CREATE TRIGGER handoff_notes_enum_update BEFORE UPDATE OF mode, state ON handoff_notes
+WHEN NEW.mode NOT IN ('exclusive', 'intent') OR NEW.state NOT IN ('planned', 'implementing', 'awaiting-review', 'reworking', 'awaiting-ci', 'awaiting-merge', 'verifying', 'blocked', 'needs-user', 'done')
+BEGIN
+    SELECT RAISE(ABORT, 'invalid enum value in handoff_notes');
+END;
+
+CREATE TRIGGER issue_sessions_enum_insert BEFORE INSERT ON issue_sessions
+WHEN NEW.last_state IS NOT NULL AND NEW.last_state NOT IN ('planned', 'implementing', 'awaiting-review', 'reworking', 'awaiting-ci', 'awaiting-merge', 'verifying', 'blocked', 'needs-user', 'done')
+BEGIN
+    SELECT RAISE(ABORT, 'invalid enum value in issue_sessions');
+END;
+
+CREATE TRIGGER issue_sessions_enum_update BEFORE UPDATE OF last_state ON issue_sessions
+WHEN NEW.last_state IS NOT NULL AND NEW.last_state NOT IN ('planned', 'implementing', 'awaiting-review', 'reworking', 'awaiting-ci', 'awaiting-merge', 'verifying', 'blocked', 'needs-user', 'done')
+BEGIN
+    SELECT RAISE(ABORT, 'invalid enum value in issue_sessions');
+END;
+
+-- Normalize stored RFC3339 timestamps to fixed-width UTC with Z.
 
 UPDATE agent_claims SET claimed_at = COALESCE(strftime('%Y-%m-%dT%H:%M:%f', claimed_at) || '000000Z', claimed_at) WHERE claimed_at IS NOT NULL;
 
 UPDATE agent_claims SET updated_at = COALESCE(strftime('%Y-%m-%dT%H:%M:%f', updated_at) || '000000Z', updated_at) WHERE updated_at IS NOT NULL;
 
 UPDATE agent_claims SET last_heartbeat = COALESCE(strftime('%Y-%m-%dT%H:%M:%f', last_heartbeat) || '000000Z', last_heartbeat) WHERE last_heartbeat IS NOT NULL;
+
+UPDATE agent_events SET at = COALESCE(strftime('%Y-%m-%dT%H:%M:%f', at) || '000000Z', at) WHERE at IS NOT NULL;
 
 UPDATE agent_hidden SET hidden_at = COALESCE(strftime('%Y-%m-%dT%H:%M:%f', hidden_at) || '000000Z', hidden_at) WHERE hidden_at IS NOT NULL;
 
@@ -270,3 +296,5 @@ UPDATE usage_issue_links SET last_seen = COALESCE(strftime('%Y-%m-%dT%H:%M:%f', 
 UPDATE usage_sessions SET imported_at = COALESCE(strftime('%Y-%m-%dT%H:%M:%f', imported_at) || '000000Z', imported_at) WHERE imported_at IS NOT NULL;
 
 UPDATE usage_settings SET updated_at = COALESCE(strftime('%Y-%m-%dT%H:%M:%f', updated_at) || '000000Z', updated_at) WHERE updated_at IS NOT NULL;
+
+UPDATE sync_log SET at = COALESCE(strftime('%Y-%m-%dT%H:%M:%f', at) || '000000Z', at) WHERE at IS NOT NULL;
