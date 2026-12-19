@@ -414,7 +414,7 @@ selecting that project's id. No selected cycle means no default. Multiple matchi
 open cycles return `409 conflict`; callers must provide `cycle_id`. Explicit cycle
 assignment always takes precedence. Changing project selections never moves existing
 issues. Markdown imports use the same issue-creation rule.
-| `POST` | `/api/issues` | create; `title` required. `project` (key or id) is required once more than one project exists; with exactly one project it may be omitted. There is no catch-all default. Key allocated from the project's counter. The local row is committed and returned `201` without waiting for Forgejo; `x-breadboard-writeback: pending` means a background writeback was scheduled (a failed one retries on the next reconcile pass), `none` means the project is not mapped to an enabled repo |
+| `POST` | `/api/issues` | create; `title` required. `project` (key or id) is required once more than one project exists; with exactly one project it may be omitted. There is no catch-all default. Key allocated from the project's counter. `estimate` is 0..1000, at most 50 labels of 1..50 characters each, and unknown request fields are rejected with `422`; invalid `assignee_id`/`epic_id`/`cycle_id` return `400`. The local row is committed and returned `201` without waiting for Forgejo; `x-breadboard-writeback: pending` means a background writeback was scheduled (a failed one retries on the next reconcile pass), `none` means the project is not mapped to an enabled repo |
 | `GET` | `/api/issues/{key}` | issue + `comments[]` + `sessions[]` (`{ issue_id, key, title, status, session_id, agent_name, first_seen, last_seen, last_state }`, most recent action first). The issue also carries `last_handoff` when a release note exists |
 | `GET` | `/api/issues/{key}/activity` | `sync_log` timeline, oldest first: `{ field, old_value, new_value, source, actor, at }[]`. Pagination: `limit` (default 500, max 2000) and `offset`. Stored values longer than 1000 characters keep a bounded preview plus the full value's sha256 and character count |
 | `GET` | `/api/issues/{key}/sessions` | sessions that touched the issue, most recent action first. The link survives release |
@@ -575,7 +575,11 @@ full but prices only the cycle the allowance applies to.
 
 **IssuePatch**: every field optional; absent = unchanged. `title`, `body`,
 `status`, `priority` take a value. `estimate`, `assignee_id`, `epic_id`,
-`cycle_id` accept `null` to clear. `labels` and `links` replace the whole set.
+`cycle_id` accept `null` to clear. `estimate` is 0..1000, and `labels` allows
+at most 50 non-blank labels of 50 characters each; unknown fields, including
+nested objects such as `links[]`, are rejected with `422`. `labels` and `links`
+replace the whole set; invalid foreign ids
+(`assignee_id`, `epic_id`, `cycle_id`, or a link `target_id`) return `400`.
 
 ### Agent launches and runners (BB-156)
 

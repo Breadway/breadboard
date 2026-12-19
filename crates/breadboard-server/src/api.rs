@@ -482,6 +482,7 @@ pub async fn get_session_issues(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NewComment {
     body: String,
 }
@@ -675,6 +676,7 @@ pub async fn list_repos(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AddRepo {
     /// `owner/name` on the configured host.
     repo: String,
@@ -765,6 +767,7 @@ pub async fn remove_repo(
 // --- project sharing ------------------------------------------------------
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NewShare {
     login: String,
     #[serde(default)]
@@ -772,6 +775,7 @@ pub struct NewShare {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SharePatch {
     role: String,
 }
@@ -907,11 +911,13 @@ pub async fn list_github_repos(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ConnectGithub {
     repos: Vec<GithubRepoChoice>,
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GithubRepoChoice {
     repo: String,
     #[serde(default)]
@@ -1944,6 +1950,7 @@ async fn save_upload_file(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UploadBase64 {
     pub filename: String,
     #[serde(default)]

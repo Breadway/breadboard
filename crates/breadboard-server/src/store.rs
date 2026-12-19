@@ -723,6 +723,15 @@ pub async fn create_epic(db: &SqlitePool, new: &NewEpic) -> AppResult<Epic> {
     if new.key.trim().is_empty() || new.title.trim().is_empty() {
         return Err(AppError::bad_request("key and title are required"));
     }
+    if let Some(project_id) = new.project_id {
+        let exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM projects WHERE id = ?1")
+            .bind(project_id)
+            .fetch_one(db)
+            .await?;
+        if exists == 0 {
+            return Err(AppError::bad_request("unknown project_id"));
+        }
+    }
     let ts = now_rfc3339();
     let row: EpicRow = sqlx::query_as(&format!(
         "INSERT INTO epics (key, title, description, project_id, created_at, updated_at)
@@ -738,6 +747,9 @@ pub async fn create_epic(db: &SqlitePool, new: &NewEpic) -> AppResult<Epic> {
     .map_err(|e| match e {
         sqlx::Error::Database(dbe) if dbe.is_unique_violation() => {
             AppError::Conflict(format!("epic key `{}` already exists", new.key))
+        }
+        sqlx::Error::Database(dbe) if dbe.is_foreign_key_violation() => {
+            AppError::bad_request("unknown project_id")
         }
         other => AppError::Db(other),
     })?;
@@ -1598,6 +1610,34 @@ pub async fn create_issue(
         }
     };
 
+    if let Some(assignee_id) = new.assignee_id {
+        let exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE id = ?1")
+            .bind(assignee_id)
+            .fetch_one(&mut *tx)
+            .await?;
+        if exists == 0 {
+            return Err(AppError::bad_request("unknown assignee_id"));
+        }
+    }
+    if let Some(epic_id) = new.epic_id {
+        let exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM epics WHERE id = ?1")
+            .bind(epic_id)
+            .fetch_one(&mut *tx)
+            .await?;
+        if exists == 0 {
+            return Err(AppError::bad_request("unknown epic_id"));
+        }
+    }
+    if let Some(cycle_id) = cycle_id {
+        let exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM cycles WHERE id = ?1")
+            .bind(cycle_id)
+            .fetch_one(&mut *tx)
+            .await?;
+        if exists == 0 {
+            return Err(AppError::bad_request("unknown cycle_id"));
+        }
+    }
+
     let number: i64 = project.next_number;
     sqlx::query("UPDATE projects SET next_number = next_number + 1 WHERE id = ?1")
         .bind(project.id)
@@ -1660,6 +1700,9 @@ pub async fn update_issue(
     actor_id: Option<i64>,
     source: SyncSource,
 ) -> AppResult<Issue> {
+    if source == SyncSource::Breadboard {
+        patch.validate().map_err(AppError::BadRequest)?;
+    }
     let before = get_issue_by_key(db, key).await?;
 
     // Review requests gate `done` the same way CI does: only an approved
@@ -1681,6 +1724,44 @@ pub async fn update_issue(
     }
 
     let mut tx = crate::db::begin_write(db).await?;
+    if let Some(Some(assignee_id)) = patch.assignee_id {
+        let exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE id = ?1")
+            .bind(assignee_id)
+            .fetch_one(&mut *tx)
+            .await?;
+        if exists == 0 {
+            return Err(AppError::bad_request("unknown assignee_id"));
+        }
+    }
+    if let Some(Some(epic_id)) = patch.epic_id {
+        let exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM epics WHERE id = ?1")
+            .bind(epic_id)
+            .fetch_one(&mut *tx)
+            .await?;
+        if exists == 0 {
+            return Err(AppError::bad_request("unknown epic_id"));
+        }
+    }
+    if let Some(Some(cycle_id)) = patch.cycle_id {
+        let exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM cycles WHERE id = ?1")
+            .bind(cycle_id)
+            .fetch_one(&mut *tx)
+            .await?;
+        if exists == 0 {
+            return Err(AppError::bad_request("unknown cycle_id"));
+        }
+    }
+    if let Some(links) = &patch.links {
+        for link in links {
+            let exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM issues WHERE id = ?1")
+                .bind(link.target_id)
+                .fetch_one(&mut *tx)
+                .await?;
+            if exists == 0 {
+                return Err(AppError::bad_request("unknown link target_id"));
+            }
+        }
+    }
     let mut changed: Vec<(&str, Option<String>, Option<String>)> = Vec::new();
 
     macro_rules! set_col {
@@ -2901,6 +2982,7 @@ pub async fn mark_all_read(db: &SqlitePool, user_id: i64) -> AppResult<()> {
 }
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NotificationPrefs {
     pub assigned: bool,
     pub mention: bool,

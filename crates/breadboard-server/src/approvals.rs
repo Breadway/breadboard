@@ -2279,6 +2279,7 @@ pub async fn withdraw_handler(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WindowUpdate {
     pub agent_name: String,
     #[serde(default)]
