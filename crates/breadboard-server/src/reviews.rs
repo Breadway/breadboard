@@ -144,6 +144,17 @@ async fn canonical_agent_name(db: &SqlitePool, agent_name: &str) -> AppResult<Op
     .await?)
 }
 
+/// Whether a human account is the unique owner of the named agent's canonical
+/// identity across sessions, profiles, claims and bound agent tokens. Owning
+/// one spelling is not enough if another user (or an unowned legacy row) also
+/// holds the canonical identity; this is the stronger proof available in the
+/// existing schema. Used when a human credential presents an agent name to
+/// record that agent reviewer's outcome.
+async fn user_owns_agent(db: &SqlitePool, user_id: i64, agent_name: &str) -> AppResult<bool> {
+    let owners = store::canonical_agent_owners(db, agent_name).await?;
+    Ok(!owners.is_empty() && owners.iter().all(|owner| *owner == Some(user_id)))
+}
+
 /// The owner user for an agent name, if any. Mirrors `store::agent_owners`
 /// without making the store helper public. Both `scratch sentinel` and
 /// `scratch-sentinel` resolve to the same agent.
@@ -323,17 +334,22 @@ pub async fn update_state(
     db: &SqlitePool,
     id: i64,
     patch: &ReviewRequestPatch,
-    actor: &User,
+    actor: &AuthContext,
 ) -> AppResult<ReviewRequestRecord> {
     let current = get(db, id).await?;
 
-    let actor_is_requester = current.requested_by == Some(actor.id);
-    let actor_is_reviewer = current.reviewer_id == Some(actor.id);
-    let actor_is_named_agent = current.reviewer_kind == ReviewerKind::Agent
+    let actor_is_requester = current.requested_by == Some(actor.user.id);
+    let actor_is_reviewer = current.reviewer_id == Some(actor.user.id);
+    let presented_agent = current.reviewer_kind == ReviewerKind::Agent
         && patch
             .agent_name
             .as_deref()
             .is_some_and(|name| reviewer_matches(name, &current.reviewer));
+    // A human credential may present an owned agent name as attribution, but
+    // only ownership proves it may record that agent reviewer's outcome. An
+    // agent credential proves its bound identity in the handler before here.
+    let actor_is_named_agent = presented_agent
+        && (actor.is_agent() || user_owns_agent(db, actor.user.id, &current.reviewer).await?);
     let actor_is_named_reviewer = actor_is_reviewer || actor_is_named_agent;
 
     if let Some(next) = patch.state {
@@ -739,7 +755,8 @@ pub async fn update_review_request(
     // another agent's outcome. A human reviewer asserts no agent identity,
     // so the user account checks in `update_state` remain the whole rule
     // there, including for pre-0037 tokens that default to the agent
-    // principal but act as that human reviewer.
+    // principal but act as that human reviewer. A human credential acting as
+    // an agent reviewer must own the named agent, checked in `update_state`.
     user.enforce_presented_agent_name(patch.agent_name.as_deref())?;
     if user.is_agent() {
         let current = get(&app.db, id).await?;
@@ -748,7 +765,7 @@ pub async fn update_review_request(
             user.enforce_agent_name(&current.reviewer)?;
         }
     }
-    let request = update_state(&app.db, id, &patch, &user.user).await?;
+    let request = update_state(&app.db, id, &patch, &user).await?;
     notify_outcome(&app, &request, &user.user).await;
     publish(&app, &request, false);
     Ok(Json(request))
