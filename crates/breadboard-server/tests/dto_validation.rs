@@ -362,4 +362,78 @@ fn nested_request_dtos_reject_unknown_fields() {
         serde_json::from_value::<NewApprovalAsk>(json!({ "agent_name": "a", "title": "t" }))
             .is_ok()
     );
+    // Nested link objects reject unknown fields while valid links deserialize.
+    assert!(serde_json::from_value::<IssuePatch>(json!({
+        "links": [{ "kind": "blocks", "target_id": 1, "bogus": 2 }]
+    }))
+    .is_err());
+    assert!(serde_json::from_value::<IssuePatch>(json!({
+        "links": [{ "kind": "blocks", "target_id": 1 }]
+    }))
+    .is_ok());
+    // A valid flattened WindowUpdate still deserializes.
+    assert!(
+        serde_json::from_value::<breadboard_server::approvals::WindowUpdate>(json!({
+            "agent_name": "a",
+            "title": "revised window"
+        }))
+        .is_ok()
+    );
+}
+
+#[tokio::test]
+async fn nested_link_objects_reject_unknown_fields() {
+    let app = common::spawn().await;
+    let c = reqwest::Client::new();
+    let base = format!("http://{}", app.addr);
+    let auth = format!("Bearer {}", app.token);
+    create_project(&c, &base, &auth).await;
+
+    for title in ["source", "target"] {
+        let resp = c
+            .post(format!("{base}/api/issues"))
+            .header("authorization", &auth)
+            .json(&json!({ "title": title, "project": "TST" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+    }
+    let target: Value = c
+        .get(format!("{base}/api/issues/TST-2"))
+        .header("authorization", &auth)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let target_id = target["id"].as_i64().unwrap();
+
+    let bad = c
+        .patch(format!("{base}/api/issues/TST-1"))
+        .header("authorization", &auth)
+        .json(&json!({
+            "links": [{ "kind": "blocks", "target_id": target_id, "bogus": 2 }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    let valid = c
+        .patch(format!("{base}/api/issues/TST-1"))
+        .header("authorization", &auth)
+        .json(&json!({
+            "links": [{ "kind": "blocks", "target_id": target_id }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(valid.status(), StatusCode::OK);
+    let body: Value = valid.json().await.unwrap();
+    assert_eq!(
+        body["links"],
+        json!([{ "kind": "blocks", "target_id": target_id }])
+    );
 }

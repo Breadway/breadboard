@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{IssueLink, Priority, Status};
+use crate::{LinkKind, Priority, Status};
 
 fn non_empty(s: &str) -> Result<(), String> {
     if s.trim().is_empty() {
@@ -218,6 +218,17 @@ impl NewIssue {
     }
 }
 
+/// One link supplied to `PATCH /api/issues/{key}`. Request-only so the
+/// domain/response `IssueLink` stays permissive when deserializing stored or
+/// future response shapes, while request payloads reject unknown fields.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IssueLinkInput {
+    pub kind: LinkKind,
+    /// Target issue id.
+    pub target_id: i64,
+}
+
 /// Partial update. A field present as `Some` is written; absent is left alone.
 /// Nullable fields use `Option<Option<T>>` so an explicit `null` clears them.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -258,7 +269,7 @@ pub struct IssuePatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub labels: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub links: Option<Vec<IssueLink>>,
+    pub links: Option<Vec<IssueLinkInput>>,
     /// Sync-managed (Forgejo → breadboard); not pushed back.
     #[serde(
         default,

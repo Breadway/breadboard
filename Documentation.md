@@ -576,8 +576,9 @@ full but prices only the cycle the allowance applies to.
 **IssuePatch**: every field optional; absent = unchanged. `title`, `body`,
 `status`, `priority` take a value. `estimate`, `assignee_id`, `epic_id`,
 `cycle_id` accept `null` to clear. `estimate` is 0..1000, and `labels` allows
-at most 50 non-blank labels of 50 characters each; unknown fields are rejected
-with `422`. `labels` and `links` replace the whole set; invalid foreign ids
+at most 50 non-blank labels of 50 characters each; unknown fields, including
+nested objects such as `links[]`, are rejected with `422`. `labels` and `links`
+replace the whole set; invalid foreign ids
 (`assignee_id`, `epic_id`, `cycle_id`, or a link `target_id`) return `400`.
 
 ### Agent launches and runners (BB-156)
