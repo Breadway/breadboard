@@ -19,12 +19,26 @@ pub fn emit_bread(state: &AppState, event: &BoardEvent) {
     let Ok(payload) = serde_json::to_string(event) else {
         return;
     };
-    let _ = std::process::Command::new("bread-emit")
+    let mut command = std::process::Command::new("bread-emit");
+    command
         .arg(name)
         .arg(payload)
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
+        .stderr(std::process::Stdio::null());
+    if let Ok(child) = command.spawn() {
+        reap_child(child);
+    }
+}
+
+/// Wait on a spawned `bread-emit` child on a helper thread so short-lived
+/// children are reaped instead of accumulating as zombies for the life of the
+/// server process. The request path never waits for the child.
+fn reap_child(mut child: std::process::Child) {
+    let _ = std::thread::Builder::new()
+        .name("bread-emit-reaper".into())
+        .spawn(move || {
+            let _ = child.wait();
+        });
 }
 
 /// Create a notification row (respecting the user's prefs) and wake their clients.
@@ -133,15 +147,25 @@ pub async fn cycle(state: &AppState, cycle_id: i64, name: &str, started: bool) {
 /// local time, send opted-in users one summary of their unread items. Same
 /// shape as `sync::spawn_reconcile`: a `tokio::time::interval` tick, guarded so
 /// it fires at most once per calendar day.
-pub fn spawn_daily_digest(state: AppState) {
+pub fn spawn_daily_digest(state: AppState) -> tokio::task::JoinHandle<()> {
     let hour = u32::from(state.config.notifications.digest_hour.min(23));
+    let mut shutdown = state.shutdown.subscribe();
     tokio::spawn(async move {
         // Check every 10 minutes so a missed tick (sleep, load) still lands in
         // the target hour.
         let mut tick = tokio::time::interval(Duration::from_secs(600));
         let mut last_run: Option<i32> = None;
         loop {
-            tick.tick().await;
+            if *shutdown.borrow() {
+                break;
+            }
+            tokio::select! {
+                _ = crate::shutdown::cancelled(&mut shutdown) => break,
+                _ = tick.tick() => {}
+            }
+            if *shutdown.borrow() {
+                break;
+            }
             let now = Local::now();
             let ordinal = now.year() * 366 + now.ordinal() as i32;
             if now.hour() == hour && last_run != Some(ordinal) {
@@ -149,7 +173,7 @@ pub fn spawn_daily_digest(state: AppState) {
                 send_daily_digest(&state).await;
             }
         }
-    });
+    })
 }
 
 /// Send the digest to every opted-in user with pending items. Public for the
@@ -238,6 +262,38 @@ fn parse_mentions(text: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    fn process_exists(pid: u32) -> bool {
+        Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stderr(Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+    }
+
+    #[test]
+    fn spawned_child_is_reaped_instead_of_left_zombie() {
+        let child = Command::new("sh")
+            .args(["-c", "exit 0"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        super::reap_child(child);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if !process_exists(pid) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("child {pid} was not reaped");
+    }
+
     #[test]
     fn mention_parsing() {
         assert_eq!(

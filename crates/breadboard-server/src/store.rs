@@ -1046,6 +1046,23 @@ pub const SYNCED_FIELDS: &[&str] = &[
     "milestone",
 ];
 
+/// Audited values longer than this keep a bounded preview plus the full
+/// value's SHA-256 and character count instead of duplicating whole documents.
+const SYNC_LOG_VALUE_CHARS: usize = 1000;
+
+fn sync_log_value(value: Option<&str>) -> Option<String> {
+    let value = value?;
+    let chars = value.chars().count();
+    if chars <= SYNC_LOG_VALUE_CHARS {
+        return Some(value.to_string());
+    }
+    let preview: String = value.chars().take(SYNC_LOG_VALUE_CHARS).collect();
+    Some(format!(
+        "{preview}... [truncated: {chars} chars, sha256:{}]",
+        crate::auth::sha256_hex(value)
+    ))
+}
+
 async fn hydrate(db: &SqlitePool, r: IssueRow) -> AppResult<Issue> {
     let labels: Vec<String> =
         sqlx::query_scalar("SELECT label FROM issue_labels WHERE issue_id = ?1 ORDER BY label")
@@ -1774,8 +1791,8 @@ pub async fn update_issue(
             )
             .bind(before.id)
             .bind(field)
-            .bind(old)
-            .bind(new)
+            .bind(sync_log_value(old.as_deref()))
+            .bind(sync_log_value(new.as_deref()))
             .bind(source.as_str())
             .bind(actor_id)
             .bind(&ts)
@@ -2575,6 +2592,9 @@ pub async fn list_comments(db: &SqlitePool, issue_id: i64) -> AppResult<Vec<Comm
         .collect())
 }
 
+pub const DEFAULT_ACTIVITY_PAGE: u32 = 500;
+pub const MAX_ACTIVITY_PAGE: u32 = 2000;
+
 /// One `sync_log` entry with the actor's login resolved, oldest first.
 #[derive(serde::Serialize)]
 pub struct ActivityEntry {
@@ -2586,7 +2606,12 @@ pub struct ActivityEntry {
     pub at: chrono::DateTime<chrono::Utc>,
 }
 
-pub async fn issue_activity(db: &SqlitePool, issue_id: i64) -> AppResult<Vec<ActivityEntry>> {
+pub async fn issue_activity(
+    db: &SqlitePool,
+    issue_id: i64,
+    limit: u32,
+    offset: u32,
+) -> AppResult<Vec<ActivityEntry>> {
     #[derive(FromRow)]
     struct Row {
         field: String,
@@ -2604,9 +2629,12 @@ pub async fn issue_activity(db: &SqlitePool, issue_id: i64) -> AppResult<Vec<Act
          LEFT JOIN users u ON u.id = s.actor_id
          LEFT JOIN issues i ON i.id = s.issue_id
          LEFT JOIN users r ON r.id = i.reporter_id
-         WHERE s.issue_id = ?1 ORDER BY s.at, s.id",
+         WHERE s.issue_id = ?1 ORDER BY s.at, s.id
+         LIMIT ?2 OFFSET ?3",
     )
     .bind(issue_id)
+    .bind(i64::from(limit))
+    .bind(i64::from(offset))
     .fetch_all(db)
     .await?;
     Ok(rows
@@ -3742,6 +3770,16 @@ async fn update_claim_row(
     input: &crate::dto::ClaimUpdate,
     ts: &str,
 ) -> AppResult<AgentClaim> {
+    // Validate the optional roster message before the transaction opens so an
+    // over-length message cannot fail with 400 after the claim fields and
+    // heartbeat have already committed.
+    let normalized_message = match &input.message {
+        Some(message) => Some(
+            breadboard_core::dto::normalize_agent_message(message.as_deref().unwrap_or_default())
+                .map_err(AppError::BadRequest)?,
+        ),
+        None => None,
+    };
     // One transaction so a partial multi-column update can never leave a
     // half-applied claim behind, and the heartbeat is always refreshed with
     // the changes it accompanies.
@@ -3839,10 +3877,7 @@ async fn update_claim_row(
     // not persist, so it never re-arms its keepalive and the claim goes
     // stale for real. Retry transient contention, then warn and move on
     // (BB-122).
-    if let Some(message) = &input.message {
-        let normalized =
-            breadboard_core::dto::normalize_agent_message(message.as_deref().unwrap_or_default())
-                .map_err(AppError::BadRequest)?;
+    if let Some(normalized) = &normalized_message {
         if let Err(error) = crate::db::retry_transient(AppError::is_busy, || {
             set_agent_message(db, claimed_by, &agent_name, normalized.as_deref())
         })
@@ -7586,11 +7621,13 @@ pub async fn delete_chat_message(
     Ok(Some(paths))
 }
 
-/// Insert a summary message and hide every visible message below it.
+/// Insert a summary message and hide only the visible messages that were
+/// actually included in its transcript.
 pub async fn compact_chat_room(
     db: &SqlitePool,
     room_id: i64,
     summary: &str,
+    included_ids: &[i64],
 ) -> AppResult<breadboard_core::ChatMessage> {
     let mut tx = crate::db::begin_write(db).await?;
     let now = now_rfc3339();
@@ -7606,16 +7643,21 @@ pub async fn compact_chat_room(
     .fetch_one(&mut *tx)
     .await?;
 
-    sqlx::query(
-        "UPDATE chat_messages SET compacted_at = ?1
-          WHERE room_id = ?2 AND id < ?3
-            AND deleted_at IS NULL AND compacted_at IS NULL",
-    )
-    .bind(&now)
-    .bind(room_id)
-    .bind(row.id)
-    .execute(&mut *tx)
-    .await?;
+    if !included_ids.is_empty() {
+        let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+            "UPDATE chat_messages SET compacted_at = ",
+        );
+        qb.push_bind(&now);
+        qb.push(" WHERE room_id = ").push_bind(room_id);
+        qb.push(" AND id < ").push_bind(row.id);
+        qb.push(" AND deleted_at IS NULL AND compacted_at IS NULL AND id IN (");
+        let mut sep = qb.separated(", ");
+        for id in included_ids {
+            sep.push_bind(*id);
+        }
+        qb.push(")");
+        qb.build().execute(&mut *tx).await?;
+    }
 
     sqlx::query(
         "DELETE FROM chat_pushes

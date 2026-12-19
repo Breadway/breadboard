@@ -149,15 +149,25 @@ pub async fn sweep(state: &AppState) -> AppResult<(usize, usize)> {
     Ok((expired, orphans))
 }
 
-pub fn spawn_sweep(state: AppState) {
+pub fn spawn_sweep(state: AppState) -> tokio::task::JoinHandle<()> {
+    let mut shutdown = state.shutdown.subscribe();
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(24 * 60 * 60));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
-            tick.tick().await;
+            if *shutdown.borrow() {
+                break;
+            }
+            tokio::select! {
+                _ = crate::shutdown::cancelled(&mut shutdown) => break,
+                _ = tick.tick() => {}
+            }
+            if *shutdown.borrow() {
+                break;
+            }
             if let Err(error) = sweep(&state).await {
                 tracing::warn!(%error, "upload sweep failed");
             }
         }
-    });
+    })
 }

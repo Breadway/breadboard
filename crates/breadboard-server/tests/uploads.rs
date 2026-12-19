@@ -268,6 +268,8 @@ async fn sweep_expires_unattached_uploads_and_orphan_files() {
         .unwrap();
     let orphan_fresh = dir.join("orphan-fresh.bin");
     std::fs::write(&orphan_fresh, b"fresh orphan").unwrap();
+    let inflight_spool = dir.join(".upload-inflight.tmp");
+    std::fs::write(&inflight_spool, b"in-flight spool").unwrap();
 
     let (expired, orphans) = uploads::sweep(&app.state).await.unwrap();
     assert_eq!(expired, 1);
@@ -290,5 +292,84 @@ async fn sweep_expires_unattached_uploads_and_orphan_files() {
         orphan_fresh.exists(),
         "fresh unreferenced file kept during grace"
     );
+    assert!(
+        inflight_spool.exists(),
+        "in-flight spool temp file younger than grace kept"
+    );
     assert!(artifact_file.exists(), "referenced artifact file kept");
+}
+
+#[tokio::test]
+async fn spooled_upload_failed_insert_cleans_up_final_and_temp_files() {
+    let app = tu::spawn().await;
+    let c = reqwest::Client::new();
+    let base = format!("http://{}", app.addr);
+    let auth = format!("Bearer {}", app.token);
+    let key = setup_issue(&c, &base, &auth).await;
+
+    // Force both insert paths to fail after the spooled file has been moved
+    // into its final path, then assert neither final nor temp files remain.
+    sqlx::query("DROP TABLE chat_uploads")
+        .execute(&app.db)
+        .await
+        .unwrap();
+    sqlx::query("DROP TABLE issue_artifacts")
+        .execute(&app.db)
+        .await
+        .unwrap();
+
+    let boundary = "----bb322spool";
+    let chat_body = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"spool.txt\"\r\nContent-Type: text/plain\r\n\r\nspooled chat\r\n--{boundary}--\r\n"
+    );
+    let chat = c
+        .post(format!("{base}/api/chat/uploads"))
+        .header("authorization", &auth)
+        .header(
+            "content-type",
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(chat_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(chat.status(), 500, "dropped table makes insert fail");
+
+    let boundary = "----bb322artifact";
+    let artifact_body = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"kind\"\r\n\r\nother\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"spool.txt\"\r\nContent-Type: text/plain\r\n\r\nspooled artifact\r\n--{boundary}--\r\n"
+    );
+    let artifact = c
+        .post(format!("{base}/api/issues/{key}/artifacts"))
+        .header("authorization", &auth)
+        .header(
+            "content-type",
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(artifact_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(artifact.status(), 500, "dropped table makes insert fail");
+
+    let dir = app.state.config.uploads_dir();
+    let mut leftovers = Vec::new();
+    let mut pending = vec![dir];
+    while let Some(current) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&current) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
+                pending.push(path);
+            } else {
+                leftovers.push(path.display().to_string());
+            }
+        }
+    }
+    assert!(
+        leftovers.is_empty(),
+        "failed spooled inserts must remove final and temp files: {leftovers:?}"
+    );
 }
