@@ -3762,6 +3762,16 @@ async fn update_claim_row(
     input: &crate::dto::ClaimUpdate,
     ts: &str,
 ) -> AppResult<AgentClaim> {
+    // Validate the optional roster message before the transaction opens so an
+    // over-length message cannot fail with 400 after the claim fields and
+    // heartbeat have already committed.
+    let normalized_message = match &input.message {
+        Some(message) => Some(
+            breadboard_core::dto::normalize_agent_message(message.as_deref().unwrap_or_default())
+                .map_err(AppError::BadRequest)?,
+        ),
+        None => None,
+    };
     // One transaction so a partial multi-column update can never leave a
     // half-applied claim behind, and the heartbeat is always refreshed with
     // the changes it accompanies.
@@ -3859,10 +3869,7 @@ async fn update_claim_row(
     // not persist, so it never re-arms its keepalive and the claim goes
     // stale for real. Retry transient contention, then warn and move on
     // (BB-122).
-    if let Some(message) = &input.message {
-        let normalized =
-            breadboard_core::dto::normalize_agent_message(message.as_deref().unwrap_or_default())
-                .map_err(AppError::BadRequest)?;
+    if let Some(normalized) = &normalized_message {
         if let Err(error) = crate::db::retry_transient(AppError::is_busy, || {
             set_agent_message(db, claimed_by, &agent_name, normalized.as_deref())
         })
