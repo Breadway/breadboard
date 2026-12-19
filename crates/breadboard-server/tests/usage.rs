@@ -77,6 +77,20 @@ async fn fake_opencode_db(path: &std::path::Path) -> sqlx::SqlitePool {
     pool
 }
 
+/// Current OpenCode schema includes `session_message.time_updated`, which the
+/// importer uses to skip unchanged sessions.
+async fn fake_opencode_db_modern(path: &std::path::Path) -> sqlx::SqlitePool {
+    let pool = fake_opencode_db(path).await;
+    sqlx::query(
+        "ALTER TABLE session_message
+         ADD COLUMN time_updated INTEGER NOT NULL DEFAULT 0",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn insert_message(
     pool: &sqlx::SqlitePool,
@@ -1605,6 +1619,210 @@ async fn allowance_range_extends_past_thirty_days() {
             .unwrap();
         approx(issue["allowance_usd"].as_f64().unwrap(), 6.0);
     }
+}
+
+#[tokio::test]
+async fn importer_only_rewrites_changed_sessions() {
+    let app = tu::spawn().await;
+    let c = reqwest::Client::new();
+    let base = format!("http://{}", app.addr);
+    let auth = format!("Bearer {}", app.token);
+
+    for (name, session) in [
+        ("incremental one", "ses_inc_one"),
+        ("incremental two", "ses_inc_two"),
+    ] {
+        c.post(format!("{base}/api/agents/register"))
+            .header("authorization", &auth)
+            .json(&json!({ "agent_name": name, "session_id": session }))
+            .send()
+            .await
+            .unwrap()
+            .assert_status_success();
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let source_path = dir.path().join("opencode.db");
+    let source = fake_opencode_db_modern(&source_path).await;
+    insert_message(&source, "m1", "ses_inc_one", "cheap", 0.25, 100, 0, 0, 0, 0).await;
+    insert_message(&source, "m2", "ses_inc_two", "cheap", 0.50, 200, 0, 0, 0, 0).await;
+
+    let first: Value = c
+        .post(format!("{base}/api/usage/import"))
+        .header("authorization", &auth)
+        .json(&json!({ "path": source_path }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(first["sessions"], 2);
+    assert_eq!(first["rows"], 2);
+
+    let unchanged: Value = c
+        .post(format!("{base}/api/usage/import"))
+        .header("authorization", &auth)
+        .json(&json!({ "path": source_path }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        unchanged["sessions"], 0,
+        "unchanged source must not rewrite sessions"
+    );
+    assert_eq!(unchanged["rows"], 0);
+
+    insert_message(&source, "m3", "ses_inc_two", "cheap", 0.75, 300, 0, 0, 0, 0).await;
+    source.close().await;
+
+    let changed: Value = c
+        .post(format!("{base}/api/usage/import"))
+        .header("authorization", &auth)
+        .json(&json!({ "path": source_path }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        changed["sessions"], 1,
+        "only the changed session is re-imported"
+    );
+    assert_eq!(
+        changed["rows"], 1,
+        "one bucket row re-inserted for the changed session"
+    );
+
+    let one: Value = c
+        .get(format!(
+            "{base}/api/usage/agents/incremental%20one?range=7d"
+        ))
+        .header("authorization", &auth)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(one["total_tokens"], 100);
+    let two: Value = c
+        .get(format!(
+            "{base}/api/usage/agents/incremental%20two?range=7d"
+        ))
+        .header("authorization", &auth)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(two["total_tokens"], 500);
+    approx(two["cost"].as_f64().unwrap(), 1.25);
+}
+
+#[tokio::test]
+async fn legacy_schema_in_place_message_edit_is_reimported() {
+    let app = tu::spawn().await;
+    let c = reqwest::Client::new();
+    let base = format!("http://{}", app.addr);
+    let auth = format!("Bearer {}", app.token);
+    let session = "ses_legacy_edit";
+
+    c.post(format!("{base}/api/agents/register"))
+        .header("authorization", &auth)
+        .json(&json!({ "agent_name": "legacy editor", "session_id": session }))
+        .send()
+        .await
+        .unwrap()
+        .assert_status_success();
+
+    let dir = tempfile::tempdir().unwrap();
+    let source_path = dir.path().join("opencode.db");
+    let source = fake_opencode_db(&source_path).await;
+    insert_message(&source, "m1", session, "cheap", 1.0, 100, 0, 0, 0, 0).await;
+
+    let first: Value = c
+        .post(format!("{base}/api/usage/import"))
+        .header("authorization", &auth)
+        .json(&json!({ "path": source_path }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(first["sessions"], 1);
+
+    let stamp_before: (i64, i64) = sqlx::query_as(
+        "SELECT time_created, (SELECT COUNT(*) FROM session_message WHERE session_id = ?1)
+           FROM session_message WHERE id = 'm1'",
+    )
+    .bind(session)
+    .fetch_one(&source)
+    .await
+    .unwrap();
+
+    // Legacy fixtures have no session_message.time_updated column. Edit the
+    // message payload in place while preserving timestamp and row count.
+    let edited = json!({
+        "model": { "id": "cheap", "providerID": "test" },
+        "tokens": {
+            "input": 250,
+            "output": 10,
+            "reasoning": 0,
+            "cache": { "read": 0, "write": 0 }
+        },
+        "cost": 2.5
+    })
+    .to_string();
+    sqlx::query("UPDATE session_message SET data = ?1 WHERE id = 'm1'")
+        .bind(edited)
+        .execute(&source)
+        .await
+        .unwrap();
+    let stamp_after: (i64, i64) = sqlx::query_as(
+        "SELECT time_created, (SELECT COUNT(*) FROM session_message WHERE session_id = ?1)
+           FROM session_message WHERE id = 'm1'",
+    )
+    .bind(session)
+    .fetch_one(&source)
+    .await
+    .unwrap();
+    assert_eq!(stamp_before, stamp_after);
+    source.close().await;
+
+    let second: Value = c
+        .post(format!("{base}/api/usage/import"))
+        .header("authorization", &auth)
+        .json(&json!({ "path": source_path }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        second["sessions"], 1,
+        "legacy schema must re-import mapped sessions"
+    );
+    assert_eq!(second["rows"], 1);
+
+    let summary: Value = c
+        .get(format!("{base}/api/usage/agents/legacy%20editor?range=7d"))
+        .header("authorization", &auth)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(summary["total_tokens"], 260);
+    approx(summary["cost"].as_f64().unwrap(), 2.5);
 }
 
 #[tokio::test]

@@ -18,7 +18,7 @@
 //! configured rates and OpenCode's reported cost is ignored). Changing the
 //! config re-interprets history without a re-import.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration as StdDuration;
 
@@ -420,11 +420,54 @@ pub async fn import_opencode(db: &sqlx::SqlitePool, path: &Path) -> AppResult<Im
 
     let mappings = session_agent_map(db).await?;
     backfill_issue_links(db).await?;
-    let rows = read_usage_rows(&source).await?;
+    let source_key = path.to_string_lossy().to_string();
+    let source_watermarks = read_source_watermarks(&source).await?;
+    let can_skip = source_watermarks.can_skip;
+    let stored_rows: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT session_id, agent_name, watermark FROM usage_import_watermarks WHERE source = ?1",
+    )
+    .bind(&source_key)
+    .fetch_all(db)
+    .await?;
+    let stored: HashMap<String, (String, String)> = stored_rows
+        .into_iter()
+        .map(|(session_id, agent_name, watermark)| (session_id, (agent_name, watermark)))
+        .collect();
+
+    let mut skipped: HashSet<String> = HashSet::new();
+    let mut changed: Vec<ChangedSession> = Vec::new();
+    for (session_id, watermark) in source_watermarks.marks {
+        let Some(agent) = mappings.get(&session_id) else {
+            skipped.insert(session_id);
+            continue;
+        };
+        let unchanged = can_skip
+            && stored
+                .get(&session_id)
+                .is_some_and(|(stored_agent, stored_mark)| {
+                    stored_agent == agent && stored_mark == &watermark
+                });
+        if !unchanged {
+            changed.push(ChangedSession {
+                session_id,
+                agent_name: agent.clone(),
+                watermark,
+            });
+        }
+    }
+
+    let changed_ids: HashSet<String> = changed
+        .iter()
+        .map(|session| session.session_id.clone())
+        .collect();
+    let rows = if changed_ids.is_empty() {
+        Vec::new()
+    } else {
+        read_usage_rows(&source, &changed_ids).await?
+    };
     source.close().await;
 
     let mut by_session: HashMap<String, Vec<UsageRow>> = HashMap::new();
-    let mut skipped: std::collections::HashSet<String> = std::collections::HashSet::new();
     for row in rows {
         let Some(agent) = mappings.get(&row.session_id).cloned() else {
             skipped.insert(row.session_id.clone());
@@ -438,56 +481,218 @@ pub async fn import_opencode(db: &sqlx::SqlitePool, path: &Path) -> AppResult<Im
     }
 
     let imported_at = now_rfc3339();
-    let mut tx = crate::db::begin_write(db).await?;
     let mut inserted = 0_i64;
-    for (session_id, rows) in &by_session {
-        sqlx::query("DELETE FROM usage_sessions WHERE session_id = ?1 AND source = 'opencode'")
-            .bind(session_id)
-            .execute(&mut *tx)
-            .await?;
-        for row in rows {
-            let tokens = row.totals();
-            sqlx::query(
-                "INSERT INTO usage_sessions
-                    (session_id, agent_name, provider, model, day, input_tokens,
-                     output_tokens, reasoning_tokens, cache_read_tokens,
-                     cache_write_tokens, cost, source, imported_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'opencode', ?12)
-                 ON CONFLICT(session_id, model, day, source) DO UPDATE SET
-                    agent_name = excluded.agent_name,
-                    provider = excluded.provider,
-                    input_tokens = excluded.input_tokens,
-                    output_tokens = excluded.output_tokens,
-                    reasoning_tokens = excluded.reasoning_tokens,
-                    cache_read_tokens = excluded.cache_read_tokens,
-                    cache_write_tokens = excluded.cache_write_tokens,
-                    cost = excluded.cost,
-                    imported_at = excluded.imported_at",
-            )
-            .bind(&row.session_id)
-            .bind(&row.agent_name)
-            .bind(&row.provider)
-            .bind(&row.model)
-            .bind(&row.day)
-            .bind(tokens.input)
-            .bind(tokens.output)
-            .bind(tokens.reasoning)
-            .bind(tokens.cache_read)
-            .bind(tokens.cache_write)
-            .bind(row.cost)
-            .bind(&imported_at)
-            .execute(&mut *tx)
-            .await?;
-            inserted += 1;
+    let mut batch: Vec<&ChangedSession> = Vec::new();
+    let mut batch_rows = 0usize;
+    for session in &changed {
+        let n = by_session.get(&session.session_id).map_or(0, Vec::len);
+        if !batch.is_empty() && (batch.len() >= 25 || batch_rows + n > 1000) {
+            inserted +=
+                apply_changed_batch(db, &source_key, &batch, &by_session, &imported_at).await?;
+            batch.clear();
+            batch_rows = 0;
         }
+        batch.push(session);
+        batch_rows += n;
     }
-    tx.commit().await?;
+    if !batch.is_empty() {
+        inserted += apply_changed_batch(db, &source_key, &batch, &by_session, &imported_at).await?;
+    }
 
     Ok(ImportReport {
         path: path.display().to_string(),
         sessions: by_session.len() as i64,
         rows: inserted,
         skipped_sessions: skipped.len() as i64,
+    })
+}
+
+#[derive(Debug, Clone)]
+struct ChangedSession {
+    session_id: String,
+    agent_name: String,
+    watermark: String,
+}
+
+/// One transaction per batch so interactive writes interleave with a large
+/// import. Returns the number of usage rows inserted.
+async fn apply_changed_batch(
+    db: &sqlx::SqlitePool,
+    source_key: &str,
+    batch: &[&ChangedSession],
+    by_session: &HashMap<String, Vec<UsageRow>>,
+    imported_at: &str,
+) -> AppResult<i64> {
+    let mut tx = crate::db::begin_write(db).await?;
+    let mut inserted = 0_i64;
+    for session in batch {
+        sqlx::query("DELETE FROM usage_sessions WHERE session_id = ?1 AND source = 'opencode'")
+            .bind(&session.session_id)
+            .execute(&mut *tx)
+            .await?;
+        if let Some(rows) = by_session.get(&session.session_id) {
+            for row in rows {
+                let tokens = row.totals();
+                sqlx::query(
+                    "INSERT INTO usage_sessions
+                        (session_id, agent_name, provider, model, day, input_tokens,
+                         output_tokens, reasoning_tokens, cache_read_tokens,
+                         cache_write_tokens, cost, source, imported_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'opencode', ?12)
+                     ON CONFLICT(session_id, model, day, source) DO UPDATE SET
+                        agent_name = excluded.agent_name,
+                        provider = excluded.provider,
+                        input_tokens = excluded.input_tokens,
+                        output_tokens = excluded.output_tokens,
+                        reasoning_tokens = excluded.reasoning_tokens,
+                        cache_read_tokens = excluded.cache_read_tokens,
+                        cache_write_tokens = excluded.cache_write_tokens,
+                        cost = excluded.cost,
+                        imported_at = excluded.imported_at",
+                )
+                .bind(&row.session_id)
+                .bind(&row.agent_name)
+                .bind(&row.provider)
+                .bind(&row.model)
+                .bind(&row.day)
+                .bind(tokens.input)
+                .bind(tokens.output)
+                .bind(tokens.reasoning)
+                .bind(tokens.cache_read)
+                .bind(tokens.cache_write)
+                .bind(row.cost)
+                .bind(imported_at)
+                .execute(&mut *tx)
+                .await?;
+                inserted += 1;
+            }
+        }
+        sqlx::query(
+            "INSERT INTO usage_import_watermarks
+                (source, session_id, agent_name, watermark, imported_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(source, session_id) DO UPDATE SET
+                agent_name = excluded.agent_name,
+                watermark = excluded.watermark,
+                imported_at = excluded.imported_at",
+        )
+        .bind(source_key)
+        .bind(&session.session_id)
+        .bind(&session.agent_name)
+        .bind(&session.watermark)
+        .bind(imported_at)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(inserted)
+}
+
+struct SourceWatermarks {
+    /// Legacy schemas without `session_message.time_updated` cannot prove an
+    /// edited message is unchanged from timestamp and count alone, so skipping
+    /// is disabled there and every mapped session re-imports.
+    can_skip: bool,
+    marks: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, FromRow)]
+struct SessionV2Watermark {
+    id: String,
+    time_updated: i64,
+    tokens_input: i64,
+    tokens_output: i64,
+    tokens_reasoning: i64,
+    tokens_cache_read: i64,
+    tokens_cache_write: i64,
+    cost: f64,
+    model: String,
+}
+
+/// Per-session source state used to skip unchanged sessions. On schemas with
+/// `session_message.time_updated`, combines the newest assistant-message
+/// timestamp and count with the session row's update stamp and aggregate
+/// content so an added message, edited timestamp or session edit changes the
+/// signature. Without `time_updated`, `can_skip` is false and mapped sessions
+/// always re-import.
+async fn read_source_watermarks(source: &sqlx::SqlitePool) -> AppResult<SourceWatermarks> {
+    let has_time_updated: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pragma_table_info('session_message') WHERE name = 'time_updated'",
+    )
+    .fetch_one(source)
+    .await
+    .unwrap_or(0);
+    let can_skip = has_time_updated > 0;
+    let message_ts = if can_skip {
+        "time_updated"
+    } else {
+        "time_created"
+    };
+    let message_rows: Vec<(String, i64, i64)> = sqlx::query_as(&format!(
+        "SELECT session_id, COALESCE(MAX({message_ts}), 0), COUNT(*)
+           FROM session_message
+          WHERE \"type\" = 'assistant'
+          GROUP BY session_id"
+    ))
+    .fetch_all(source)
+    .await
+    .map_err(|error| {
+        AppError::Other(anyhow::anyhow!(
+            "reading OpenCode session_message watermarks: {error}"
+        ))
+    })?;
+    let session_rows: Vec<SessionV2Watermark> = sqlx::query_as(
+        "SELECT id, time_updated,
+                COALESCE(tokens_input, 0) AS tokens_input,
+                COALESCE(tokens_output, 0) AS tokens_output,
+                COALESCE(tokens_reasoning, 0) AS tokens_reasoning,
+                COALESCE(tokens_cache_read, 0) AS tokens_cache_read,
+                COALESCE(tokens_cache_write, 0) AS tokens_cache_write,
+                COALESCE(cost, 0) AS cost,
+                COALESCE(model, '') AS model
+           FROM session_v2",
+    )
+    .fetch_all(source)
+    .await
+    .map_err(|error| {
+        AppError::Other(anyhow::anyhow!(
+            "reading OpenCode session_v2 watermarks: {error}"
+        ))
+    })?;
+
+    let mut messages: HashMap<String, (i64, i64)> = message_rows
+        .into_iter()
+        .map(|(session_id, max_ts, count)| (session_id, (max_ts, count)))
+        .collect();
+    let mut sessions: HashMap<String, SessionV2Watermark> = session_rows
+        .into_iter()
+        .map(|row| (row.id.clone(), row))
+        .collect();
+    let ids: BTreeSet<String> = messages.keys().chain(sessions.keys()).cloned().collect();
+    let mut out = BTreeMap::new();
+    for session_id in ids {
+        let (max_ts, count) = messages.remove(&session_id).unwrap_or((0, 0));
+        let session_sig = sessions
+            .remove(&session_id)
+            .map(|row| {
+                format!(
+                    "s:{}:{}:{}:{}:{}:{}:{:.6}:{}",
+                    row.time_updated,
+                    row.tokens_input,
+                    row.tokens_output,
+                    row.tokens_reasoning,
+                    row.tokens_cache_read,
+                    row.tokens_cache_write,
+                    row.cost,
+                    row.model
+                )
+            })
+            .unwrap_or_else(|| "s:0".to_string());
+        out.insert(session_id, format!("m:{max_ts}:{count}|{session_sig}"));
+    }
+    Ok(SourceWatermarks {
+        can_skip,
+        marks: out,
     })
 }
 
@@ -545,7 +750,13 @@ impl UsageRow {
 ///
 /// Bucket granularity is deliberate: rolling allowance windows (5h) and the
 /// provider's peak/off-peak window cannot be recovered from a whole-day row.
-async fn read_usage_rows(source: &sqlx::SqlitePool) -> AppResult<Vec<UsageRow>> {
+async fn read_usage_rows(
+    source: &sqlx::SqlitePool,
+    session_ids: &HashSet<String>,
+) -> AppResult<Vec<UsageRow>> {
+    let id_list: Vec<&str> = session_ids.iter().map(String::as_str).collect();
+    let ids_json = serde_json::to_string(&id_list)
+        .map_err(|error| AppError::Other(anyhow::anyhow!("encoding session ids: {error}")))?;
     let created = bucket_sql("time_created");
     let mut rows: Vec<UsageRow> = sqlx::query_as(&format!(
         r#"
@@ -565,12 +776,14 @@ async fn read_usage_rows(source: &sqlx::SqlitePool) -> AppResult<Vec<UsageRow>> 
         WHERE "type" = 'assistant'
           AND json_extract(data, '$.tokens') IS NOT NULL
           AND json_extract(data, '$.tokens') != 'null'
+          AND session_id IN (SELECT value FROM json_each(?1))
         GROUP BY session_id,
                  json_extract(data, '$.model.providerID'),
                  json_extract(data, '$.model.id'),
                  {created}
         "#
     ))
+    .bind(&ids_json)
     .fetch_all(source)
     .await
     .map_err(|error| {
@@ -595,13 +808,15 @@ async fn read_usage_rows(source: &sqlx::SqlitePool) -> AppResult<Vec<UsageRow>> 
             tokens_cache_write AS cache_write_tokens,
             CAST(cost AS REAL) AS cost
         FROM session_v2
-        WHERE id NOT IN (
+        WHERE id IN (SELECT value FROM json_each(?1))
+          AND id NOT IN (
             SELECT DISTINCT session_id FROM session_message
              WHERE "type" = 'assistant'
                AND json_extract(data, '$.tokens') IS NOT NULL
         )
         "#
     ))
+    .bind(&ids_json)
     .fetch_all(source)
     .await
     .map_err(|error| AppError::Other(anyhow::anyhow!("reading OpenCode session_v2: {error}")))?;
