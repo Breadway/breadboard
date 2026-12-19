@@ -4,11 +4,9 @@ name: dev release build
 # switch pilot): same build and staging steps as
 # scripts/ci-bakery-release.sh dev, without the publish half
 # (the hestia bakery publisher consumes the staged artifact).
-# The feature-branch trigger is temporary verification
-# scaffolding, removed before merge.
 on:
   push:
-    branches: ['main', 'fix/infra-327-breadboard-builds']
+    branches: ['main']
   workflow_dispatch:
 
 permissions:
