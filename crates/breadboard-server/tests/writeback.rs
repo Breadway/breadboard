@@ -18,6 +18,8 @@ struct FakeForgejo {
     deny: Arc<AtomicBool>,
     attempts: Arc<AtomicUsize>,
     creates: Arc<AtomicUsize>,
+    comments: Arc<AtomicUsize>,
+    patches: Arc<AtomicUsize>,
     issues: Arc<std::sync::Mutex<Vec<Value>>>,
     /// Held at zero by the create test so the writeback cannot finish before
     /// the assertion; released once the API response has been checked.
@@ -55,7 +57,18 @@ async fn list_issues(State(fake): State<FakeForgejo>) -> axum::Json<Vec<Value>> 
     axum::Json(fake.issues.lock().unwrap().clone())
 }
 
-async fn patch_issue() -> axum::Json<Value> {
+async fn create_comment(State(fake): State<FakeForgejo>) -> axum::Json<Value> {
+    fake.comments.fetch_add(1, Ordering::SeqCst);
+    axum::Json(json!({
+        "id": 1,
+        "body": "commented",
+        "created_at": "2026-01-01T00:00:00Z",
+        "updated_at": "2026-01-01T00:00:00Z"
+    }))
+}
+
+async fn patch_issue(State(fake): State<FakeForgejo>) -> axum::Json<Value> {
+    fake.patches.fetch_add(1, Ordering::SeqCst);
     axum::Json(json!({}))
 }
 
@@ -64,6 +77,8 @@ async fn harness() -> (common::TestApp, FakeForgejo) {
         deny: Arc::new(AtomicBool::new(false)),
         attempts: Arc::new(AtomicUsize::new(0)),
         creates: Arc::new(AtomicUsize::new(0)),
+        comments: Arc::new(AtomicUsize::new(0)),
+        patches: Arc::new(AtomicUsize::new(0)),
         issues: Arc::new(std::sync::Mutex::new(Vec::new())),
         gate: Arc::new(tokio::sync::Semaphore::new(0)),
     };
@@ -77,6 +92,10 @@ async fn harness() -> (common::TestApp, FakeForgejo) {
         .route(
             "/api/v1/repos/Breadway/test/issues/{number}",
             axum::routing::patch(patch_issue),
+        )
+        .route(
+            "/api/v1/repos/Breadway/test/issues/{number}/comments",
+            axum::routing::post(create_comment),
         )
         .with_state(fake.clone());
     tokio::spawn(async move {
@@ -223,4 +242,58 @@ async fn failed_writeback_is_retried_on_the_reconcile_pass() {
     // A second pass is a no-op: the card is linked.
     sync::retry_pending_writebacks(&app.state).await;
     assert_eq!(fake.creates.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn same_project_move_does_not_close_remote_issue() {
+    let (app, fake) = harness().await;
+    fake.gate.add_permits(10);
+    let c = reqwest::Client::new();
+    let base = format!("http://{}", app.addr);
+    let auth = format!("Bearer {}", app.token);
+
+    let created: Value = c
+        .post(format!("{base}/api/issues"))
+        .header("authorization", &auth)
+        .json(&json!({ "title": "stay put", "project": "TST" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let key = created["key"].as_str().unwrap().to_string();
+    assert!(wait_linked(&app, &key).await, "issue linked to remote");
+    let before: Value = c
+        .get(format!("{base}/api/issues/{key}"))
+        .header("authorization", &auth)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(before["forgejo_ref"].is_object());
+
+    let moved = c
+        .put(format!("{base}/api/issues/{key}/project"))
+        .header("authorization", &auth)
+        .json(&json!({ "project": "TST" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(moved.status(), 200);
+    let after: Value = moved.json().await.unwrap();
+    assert_eq!(after["key"], before["key"]);
+    assert_eq!(after["forgejo_ref"], before["forgejo_ref"]);
+    assert_eq!(
+        fake.comments.load(Ordering::SeqCst),
+        0,
+        "a same-project move must not comment on the remote issue"
+    );
+    assert_eq!(
+        fake.patches.load(Ordering::SeqCst),
+        0,
+        "a same-project move must not close the remote issue"
+    );
 }
