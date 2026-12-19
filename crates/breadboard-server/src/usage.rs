@@ -411,6 +411,7 @@ pub async fn import_opencode(db: &sqlx::SqlitePool, path: &Path) -> AppResult<Im
     backfill_issue_links(db).await?;
     let source_key = path.to_string_lossy().to_string();
     let source_watermarks = read_source_watermarks(&source).await?;
+    let can_skip = source_watermarks.can_skip;
     let stored_rows: Vec<(String, String, String)> = sqlx::query_as(
         "SELECT session_id, agent_name, watermark FROM usage_import_watermarks WHERE source = ?1",
     )
@@ -424,16 +425,17 @@ pub async fn import_opencode(db: &sqlx::SqlitePool, path: &Path) -> AppResult<Im
 
     let mut skipped: HashSet<String> = HashSet::new();
     let mut changed: Vec<ChangedSession> = Vec::new();
-    for (session_id, watermark) in source_watermarks {
+    for (session_id, watermark) in source_watermarks.marks {
         let Some(agent) = mappings.get(&session_id) else {
             skipped.insert(session_id);
             continue;
         };
-        let unchanged = stored
-            .get(&session_id)
-            .is_some_and(|(stored_agent, stored_mark)| {
-                stored_agent == agent && stored_mark == &watermark
-            });
+        let unchanged = can_skip
+            && stored
+                .get(&session_id)
+                .is_some_and(|(stored_agent, stored_mark)| {
+                    stored_agent == agent && stored_mark == &watermark
+                });
         if !unchanged {
             changed.push(ChangedSession {
                 session_id,
@@ -575,22 +577,42 @@ async fn apply_changed_batch(
     Ok(inserted)
 }
 
-/// Per-session source state used to skip unchanged sessions. Combines the
-/// newest assistant-message timestamp and count with the session row's
-/// update stamp; an added message, edited timestamp or session update changes
-/// the signature.
-async fn read_source_watermarks(source: &sqlx::SqlitePool) -> AppResult<BTreeMap<String, String>> {
+struct SourceWatermarks {
+    /// Legacy schemas without `session_message.time_updated` cannot prove an
+    /// edited message is unchanged from timestamp and count alone, so skipping
+    /// is disabled there and every mapped session re-imports.
+    can_skip: bool,
+    marks: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, FromRow)]
+struct SessionV2Watermark {
+    id: String,
+    time_updated: i64,
+    tokens_input: i64,
+    tokens_output: i64,
+    tokens_reasoning: i64,
+    tokens_cache_read: i64,
+    tokens_cache_write: i64,
+    cost: f64,
+    model: String,
+}
+
+/// Per-session source state used to skip unchanged sessions. On schemas with
+/// `session_message.time_updated`, combines the newest assistant-message
+/// timestamp and count with the session row's update stamp and aggregate
+/// content so an added message, edited timestamp or session edit changes the
+/// signature. Without `time_updated`, `can_skip` is false and mapped sessions
+/// always re-import.
+async fn read_source_watermarks(source: &sqlx::SqlitePool) -> AppResult<SourceWatermarks> {
     let has_time_updated: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM pragma_table_info('session_message') WHERE name = 'time_updated'",
     )
     .fetch_one(source)
     .await
     .unwrap_or(0);
-    let message_ts = if has_time_updated > 0 {
-        "time_updated"
-    } else {
-        "time_created"
-    };
+    let can_skip = has_time_updated > 0;
+    let message_ts = if can_skip { "time_updated" } else { "time_created" };
     let message_rows: Vec<(String, i64, i64)> = sqlx::query_as(&format!(
         "SELECT session_id, COALESCE(MAX({message_ts}), 0), COUNT(*)
            FROM session_message
@@ -604,32 +626,59 @@ async fn read_source_watermarks(source: &sqlx::SqlitePool) -> AppResult<BTreeMap
             "reading OpenCode session_message watermarks: {error}"
         ))
     })?;
-    let session_rows: Vec<(String, i64)> =
-        sqlx::query_as("SELECT id, time_updated FROM session_v2")
-            .fetch_all(source)
-            .await
-            .map_err(|error| {
-                AppError::Other(anyhow::anyhow!(
-                    "reading OpenCode session_v2 watermarks: {error}"
-                ))
-            })?;
+    let session_rows: Vec<SessionV2Watermark> = sqlx::query_as(
+        "SELECT id, time_updated,
+                COALESCE(tokens_input, 0) AS tokens_input,
+                COALESCE(tokens_output, 0) AS tokens_output,
+                COALESCE(tokens_reasoning, 0) AS tokens_reasoning,
+                COALESCE(tokens_cache_read, 0) AS tokens_cache_read,
+                COALESCE(tokens_cache_write, 0) AS tokens_cache_write,
+                COALESCE(cost, 0) AS cost,
+                COALESCE(model, '') AS model
+           FROM session_v2",
+    )
+    .fetch_all(source)
+    .await
+    .map_err(|error| {
+        AppError::Other(anyhow::anyhow!(
+            "reading OpenCode session_v2 watermarks: {error}"
+        ))
+    })?;
 
     let mut messages: HashMap<String, (i64, i64)> = message_rows
         .into_iter()
         .map(|(session_id, max_ts, count)| (session_id, (max_ts, count)))
         .collect();
-    let mut sessions: HashMap<String, i64> = session_rows.into_iter().collect();
+    let mut sessions: HashMap<String, SessionV2Watermark> = session_rows
+        .into_iter()
+        .map(|row| (row.id.clone(), row))
+        .collect();
     let ids: BTreeSet<String> = messages.keys().chain(sessions.keys()).cloned().collect();
     let mut out = BTreeMap::new();
     for session_id in ids {
         let (max_ts, count) = messages.remove(&session_id).unwrap_or((0, 0));
-        let session_updated = sessions.remove(&session_id).unwrap_or(0);
-        out.insert(
-            session_id,
-            format!("m:{max_ts}:{count}|s:{session_updated}"),
-        );
+        let session_sig = sessions
+            .remove(&session_id)
+            .map(|row| {
+                format!(
+                    "s:{}:{}:{}:{}:{}:{}:{:.6}:{}",
+                    row.time_updated,
+                    row.tokens_input,
+                    row.tokens_output,
+                    row.tokens_reasoning,
+                    row.tokens_cache_read,
+                    row.tokens_cache_write,
+                    row.cost,
+                    row.model
+                )
+            })
+            .unwrap_or_else(|| "s:0".to_string());
+        out.insert(session_id, format!("m:{max_ts}:{count}|{session_sig}"));
     }
-    Ok(out)
+    Ok(SourceWatermarks {
+        can_skip,
+        marks: out,
+    })
 }
 
 #[derive(Debug, Clone, FromRow)]

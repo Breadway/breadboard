@@ -1611,6 +1611,103 @@ async fn importer_only_rewrites_changed_sessions() {
     approx(two["cost"].as_f64().unwrap(), 1.25);
 }
 
+#[tokio::test]
+async fn legacy_schema_in_place_message_edit_is_reimported() {
+    let app = tu::spawn().await;
+    let c = reqwest::Client::new();
+    let base = format!("http://{}", app.addr);
+    let auth = format!("Bearer {}", app.token);
+    let session = "ses_legacy_edit";
+
+    c.post(format!("{base}/api/agents/register"))
+        .header("authorization", &auth)
+        .json(&json!({ "agent_name": "legacy editor", "session_id": session }))
+        .send()
+        .await
+        .unwrap()
+        .assert_status_success();
+
+    let dir = tempfile::tempdir().unwrap();
+    let source_path = dir.path().join("opencode.db");
+    let source = fake_opencode_db(&source_path).await;
+    insert_message(&source, "m1", session, "cheap", 1.0, 100, 0, 0, 0, 0).await;
+
+    let first: Value = c
+        .post(format!("{base}/api/usage/import"))
+        .header("authorization", &auth)
+        .json(&json!({ "path": source_path }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(first["sessions"], 1);
+
+    let stamp_before: (i64, i64) = sqlx::query_as(
+        "SELECT time_created, (SELECT COUNT(*) FROM session_message WHERE session_id = ?1)
+           FROM session_message WHERE id = 'm1'",
+    )
+    .bind(session)
+    .fetch_one(&source)
+    .await
+    .unwrap();
+
+    // Legacy fixtures have no session_message.time_updated column. Edit the
+    // message payload in place while preserving timestamp and row count.
+    let edited = json!({
+        "model": { "id": "cheap", "providerID": "test" },
+        "tokens": {
+            "input": 250,
+            "output": 10,
+            "reasoning": 0,
+            "cache": { "read": 0, "write": 0 }
+        },
+        "cost": 2.5
+    })
+    .to_string();
+    sqlx::query("UPDATE session_message SET data = ?1 WHERE id = 'm1'")
+        .bind(edited)
+        .execute(&source)
+        .await
+        .unwrap();
+    let stamp_after: (i64, i64) = sqlx::query_as(
+        "SELECT time_created, (SELECT COUNT(*) FROM session_message WHERE session_id = ?1)
+           FROM session_message WHERE id = 'm1'",
+    )
+    .bind(session)
+    .fetch_one(&source)
+    .await
+    .unwrap();
+    assert_eq!(stamp_before, stamp_after);
+    source.close().await;
+
+    let second: Value = c
+        .post(format!("{base}/api/usage/import"))
+        .header("authorization", &auth)
+        .json(&json!({ "path": source_path }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(second["sessions"], 1, "legacy schema must re-import mapped sessions");
+    assert_eq!(second["rows"], 1);
+
+    let summary: Value = c
+        .get(format!("{base}/api/usage/agents/legacy%20editor?range=7d"))
+        .header("authorization", &auth)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(summary["total_tokens"], 260);
+    approx(summary["cost"].as_f64().unwrap(), 2.5);
+}
+
 fn approx(actual: f64, expected: f64) {
     assert!(
         (actual - expected).abs() < 1e-6,
