@@ -2042,3 +2042,112 @@ async fn deleted_comment_webhook_removes_synced_comment() {
         "deleted comment webhook removes the synced row"
     );
 }
+
+/// A failed per-issue apply must not let the reconcile cursor move past the
+/// issue, or the next pass would never request it again.
+#[tokio::test]
+async fn reconcile_keeps_cursor_when_an_issue_apply_fails() {
+    use std::collections::HashMap;
+
+    let stamp = (Utc::now() - Duration::seconds(60)).to_rfc3339();
+    let issues = vec![
+        json!({
+            "number": 1,
+            "title": "good issue",
+            "state": "open",
+            "created_at": stamp,
+            "updated_at": stamp
+        }),
+        json!({
+            "number": 2,
+            "title": "bad issue",
+            "state": "open",
+            "created_at": stamp,
+            "updated_at": stamp
+        }),
+    ];
+    async fn list_issues(
+        axum::extract::State(issues): axum::extract::State<Vec<serde_json::Value>>,
+        axum::extract::Query(query): axum::extract::Query<HashMap<String, String>>,
+    ) -> axum::Json<Vec<serde_json::Value>> {
+        let since = query
+            .get("since")
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .map(|d| d.with_timezone(&Utc));
+        let out = issues
+            .into_iter()
+            .filter(|issue| {
+                let Some(since) = since else { return true };
+                issue["updated_at"]
+                    .as_str()
+                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                    .is_some_and(|updated| updated.with_timezone(&Utc) >= since)
+            })
+            .collect();
+        axum::Json(out)
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = axum::Router::new()
+        .route(
+            "/api/v1/repos/Breadway/test/issues",
+            axum::routing::get(list_issues),
+        )
+        .with_state(issues);
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+
+    let app =
+        common::spawn_with_forgejo(Some((format!("http://{addr}"), "fake-token".into()))).await;
+    let repo = "Breadway/test";
+    ensure_repo_and_project(&app, repo, "TST").await;
+    sqlx::query(
+        "CREATE TRIGGER forced_apply_failure BEFORE INSERT ON issues
+         WHEN NEW.title = 'bad issue'
+         BEGIN SELECT RAISE(ABORT, 'forced apply failure'); END",
+    )
+    .execute(&app.db)
+    .await
+    .unwrap();
+
+    sync::reconcile_once(&app.state).await.unwrap();
+    assert!(
+        store::find_issue_by_forgejo(&app.db, breadboard_core::GitProvider::Forgejo, repo, 1)
+            .await
+            .unwrap()
+            .is_some(),
+        "the good issue applies"
+    );
+    assert!(
+        store::find_issue_by_forgejo(&app.db, breadboard_core::GitProvider::Forgejo, repo, 2)
+            .await
+            .unwrap()
+            .is_none(),
+        "the bad issue failed to apply"
+    );
+    let last_synced: Option<String> = sqlx::query_scalar(
+        "SELECT last_synced_at FROM repo_sync_state
+         WHERE provider = 'forgejo' AND forgejo_repo = ?1",
+    )
+    .bind(repo)
+    .fetch_one(&app.db)
+    .await
+    .unwrap();
+    assert!(
+        last_synced.is_none(),
+        "a failed apply must leave the cursor unadvanced, got {last_synced:?}"
+    );
+
+    sqlx::query("DROP TRIGGER forced_apply_failure")
+        .execute(&app.db)
+        .await
+        .unwrap();
+    sync::reconcile_once(&app.state).await.unwrap();
+    let bad = store::find_issue_by_forgejo(&app.db, breadboard_core::GitProvider::Forgejo, repo, 2)
+        .await
+        .unwrap()
+        .expect("the failed issue is retried on the next pass");
+    assert_eq!(bad.title, "bad issue");
+}
