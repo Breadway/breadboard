@@ -1395,6 +1395,108 @@ async fn pause_keeps_claims_blocks_new_work_and_resumes() {
 }
 
 /// Pausing or resuming an unknown name is 404, not a phantom row.
+/// Instance owner pause and pin on another user's agent refresh the session
+/// row without claiming or rewriting its existing owner (BB-307).
+#[tokio::test]
+async fn instance_owner_pause_and_pin_preserve_another_users_agent_owner() {
+    let app = tu::spawn().await;
+    let c = reqwest::Client::new();
+    let base = format!("http://{}", app.addr);
+    let owner_auth = format!("Bearer {}", app.token);
+
+    let other_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (forgejo_id, login, display_name) VALUES (15, 'agentowner', 'Agent Owner') RETURNING id",
+    )
+    .fetch_one(&app.db)
+    .await
+    .unwrap();
+    let other_token = "agentowner-token-abcdef";
+    sqlx::query(
+        "INSERT INTO api_tokens (user_id, name, token_hash, created_at, principal_kind)
+         VALUES (?1, 'test', ?2, '2026-01-01T00:00:00Z', 'human')",
+    )
+    .bind(other_id)
+    .bind(breadboard_server::auth::sha256_hex(other_token))
+    .execute(&app.db)
+    .await
+    .unwrap();
+    let other_auth = format!("Bearer {other_token}");
+
+    let reg = c
+        .post(format!("{base}/api/agents/register"))
+        .header("authorization", &other_auth)
+        .json(&json!({ "agent_name": "other-owned", "session_id": "ses_other_owned" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reg.status(), 200);
+
+    let paused: Value = c
+        .post(format!("{base}/api/agents/other-owned/pause"))
+        .header("authorization", &owner_auth)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(paused["paused"], true);
+    assert_eq!(paused["user_id"], json!(other_id));
+    let row_owner: Option<i64> =
+        sqlx::query_scalar("SELECT user_id FROM agent_sessions WHERE agent_name = 'other-owned'")
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+    assert_eq!(row_owner, Some(other_id), "pause preserves the original owner");
+
+    let pinned: Value = c
+        .post(format!("{base}/api/agents/other-owned/pin"))
+        .header("authorization", &owner_auth)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(pinned["pinned"], true);
+    assert_eq!(pinned["user_id"], json!(other_id));
+    let row_owner: Option<i64> =
+        sqlx::query_scalar("SELECT user_id FROM agent_sessions WHERE agent_name = 'other-owned'")
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+    assert_eq!(row_owner, Some(other_id), "pin preserves the original owner");
+
+    // The original owner can still refresh its own registration.
+    let refreshed = c
+        .post(format!("{base}/api/agents/register"))
+        .header("authorization", &other_auth)
+        .json(&json!({ "agent_name": "other-owned", "session_id": "ses_other_owned" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refreshed.status(), 200);
+
+    // A bystander still cannot register the alternate spelling of the
+    // instance owner's agent.
+    let owner_reg = c
+        .post(format!("{base}/api/agents/register"))
+        .header("authorization", &owner_auth)
+        .json(&json!({ "agent_name": "tester-agent", "session_id": "ses_tester_agent" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(owner_reg.status(), 200);
+    let variant = c
+        .post(format!("{base}/api/agents/register"))
+        .header("authorization", &other_auth)
+        .json(&json!({ "agent_name": "tester agent", "session_id": "ses_other_variant" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(variant.status(), 409);
+}
+
 #[tokio::test]
 async fn pause_and_resume_unknown_are_404() {
     let app = tu::spawn().await;

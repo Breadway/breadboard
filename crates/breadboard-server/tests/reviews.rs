@@ -550,6 +550,254 @@ async fn bystander_variant_registration_cannot_spoof_agent_review() {
 }
 
 #[tokio::test]
+async fn rename_and_registration_race_yields_one_canonical_owner() {
+    let app = tu::spawn().await;
+    let c = reqwest::Client::new();
+    let base = format!("http://{}", app.addr);
+    let auth = format!("Bearer {}", app.token);
+    let rival_id = add_user_with_token(&app, 11, "rival", "rival-race-token").await;
+    let rival_auth = "Bearer rival-race-token";
+
+    let owner_reg = c
+        .post(format!("{base}/api/agents/register"))
+        .header("authorization", &auth)
+        .json(&json!({ "agent_name": "race-source", "session_id": "ses_race_owner" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(owner_reg.status(), 200);
+    let rival_reg = c
+        .post(format!("{base}/api/agents/register"))
+        .header("authorization", rival_auth)
+        .json(&json!({ "agent_name": "rival-source", "session_id": "ses_race_rival" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rival_reg.status(), 200);
+
+    // A rename onto another user's canonical spelling is refused.
+    let blocked_rename = c
+        .post(format!("{base}/api/agents/rival-source/rename"))
+        .header("authorization", rival_auth)
+        .json(&json!({ "new_name": "race source", "session_id": "ses_race_rival" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(blocked_rename.status(), 409);
+
+    let rename = c
+        .post(format!("{base}/api/agents/race-source/rename"))
+        .header("authorization", &auth)
+        .json(&json!({ "new_name": "race target", "session_id": "ses_race_owner" }))
+        .send();
+    let register = c
+        .post(format!("{base}/api/agents/register"))
+        .header("authorization", rival_auth)
+        .json(&json!({ "agent_name": "race-target", "session_id": "ses_race_rival" }))
+        .send();
+    let (rename_res, register_res) = tokio::join!(rename, register);
+    let rename_status = rename_res.unwrap().status().as_u16();
+    let register_status = register_res.unwrap().status().as_u16();
+    let mut statuses = [rename_status, register_status];
+    statuses.sort_unstable();
+    assert_eq!(
+        statuses,
+        [200, 409],
+        "exactly one side wins the canonical name"
+    );
+    let winner_id = if rename_status == 200 { 1 } else { rival_id };
+
+    let owners: Vec<Option<i64>> = sqlx::query_scalar(
+        "SELECT user_id FROM (
+            SELECT user_id FROM agent_sessions
+             WHERE replace(lower(trim(agent_name)), ' ', '-') = 'race-target'
+            UNION
+            SELECT user_id FROM agent_profiles
+             WHERE replace(lower(trim(agent_name)), ' ', '-') = 'race-target'
+            UNION
+            SELECT claimed_by AS user_id FROM agent_claims
+             WHERE replace(lower(trim(agent_name)), ' ', '-') = 'race-target'
+            UNION
+            SELECT user_id FROM api_tokens
+             WHERE principal_kind = 'agent'
+               AND principal_agent_name IS NOT NULL
+               AND replace(lower(trim(principal_agent_name)), ' ', '-') = 'race-target'
+         )",
+    )
+    .fetch_all(&app.db)
+    .await
+    .unwrap();
+    assert!(!owners.is_empty(), "winner must hold the canonical identity");
+    assert!(
+        owners.iter().all(|owner| *owner == Some(winner_id)),
+        "no duplicate canonical owner rows: {owners:?}"
+    );
+}
+
+#[tokio::test]
+async fn unowned_legacy_identity_requires_session_proof_and_adopts() {
+    let app = tu::spawn().await;
+    let c = reqwest::Client::new();
+    let base = format!("http://{}", app.addr);
+    let auth = format!("Bearer {}", app.token);
+    let key = project_and_issue(&base, &auth).await;
+    let adopter_id = add_user_with_token(&app, 12, "adopter", "adopter-legacy-token").await;
+    let adopter_auth = "Bearer adopter-legacy-token";
+    let ts = Utc::now().to_rfc3339();
+    sqlx::query(
+        "INSERT INTO agent_sessions (agent_name, session_id, user_id, first_seen, last_seen)
+         VALUES ('legacy-agent', 'ses_legacy', NULL, ?1, ?1)",
+    )
+    .bind(&ts)
+    .execute(&app.db)
+    .await
+    .unwrap();
+
+    for body in [
+        json!({ "agent_name": "legacy-agent" }),
+        json!({ "agent_name": "legacy-agent", "session_id": "ses_wrong" }),
+    ] {
+        let refused = c
+            .post(format!("{base}/api/agents/register"))
+            .header("authorization", adopter_auth)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(refused.status(), 409);
+        let error: Value = refused.json().await.unwrap();
+        let error = error["error"].as_str().unwrap();
+        assert!(error.contains("unowned"), "{error}");
+        assert!(error.contains("session_id"), "{error}");
+    }
+
+    let adopted = c
+        .post(format!("{base}/api/agents/register"))
+        .header("authorization", adopter_auth)
+        .json(&json!({ "agent_name": "legacy-agent", "session_id": "ses_legacy" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(adopted.status(), 200);
+    let owner: Option<i64> =
+        sqlx::query_scalar("SELECT user_id FROM agent_sessions WHERE agent_name = 'legacy-agent'")
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+    assert_eq!(owner, Some(adopter_id), "matching session proof adopts the row");
+
+    // After adoption the owner's normal flows work and another user's variant
+    // is refused on the ensure path with 403.
+    let adopted_message = c
+        .put(format!("{base}/api/agents/message"))
+        .header("authorization", adopter_auth)
+        .json(&json!({ "agent_name": "legacy-agent", "message": "adopted" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(adopted_message.status(), 200);
+    let adopted_chat = c
+        .post(format!("{base}/api/chat/messages"))
+        .header("authorization", adopter_auth)
+        .json(&json!({ "agent_name": "legacy-agent", "session_id": "ses_legacy", "body": "adopted" }))
+        .send()
+        .await
+        .unwrap();
+    // Non-owner chat in a shared room is refused by room access, not identity.
+    assert_eq!(adopted_chat.status(), 403);
+    let forged_chat = c
+        .post(format!("{base}/api/chat/messages"))
+        .header("authorization", &auth)
+        .json(&json!({ "agent_name": "legacy agent", "body": "spoof" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(forged_chat.status(), 403);
+    let forged_error: Value = forged_chat.json().await.unwrap();
+    assert!(
+        forged_error["error"]
+            .as_str()
+            .unwrap()
+            .contains("already owned by another user"),
+        "{forged_error}"
+    );
+
+    // Unowned legacy rows on the chat and claim ensure paths require the same
+    // session proof and return the distinct unowned message without it.
+    for (name, session) in [
+        ("legacy-chat", "ses_legacy_chat"),
+        ("legacy-claim", "ses_legacy_claim"),
+    ] {
+        sqlx::query(
+            "INSERT INTO agent_sessions (agent_name, session_id, user_id, first_seen, last_seen)
+             VALUES (?1, ?2, NULL, ?3, ?3)",
+        )
+        .bind(name)
+        .bind(session)
+        .bind(&ts)
+        .execute(&app.db)
+        .await
+        .unwrap();
+    }
+    for body in [
+        json!({ "agent_name": "legacy-chat", "body": "hi" }),
+        json!({ "agent_name": "legacy-chat", "session_id": "ses_wrong", "body": "hi" }),
+    ] {
+        let refused = c
+            .post(format!("{base}/api/chat/messages"))
+            .header("authorization", &auth)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(refused.status(), 403);
+        let error: Value = refused.json().await.unwrap();
+        let error = error["error"].as_str().unwrap();
+        assert!(error.contains("unowned"), "{error}");
+        assert!(error.contains("session_id"), "{error}");
+    }
+    let chat_ok = c
+        .post(format!("{base}/api/chat/messages"))
+        .header("authorization", &auth)
+        .json(&json!({ "agent_name": "legacy-chat", "session_id": "ses_legacy_chat", "body": "hi" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(chat_ok.status(), 201);
+
+    let claim_refused = c
+        .post(format!("{base}/api/issues/{key}/claim"))
+        .header("authorization", &auth)
+        .json(&json!({ "agent_name": "legacy-claim" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(claim_refused.status(), 403);
+    let claim_error: Value = claim_refused.json().await.unwrap();
+    assert!(
+        claim_error["error"].as_str().unwrap().contains("unowned"),
+        "{claim_error}"
+    );
+    let claim_ok = c
+        .post(format!("{base}/api/issues/{key}/claim"))
+        .header("authorization", &auth)
+        .json(&json!({ "agent_name": "legacy-claim", "session_id": "ses_legacy_claim" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(claim_ok.status(), 201);
+    for name in ["legacy-chat", "legacy-claim"] {
+        let owner: Option<i64> =
+            sqlx::query_scalar("SELECT user_id FROM agent_sessions WHERE agent_name = ?1")
+                .bind(name)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+        assert_eq!(owner, Some(1), "{name} adopted by the authenticated user");
+    }
+}
+
+#[tokio::test]
 async fn issue_and_outstanding_filters_compose() {
     let app = tu::spawn().await;
     let c = reqwest::Client::new();
