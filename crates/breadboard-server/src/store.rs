@@ -723,6 +723,15 @@ pub async fn create_epic(db: &SqlitePool, new: &NewEpic) -> AppResult<Epic> {
     if new.key.trim().is_empty() || new.title.trim().is_empty() {
         return Err(AppError::bad_request("key and title are required"));
     }
+    if let Some(project_id) = new.project_id {
+        let exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM projects WHERE id = ?1")
+            .bind(project_id)
+            .fetch_one(db)
+            .await?;
+        if exists == 0 {
+            return Err(AppError::bad_request("unknown project_id"));
+        }
+    }
     let ts = now_rfc3339();
     let row: EpicRow = sqlx::query_as(&format!(
         "INSERT INTO epics (key, title, description, project_id, created_at, updated_at)
@@ -738,6 +747,9 @@ pub async fn create_epic(db: &SqlitePool, new: &NewEpic) -> AppResult<Epic> {
     .map_err(|e| match e {
         sqlx::Error::Database(dbe) if dbe.is_unique_violation() => {
             AppError::Conflict(format!("epic key `{}` already exists", new.key))
+        }
+        sqlx::Error::Database(dbe) if dbe.is_foreign_key_violation() => {
+            AppError::bad_request("unknown project_id")
         }
         other => AppError::Db(other),
     })?;
@@ -799,6 +811,28 @@ pub async fn delete_epic(db: &SqlitePool, id: i64) -> AppResult<()> {
     Ok(())
 }
 
+pub(crate) fn empty_epic_progress() -> [(String, i64); 5] {
+    [
+        ("backlog".into(), 0),
+        ("todo".into(), 0),
+        ("doing".into(), 0),
+        ("review".into(), 0),
+        ("done".into(), 0),
+    ]
+}
+
+fn fill_epic_progress(
+    mut counts: [(String, i64); 5],
+    rows: &[(String, i64)],
+) -> [(String, i64); 5] {
+    for (status, n) in rows {
+        if let Some((_, slot)) = counts.iter_mut().find(|(name, _)| name == status) {
+            *slot = *n;
+        }
+    }
+    counts
+}
+
 /// Per-status child-issue counts for an epic (or, with `epic_id = None`, for
 /// issues with no epic; the backlog).
 pub async fn epic_progress(db: &SqlitePool, epic_id: i64) -> AppResult<[(String, i64); 5]> {
@@ -807,19 +841,44 @@ pub async fn epic_progress(db: &SqlitePool, epic_id: i64) -> AppResult<[(String,
             .bind(epic_id)
             .fetch_all(db)
             .await?;
-    let count = |s: &str| {
-        rows.iter()
-            .find(|(st, _)| st == s)
-            .map(|(_, n)| *n)
-            .unwrap_or(0)
-    };
-    Ok([
-        ("backlog".into(), count("backlog")),
-        ("todo".into(), count("todo")),
-        ("doing".into(), count("doing")),
-        ("review".into(), count("review")),
-        ("done".into(), count("done")),
-    ])
+    Ok(fill_epic_progress(empty_epic_progress(), &rows))
+}
+
+/// Per-status child-issue counts for many epics in one grouped query. Every
+/// requested id is present in the map, with zero counts when it has no
+/// children.
+pub async fn epic_progress_for(
+    db: &SqlitePool,
+    epic_ids: &[i64],
+) -> AppResult<HashMap<i64, [(String, i64); 5]>> {
+    let mut out: HashMap<i64, [(String, i64); 5]> = epic_ids
+        .iter()
+        .map(|id| (*id, empty_epic_progress()))
+        .collect();
+    if epic_ids.is_empty() {
+        return Ok(out);
+    }
+    let ids_json = serde_json::to_string(epic_ids)
+        .map_err(|error| AppError::Other(anyhow::anyhow!("encoding epic ids: {error}")))?;
+    let rows: Vec<(i64, String, i64)> = sqlx::query_as(
+        "SELECT epic_id, status, COUNT(*)
+           FROM issues
+          WHERE epic_id IN (SELECT value FROM json_each(?1))
+          GROUP BY epic_id, status",
+    )
+    .bind(&ids_json)
+    .fetch_all(db)
+    .await?;
+    let mut grouped: HashMap<i64, Vec<(String, i64)>> = HashMap::new();
+    for (epic_id, status, n) in rows {
+        grouped.entry(epic_id).or_default().push((status, n));
+    }
+    for (epic_id, counts) in grouped {
+        if let Some(slot) = out.get_mut(&epic_id) {
+            *slot = fill_epic_progress(empty_epic_progress(), &counts);
+        }
+    }
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -1551,6 +1610,34 @@ pub async fn create_issue(
         }
     };
 
+    if let Some(assignee_id) = new.assignee_id {
+        let exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE id = ?1")
+            .bind(assignee_id)
+            .fetch_one(&mut *tx)
+            .await?;
+        if exists == 0 {
+            return Err(AppError::bad_request("unknown assignee_id"));
+        }
+    }
+    if let Some(epic_id) = new.epic_id {
+        let exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM epics WHERE id = ?1")
+            .bind(epic_id)
+            .fetch_one(&mut *tx)
+            .await?;
+        if exists == 0 {
+            return Err(AppError::bad_request("unknown epic_id"));
+        }
+    }
+    if let Some(cycle_id) = cycle_id {
+        let exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM cycles WHERE id = ?1")
+            .bind(cycle_id)
+            .fetch_one(&mut *tx)
+            .await?;
+        if exists == 0 {
+            return Err(AppError::bad_request("unknown cycle_id"));
+        }
+    }
+
     let number: i64 = project.next_number;
     sqlx::query("UPDATE projects SET next_number = next_number + 1 WHERE id = ?1")
         .bind(project.id)
@@ -1613,6 +1700,9 @@ pub async fn update_issue(
     actor_id: Option<i64>,
     source: SyncSource,
 ) -> AppResult<Issue> {
+    if source == SyncSource::Breadboard {
+        patch.validate().map_err(AppError::BadRequest)?;
+    }
     let before = get_issue_by_key(db, key).await?;
 
     // Review requests gate `done` the same way CI does: only an approved
@@ -1634,6 +1724,44 @@ pub async fn update_issue(
     }
 
     let mut tx = crate::db::begin_write(db).await?;
+    if let Some(Some(assignee_id)) = patch.assignee_id {
+        let exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE id = ?1")
+            .bind(assignee_id)
+            .fetch_one(&mut *tx)
+            .await?;
+        if exists == 0 {
+            return Err(AppError::bad_request("unknown assignee_id"));
+        }
+    }
+    if let Some(Some(epic_id)) = patch.epic_id {
+        let exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM epics WHERE id = ?1")
+            .bind(epic_id)
+            .fetch_one(&mut *tx)
+            .await?;
+        if exists == 0 {
+            return Err(AppError::bad_request("unknown epic_id"));
+        }
+    }
+    if let Some(Some(cycle_id)) = patch.cycle_id {
+        let exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM cycles WHERE id = ?1")
+            .bind(cycle_id)
+            .fetch_one(&mut *tx)
+            .await?;
+        if exists == 0 {
+            return Err(AppError::bad_request("unknown cycle_id"));
+        }
+    }
+    if let Some(links) = &patch.links {
+        for link in links {
+            let exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM issues WHERE id = ?1")
+                .bind(link.target_id)
+                .fetch_one(&mut *tx)
+                .await?;
+            if exists == 0 {
+                return Err(AppError::bad_request("unknown link target_id"));
+            }
+        }
+    }
     let mut changed: Vec<(&str, Option<String>, Option<String>)> = Vec::new();
 
     macro_rules! set_col {
@@ -2547,24 +2675,125 @@ pub async fn github_installation_for_repo(db: &SqlitePool, repo: &str) -> AppRes
     Ok(id)
 }
 
+/// Delete an issue, returning the stored paths of its artifacts so the
+/// caller can remove the files after the transaction commits.
 pub async fn delete_issue(db: &SqlitePool, key: &str) -> AppResult<Vec<String>> {
+    #[derive(sqlx::FromRow)]
+    struct Row {
+        id: i64,
+        provider: String,
+        forgejo_repo: Option<String>,
+        forgejo_number: Option<i64>,
+    }
     let mut tx = crate::db::begin_write(db).await?;
-    let issue_id: Option<i64> = sqlx::query_scalar("SELECT id FROM issues WHERE key = ?1")
-        .bind(key)
-        .fetch_optional(&mut *tx)
-        .await?;
-    let issue_id = issue_id.ok_or(AppError::NotFound)?;
+    let row: Option<Row> = sqlx::query_as(
+        "SELECT id, provider, forgejo_repo, forgejo_number FROM issues WHERE key = ?1",
+    )
+    .bind(key)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let row = row.ok_or(AppError::NotFound)?;
     let paths: Vec<String> =
         sqlx::query_scalar("SELECT path FROM issue_artifacts WHERE issue_id = ?1")
-            .bind(issue_id)
+            .bind(row.id)
             .fetch_all(&mut *tx)
             .await?;
+    sqlx::query(
+        "INSERT OR REPLACE INTO issue_tombstones
+            (key, provider, forgejo_repo, forgejo_number, deleted_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+    )
+    .bind(key)
+    .bind(&row.provider)
+    .bind(&row.forgejo_repo)
+    .bind(row.forgejo_number)
+    .bind(now_rfc3339())
+    .execute(&mut *tx)
+    .await?;
     sqlx::query("DELETE FROM issues WHERE id = ?1")
-        .bind(issue_id)
+        .bind(row.id)
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
     Ok(paths)
+}
+
+/// True when the remote ref belongs to an issue deleted locally. A tombstone
+/// suppresses re-import from webhooks, reconcile, or a repo re-add.
+pub async fn issue_tombstoned(
+    db: &SqlitePool,
+    provider: GitProvider,
+    repo: &str,
+    number: i64,
+) -> AppResult<bool> {
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM issue_tombstones
+          WHERE provider = ?1 AND forgejo_repo = ?2 AND forgejo_number = ?3",
+    )
+    .bind(provider.as_str())
+    .bind(repo)
+    .bind(number)
+    .fetch_one(db)
+    .await?;
+    Ok(count > 0)
+}
+
+/// Synced local cards for one repo as `(issue id, key, remote number)`.
+pub async fn synced_issue_refs(
+    db: &SqlitePool,
+    provider: GitProvider,
+    repo: &str,
+) -> AppResult<Vec<(i64, String, i64)>> {
+    let rows: Vec<(i64, String, i64)> = sqlx::query_as(
+        "SELECT id, key, forgejo_number FROM issues
+          WHERE provider = ?1 AND forgejo_repo = ?2 AND forgejo_number IS NOT NULL",
+    )
+    .bind(provider.as_str())
+    .bind(repo)
+    .fetch_all(db)
+    .await?;
+    Ok(rows)
+}
+
+/// Delete a synced local row whose remote issue vanished or was deleted.
+/// Guards the remote ref in the DELETE so a concurrent project move cannot
+/// remove a card that now points at a different ref. No tombstone is written:
+/// a restored or recreated remote issue should be importable again.
+pub async fn delete_synced_issue(
+    db: &SqlitePool,
+    id: i64,
+    provider: GitProvider,
+    repo: &str,
+    number: i64,
+) -> AppResult<bool> {
+    let affected = sqlx::query(
+        "DELETE FROM issues
+          WHERE id = ?1 AND provider = ?2 AND forgejo_repo = ?3 AND forgejo_number = ?4",
+    )
+    .bind(id)
+    .bind(provider.as_str())
+    .bind(repo)
+    .bind(number)
+    .execute(db)
+    .await?
+    .rows_affected();
+    Ok(affected > 0)
+}
+
+/// Delete one remote-synced comment by its external id. Local comments with a
+/// null external id are never touched.
+pub async fn delete_synced_comment(
+    db: &SqlitePool,
+    issue_id: i64,
+    external_id: i64,
+) -> AppResult<bool> {
+    let affected = sqlx::query("DELETE FROM comments WHERE issue_id = ?1 AND external_id = ?2")
+        .bind(issue_id)
+        .bind(external_id)
+        .execute(db)
+        .await?
+        .rows_affected();
+    Ok(affected > 0)
 }
 
 pub async fn list_comments(db: &SqlitePool, issue_id: i64) -> AppResult<Vec<Comment>> {
@@ -2753,6 +2982,7 @@ pub async fn mark_all_read(db: &SqlitePool, user_id: i64) -> AppResult<()> {
 }
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NotificationPrefs {
     pub assigned: bool,
     pub mention: bool,
@@ -3221,10 +3451,16 @@ pub async fn list_issue_claims(db: &SqlitePool, issue_id: i64) -> AppResult<Vec<
 }
 
 pub async fn list_claims(db: &SqlitePool) -> AppResult<Vec<AgentClaim>> {
+    list_claims_filtered(db, None).await
+}
+
+async fn list_claims_filtered(db: &SqlitePool, agent: Option<&str>) -> AppResult<Vec<AgentClaim>> {
     let rows: Vec<AgentClaimRow> = sqlx::query_as(&format!(
-        "{} ORDER BY c.mode = 'intent', c.last_heartbeat DESC",
+        "{} WHERE lower(c.agent_name) = COALESCE(?1, lower(c.agent_name))
+            ORDER BY c.mode = 'intent', c.last_heartbeat DESC",
         agent_claim_join()
     ))
+    .bind(agent)
     .fetch_all(db)
     .await?;
     Ok(rows.into_iter().map(Into::into).collect())
@@ -4292,6 +4528,16 @@ pub async fn known_agent_names(db: &SqlitePool) -> AppResult<HashSet<String>> {
     Ok(out)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SessionUpsertMode {
+    /// Registration and writable identity paths: enforce canonical ownership
+    /// and adopt unowned legacy rows only with matching session proof.
+    Claim,
+    /// Administrative ensure paths (pause, pin, launch): refresh or create a
+    /// session row without claiming ownership or refusing another user's row.
+    Preserve,
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn upsert_agent_session(
     db: &SqlitePool,
@@ -4306,12 +4552,122 @@ async fn upsert_agent_session(
     note: Option<&str>,
     ts: &str,
 ) -> AppResult<bool> {
+    upsert_agent_session_inner(
+        db,
+        user_id,
+        name,
+        session_id,
+        session_title,
+        parent_session_id,
+        parent_agent_name,
+        host,
+        pid,
+        note,
+        ts,
+        SessionUpsertMode::Claim,
+    )
+    .await
+}
+
+/// Ensure a session row exists for an administrative action (pause, pin,
+/// launch) without changing an existing owner or refusing a row owned by
+/// another user. New rows inherit an existing canonical owner when there is
+/// one, otherwise the caller becomes the owner.
+#[allow(clippy::too_many_arguments)]
+async fn ensure_agent_session_admin(
+    db: &SqlitePool,
+    user_id: i64,
+    name: &str,
+    session_id: Option<&str>,
+    session_title: Option<&str>,
+    parent_session_id: Option<&str>,
+    parent_agent_name: Option<&str>,
+    host: Option<&str>,
+    pid: Option<i64>,
+    note: Option<&str>,
+    ts: &str,
+) -> AppResult<bool> {
+    upsert_agent_session_inner(
+        db,
+        user_id,
+        name,
+        session_id,
+        session_title,
+        parent_session_id,
+        parent_agent_name,
+        host,
+        pid,
+        note,
+        ts,
+        SessionUpsertMode::Preserve,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn upsert_agent_session_inner(
+    db: &SqlitePool,
+    user_id: i64,
+    name: &str,
+    session_id: Option<&str>,
+    session_title: Option<&str>,
+    parent_session_id: Option<&str>,
+    parent_agent_name: Option<&str>,
+    host: Option<&str>,
+    pid: Option<i64>,
+    note: Option<&str>,
+    ts: &str,
+    mode: SessionUpsertMode,
+) -> AppResult<bool> {
     // The conflict guard is atomic: the UPDATE only applies when the caller
     // owns the row, does not identify itself (older clients), or the holder
     // has stopped heartbeating past the live window. A false WHERE clause
     // leaves the row untouched and rows_affected() == 0, which callers turn
     // into a name-taken refusal.
-    let stale_before = crate::timestamps::format(Utc::now() - chrono::Duration::seconds(AGENT_LIVE_SECS));
+    let mut tx = crate::db::begin_write(db).await?;
+    // Canonical uniqueness (BB-307): a space/hyphen variant of an identity
+    // owned by another user must not create a second owned name. Same-user
+    // updates of the same canonical identity remain allowed. Unowned legacy
+    // rows are adopted only by presenting their existing session_id; absent
+    // that proof they fail closed with a distinct message.
+    let canonical = canonical_agent_identity(name);
+    let owners = canonical_agent_owners_conn(&mut tx, &canonical).await?;
+    let insert_user_id: Option<i64> = match mode {
+        SessionUpsertMode::Claim => {
+            if canonical_owners_have_other(&owners, user_id) {
+                return Err(AppError::Conflict(format!(
+                    "agent identity '{canonical}' is already owned by another user"
+                )));
+            }
+            if canonical_owners_have_unowned(&owners) {
+                if !adopt_unowned_agent_identity_conn(&mut tx, user_id, &canonical, session_id)
+                    .await?
+                {
+                    return Err(unowned_agent_identity_error(&canonical));
+                }
+                let after = canonical_agent_owners_conn(&mut tx, &canonical).await?;
+                if canonical_owners_have_other(&after, user_id) {
+                    return Err(AppError::Conflict(format!(
+                        "agent identity '{canonical}' is already owned by another user"
+                    )));
+                }
+                if canonical_owners_have_unowned(&after) {
+                    return Err(unowned_agent_identity_error(&canonical));
+                }
+            }
+            Some(user_id)
+        }
+        SessionUpsertMode::Preserve => {
+            if owners.is_empty() {
+                Some(user_id)
+            } else {
+                owners.iter().flatten().copied().min()
+            }
+        }
+    };
+    let stale_before =
+        crate::timestamps::format(Utc::now() - chrono::Duration::seconds(AGENT_LIVE_SECS));
+    let preserve_owner = i64::from(matches!(mode, SessionUpsertMode::Preserve));
     let result = sqlx::query(
         "INSERT INTO agent_sessions
             (agent_name, session_id, session_title, parent_session_id, parent_agent_name,
@@ -4336,7 +4692,13 @@ async fn upsert_agent_session(
             host               = COALESCE(excluded.host, agent_sessions.host),
             pid                = COALESCE(excluded.pid, agent_sessions.pid),
             note               = COALESCE(excluded.note, agent_sessions.note),
-            user_id            = COALESCE(agent_sessions.user_id, excluded.user_id),
+            -- Administrative ensure never rewrites an existing owner (even a
+            -- NULL legacy owner); claiming registration keeps the existing
+            -- owner and fills NULL only after the adoption check above.
+            user_id            = CASE
+                WHEN ?12 = 1 THEN agent_sessions.user_id
+                ELSE COALESCE(agent_sessions.user_id, excluded.user_id)
+            END,
             last_seen          = excluded.last_seen
          WHERE ?2 IS NULL
             OR agent_sessions.session_id IS NULL
@@ -4351,11 +4713,13 @@ async fn upsert_agent_session(
     .bind(host)
     .bind(pid)
     .bind(note)
-    .bind(user_id)
+    .bind(insert_user_id)
     .bind(ts)
     .bind(&stale_before)
-    .execute(db)
+    .bind(preserve_owner)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(result.rows_affected() > 0)
 }
 
@@ -4450,6 +4814,93 @@ fn alternatives_suffix(alternatives: &[String]) -> String {
 
 fn canonical_agent_identity(name: &str) -> String {
     names::normalize(name).replace(' ', "-")
+}
+
+/// Every owning user for a canonical agent identity across sessions,
+/// profiles, claims and bound agent tokens. `None` entries are identity rows
+/// with no owner (legacy session rows), which callers treat as a collision so
+/// a spoofed variant cannot inherit an unowned identity.
+async fn canonical_agent_owners_conn(
+    conn: &mut SqliteConnection,
+    canonical: &str,
+) -> AppResult<Vec<Option<i64>>> {
+    Ok(sqlx::query_scalar(
+        "SELECT user_id FROM (
+            SELECT user_id FROM agent_sessions
+             WHERE replace(lower(trim(agent_name)), ' ', '-') = ?1
+            UNION
+            SELECT user_id FROM agent_profiles
+             WHERE replace(lower(trim(agent_name)), ' ', '-') = ?1
+            UNION
+            SELECT claimed_by AS user_id FROM agent_claims
+             WHERE replace(lower(trim(agent_name)), ' ', '-') = ?1
+            UNION
+            SELECT user_id FROM api_tokens
+             WHERE principal_kind = 'agent'
+               AND principal_agent_name IS NOT NULL
+               AND trim(principal_agent_name) <> ''
+               AND replace(lower(trim(principal_agent_name)), ' ', '-') = ?1
+         )",
+    )
+    .bind(canonical)
+    .fetch_all(&mut *conn)
+    .await?)
+}
+
+/// Canonical owners of a named agent identity, across every identity table.
+pub(crate) async fn canonical_agent_owners(
+    db: &SqlitePool,
+    agent_name: &str,
+) -> AppResult<Vec<Option<i64>>> {
+    let mut conn = db.acquire().await?;
+    let canonical = canonical_agent_identity(agent_name);
+    canonical_agent_owners_conn(&mut conn, &canonical).await
+}
+
+/// Adopt unowned legacy session rows for one canonical identity when the
+/// caller presents the existing session_id as possession proof. Updates only
+/// NULL-owner rows whose stored session_id matches the presented proof.
+async fn adopt_unowned_agent_identity_conn(
+    conn: &mut SqliteConnection,
+    user_id: i64,
+    canonical: &str,
+    session_id: Option<&str>,
+) -> AppResult<bool> {
+    let Some(proof) = session_id.map(str::trim).filter(|id| !id.is_empty()) else {
+        return Ok(false);
+    };
+    let adopted = sqlx::query(
+        "UPDATE agent_sessions
+            SET user_id = ?2
+          WHERE replace(lower(trim(agent_name)), ' ', '-') = ?1
+            AND user_id IS NULL
+            AND session_id = ?3",
+    )
+    .bind(canonical)
+    .bind(user_id)
+    .bind(proof)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    Ok(adopted > 0)
+}
+
+fn canonical_owners_have_other(owners: &[Option<i64>], user_id: i64) -> bool {
+    owners
+        .iter()
+        .any(|owner| matches!(owner, Some(id) if *id != user_id))
+}
+
+fn canonical_owners_have_unowned(owners: &[Option<i64>]) -> bool {
+    owners.iter().any(Option::is_none)
+}
+
+fn unowned_agent_identity_error(canonical: &str) -> AppError {
+    AppError::Conflict(format!(
+        "agent identity '{canonical}' is unowned: legacy session rows have no owner; \
+         present the existing session_id to adopt it, or have an operator remove and \
+         re-register it"
+    ))
 }
 
 async fn unavailable_agent_names_conn(
@@ -5105,7 +5556,7 @@ pub async fn complete_agent_launch(
 ) -> AppResult<bool> {
     let ts = now_rfc3339();
     let note = format!("launched on {} · {}", launch.machine, launch.model);
-    let applied = upsert_agent_session(
+    let applied = ensure_agent_session_admin(
         db,
         user_id,
         &launch.agent_name,
@@ -5163,12 +5614,18 @@ struct LatestLaunchRow {
     created_at: String,
 }
 
-async fn latest_agent_launches(db: &SqlitePool) -> AppResult<Vec<LatestLaunchRow>> {
+async fn latest_agent_launches(
+    db: &SqlitePool,
+    agent: Option<&str>,
+) -> AppResult<Vec<LatestLaunchRow>> {
     let rows = sqlx::query_as(
         "SELECT agent_name, id, machine, area, model, persistent, restart_policy, status,
                 error, requested_by, requested_by_login, created_at
-           FROM agent_launches ORDER BY id DESC",
+           FROM agent_launches
+          WHERE lower(agent_name) = COALESCE(?1, lower(agent_name))
+          ORDER BY id DESC",
     )
+    .bind(agent)
     .fetch_all(db)
     .await?;
     Ok(rows)
@@ -5207,7 +5664,11 @@ pub async fn ensure_agent_writable(
         None,
         &now_rfc3339(),
     )
-    .await?;
+    .await
+    .map_err(|error| match error {
+        AppError::Conflict(message) => AppError::forbidden_msg(message),
+        other => other,
+    })?;
     if !registered {
         return Err(agent_name_taken(db, &name).await);
     }
@@ -5363,8 +5824,9 @@ pub async fn pause_agent(
 
     let ts = now_rfc3339();
     // A claim-only or profile-only name still gets a session row so the pause
-    // flag has somewhere to live; registration preserves that flag.
-    upsert_agent_session(
+    // flag has somewhere to live; the administrative ensure preserves that
+    // row's existing owner (including another user's) and does not claim it.
+    ensure_agent_session_admin(
         db, user_id, &name, None, None, None, None, None, None, None, &ts,
     )
     .await?;
@@ -5471,7 +5933,7 @@ pub async fn pin_agent(
     }
 
     let ts = now_rfc3339();
-    upsert_agent_session(
+    ensure_agent_session_admin(
         db, user_id, &name, None, None, None, None, None, None, None, &ts,
     )
     .await?;
@@ -5730,6 +6192,19 @@ pub async fn rename_agent(
     }
 
     let mut tx = crate::db::begin_write(db).await?;
+    // Canonical uniqueness is rechecked under the rename write lock so a
+    // concurrent cross-user registration cannot race between the check and
+    // the updates (BB-307).
+    let canonical_new = canonical_agent_identity(&new);
+    let owners = canonical_agent_owners_conn(&mut tx, &canonical_new).await?;
+    if canonical_owners_have_other(&owners, user_id) {
+        return Err(AppError::Conflict(format!(
+            "agent identity '{canonical_new}' is already owned by another user"
+        )));
+    }
+    if canonical_owners_have_unowned(&owners) {
+        return Err(unowned_agent_identity_error(&canonical_new));
+    }
     sqlx::query("UPDATE agent_claims SET agent_name = ?2 WHERE lower(agent_name) = ?1")
         .bind(&old)
         .bind(&new)
@@ -6085,17 +6560,45 @@ pub async fn agent_roster_with_window(
     ephemeral_prune_after_hours: u64,
     subagent_prune_after_hours: u64,
 ) -> AppResult<Vec<AgentRosterEntry>> {
-    let claims = list_claims(db).await?;
-    let usage = claim_usage(db).await?;
-    let chat_members: std::collections::HashSet<String> =
-        sqlx::query_scalar("SELECT member FROM chat_room_members WHERE member LIKE 'agent:%'")
-            .fetch_all(db)
-            .await?
-            .into_iter()
-            .collect();
-    let open_reviewers: std::collections::HashSet<String> = sqlx::query_scalar(
-        "SELECT DISTINCT lower(reviewer) FROM review_requests WHERE state != 'approved'",
+    agent_roster_filtered(
+        db,
+        limits,
+        prune_after_hours,
+        ephemeral_prune_after_hours,
+        subagent_prune_after_hours,
+        None,
     )
+    .await
+}
+
+async fn agent_roster_filtered(
+    db: &SqlitePool,
+    limits: &ClaimLimits,
+    prune_after_hours: u64,
+    ephemeral_prune_after_hours: u64,
+    subagent_prune_after_hours: u64,
+    agent: Option<&str>,
+) -> AppResult<Vec<AgentRosterEntry>> {
+    let claims = list_claims_filtered(db, agent).await?;
+    let usage = claim_usage(db).await?;
+    let chat_member_filter: Option<String> =
+        agent.map(|name| format!("agent:{}", name.to_lowercase()));
+    let chat_members: std::collections::HashSet<String> = sqlx::query_scalar(
+        "SELECT member FROM chat_room_members
+          WHERE member LIKE 'agent:%'
+            AND member = COALESCE(?1, member)",
+    )
+    .bind(chat_member_filter)
+    .fetch_all(db)
+    .await?
+    .into_iter()
+    .collect();
+    let open_reviewers: std::collections::HashSet<String> = sqlx::query_scalar(
+        "SELECT DISTINCT lower(reviewer) FROM review_requests
+          WHERE state != 'approved'
+            AND lower(reviewer) = COALESCE(?1, lower(reviewer))",
+    )
+    .bind(agent)
     .fetch_all(db)
     .await?
     .into_iter()
@@ -6105,17 +6608,27 @@ pub async fn agent_roster_with_window(
                 u.login AS login
            FROM agent_profiles p
            JOIN users u ON u.id = p.user_id
+          WHERE lower(p.agent_name) = COALESCE(?1, lower(p.agent_name))
           ORDER BY p.updated_at ASC",
     )
+    .bind(agent)
     .fetch_all(db)
     .await?;
-    let sessions: Vec<AgentSessionRow> =
-        sqlx::query_as(&agent_session_join()).fetch_all(db).await?;
+    let session_sql = format!(
+        "{} WHERE lower(s.agent_name) = COALESCE(?1, lower(s.agent_name))",
+        agent_session_join()
+    );
+    let sessions: Vec<AgentSessionRow> = sqlx::query_as(&session_sql)
+        .bind(agent)
+        .fetch_all(db)
+        .await?;
     let hidden: Vec<AgentHiddenRow> = sqlx::query_as(
         "SELECT h.agent_name, h.hidden_by, u.login AS hidden_by_login, h.hidden_at
            FROM agent_hidden h
-           LEFT JOIN users u ON u.id = h.hidden_by",
+           LEFT JOIN users u ON u.id = h.hidden_by
+          WHERE lower(h.agent_name) = COALESCE(?1, lower(h.agent_name))",
     )
+    .bind(agent)
     .fetch_all(db)
     .await?;
 
@@ -6221,8 +6734,11 @@ pub async fn agent_roster_with_window(
             "SELECT d.agent_name, d.id, i.key AS issue_key, i.title AS issue_title, d.note,
                     d.dispatched_by_login, d.dispatched_by_agent_name
                FROM issue_dispatches d JOIN issues i ON i.id = d.issue_id
-              WHERE d.status = 'active' ORDER BY d.id ASC",
+              WHERE d.status = 'active'
+                AND lower(d.agent_name) = COALESCE(?1, lower(d.agent_name))
+              ORDER BY d.id ASC",
         )
+        .bind(agent)
         .fetch_all(db)
         .await?;
         for row in queued {
@@ -6244,7 +6760,7 @@ pub async fn agent_roster_with_window(
     // launch still gets a card so the failure is visible where the operator
     // looks for the agent.
     {
-        let launches = latest_agent_launches(db).await?;
+        let launches = latest_agent_launches(db, agent).await?;
         let mut seen: HashSet<String> = HashSet::new();
         for launch in &launches {
             let key = launch.agent_name.to_lowercase();
@@ -6360,40 +6876,46 @@ pub async fn agent_roster_with_window(
     // session id. An unresolvable name or unregistered parent keeps only the
     // raw link, so the UI can show it instead of dropping the edge. This never
     // participates in sorting.
-    let by_session: HashMap<String, String> = roster
-        .iter()
-        .filter_map(|entry| {
-            entry
-                .session_id
-                .as_ref()
-                .map(|session| (session.clone(), entry.agent_name.clone()))
-        })
-        .collect();
-    let by_name: HashMap<String, Option<String>> = roster
-        .iter()
-        .map(|entry| (entry.agent_name.to_lowercase(), entry.session_id.clone()))
-        .collect();
-    for entry in &mut roster {
-        if let Some(parent) = entry
-            .parent_agent_name
-            .as_deref()
-            .map(str::trim)
-            .filter(|parent| !parent.is_empty())
-            .map(str::to_lowercase)
-        {
-            if let Some(session) = by_name.get(&parent) {
-                if parent != entry.agent_name {
-                    entry.orchestrator = Some(parent);
-                    entry.orchestrator_session_id = session.clone();
-                    continue;
+    if agent.is_some() {
+        for entry in &mut roster {
+            resolve_orchestrator_targeted(db, entry).await?;
+        }
+    } else {
+        let by_session: HashMap<String, String> = roster
+            .iter()
+            .filter_map(|entry| {
+                entry
+                    .session_id
+                    .as_ref()
+                    .map(|session| (session.clone(), entry.agent_name.clone()))
+            })
+            .collect();
+        let by_name: HashMap<String, Option<String>> = roster
+            .iter()
+            .map(|entry| (entry.agent_name.to_lowercase(), entry.session_id.clone()))
+            .collect();
+        for entry in &mut roster {
+            if let Some(parent) = entry
+                .parent_agent_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|parent| !parent.is_empty())
+                .map(str::to_lowercase)
+            {
+                if let Some(session) = by_name.get(&parent) {
+                    if parent != entry.agent_name {
+                        entry.orchestrator = Some(parent);
+                        entry.orchestrator_session_id = session.clone();
+                        continue;
+                    }
                 }
             }
-        }
-        if let Some(parent) = entry.parent_session_id.clone() {
-            if let Some(orchestrator) = by_session.get(&parent) {
-                if orchestrator != &entry.agent_name {
-                    entry.orchestrator = Some(orchestrator.clone());
-                    entry.orchestrator_session_id = Some(parent);
+            if let Some(parent) = entry.parent_session_id.clone() {
+                if let Some(orchestrator) = by_session.get(&parent) {
+                    if orchestrator != &entry.agent_name {
+                        entry.orchestrator = Some(orchestrator.clone());
+                        entry.orchestrator_session_id = Some(parent);
+                    }
                 }
             }
         }
@@ -6420,16 +6942,92 @@ pub async fn agent_roster_with_window(
     Ok(roster)
 }
 
+/// Session id (if any) for a roster-visible agent name, without building the
+/// whole roster. `None` means the name is not on the roster; `Some(None)` means
+/// it is present via a claim, profile, dispatch or launch with no session row.
+async fn roster_name_session(db: &SqlitePool, name: &str) -> AppResult<Option<Option<String>>> {
+    let session: Option<Option<String>> = sqlx::query_scalar(
+        "SELECT session_id FROM agent_sessions
+          WHERE lower(agent_name) = lower(?1)
+          ORDER BY last_seen DESC, agent_name ASC
+          LIMIT 1",
+    )
+    .bind(name)
+    .fetch_optional(db)
+    .await?;
+    if let Some(session_id) = session {
+        return Ok(Some(session_id));
+    }
+    let exists: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM (
+            SELECT 1 FROM agent_claims WHERE lower(agent_name) = lower(?1)
+            UNION ALL
+            SELECT 1 FROM agent_profiles WHERE lower(agent_name) = lower(?1)
+            UNION ALL
+            SELECT 1 FROM issue_dispatches
+             WHERE status = 'active' AND lower(agent_name) = lower(?1)
+            UNION ALL
+            SELECT 1 FROM agent_launches WHERE lower(agent_name) = lower(?1)
+         ) LIMIT 1",
+    )
+    .bind(name)
+    .fetch_optional(db)
+    .await?;
+    Ok(exists.map(|_| None))
+}
+
+/// Resolve one roster entry's orchestrator with targeted lookups, matching
+/// the full-roster resolution rules without loading other entries.
+async fn resolve_orchestrator_targeted(
+    db: &SqlitePool,
+    entry: &mut AgentRosterEntry,
+) -> AppResult<()> {
+    if let Some(parent) = entry
+        .parent_agent_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|parent| !parent.is_empty())
+        .map(str::to_lowercase)
+    {
+        if parent != entry.agent_name {
+            if let Some(session) = roster_name_session(db, &parent).await? {
+                entry.orchestrator = Some(parent);
+                entry.orchestrator_session_id = session;
+                return Ok(());
+            }
+        }
+    }
+    if let Some(parent) = entry.parent_session_id.clone() {
+        if let Some(orchestrator) = agent_name_for_session(db, &parent)
+            .await?
+            .map(|name| name.to_lowercase())
+        {
+            if orchestrator != entry.agent_name {
+                entry.orchestrator = Some(orchestrator);
+                entry.orchestrator_session_id = Some(parent);
+            }
+        }
+    }
+    Ok(())
+}
+
 pub async fn roster_entry(
     db: &SqlitePool,
     name: &str,
     limits: &ClaimLimits,
 ) -> AppResult<Option<AgentRosterEntry>> {
     let name = names::normalize(name);
-    Ok(agent_roster(db, limits)
-        .await?
-        .into_iter()
-        .find(|entry| entry.agent_name == name))
+    Ok(agent_roster_filtered(
+        db,
+        limits,
+        AGENT_ABANDONED_AFTER_HOURS,
+        AGENT_EPHEMERAL_AFTER_HOURS,
+        AGENT_SUBAGENT_AFTER_HOURS,
+        Some(&name),
+    )
+    .await?
+    .into_iter()
+    .next())
 }
 
 /// Append a claim lifecycle row to the issue's activity timeline. Heartbeats
@@ -6991,32 +7589,37 @@ pub async fn create_chat_pushes(
         }
     }
 
-    for token in mentions(&message.body) {
-        let agents: Vec<(i64, String)> = sqlx::query_as(
-            "SELECT DISTINCT user_id, lower(agent_name) FROM (
-                SELECT user_id, agent_name FROM agent_profiles
-                 WHERE replace(lower(agent_name), ' ', '-') = ?1
-                UNION
-                SELECT claimed_by AS user_id, lower(agent_name) AS agent_name FROM agent_claims
-                 WHERE replace(lower(agent_name), ' ', '-') = ?1
-                UNION
-                SELECT user_id, agent_name FROM agent_sessions
-                 WHERE user_id IS NOT NULL AND replace(lower(agent_name), ' ', '-') = ?1
-             )",
-        )
-        .bind(&token)
-        .fetch_all(db)
-        .await?;
-        for (user_id, agent_name) in agents {
-            let member = agent_member(&agent_name);
-            if member != author_member {
-                add_recipient(&mut want, member, user_id, ChatPushKind::Ping);
+    // Direct mentions only fan out in shared rooms. In a DM every member is
+    // already pushed with the message, and a mention must never leak DM
+    // content to a non-member.
+    if room.kind != ChatRoomKind::Dm {
+        for token in mentions(&message.body) {
+            let agents: Vec<(i64, String)> = sqlx::query_as(
+                "SELECT DISTINCT user_id, lower(agent_name) FROM (
+                    SELECT user_id, agent_name FROM agent_profiles
+                     WHERE replace(lower(agent_name), ' ', '-') = ?1
+                    UNION
+                    SELECT claimed_by AS user_id, lower(agent_name) AS agent_name FROM agent_claims
+                     WHERE replace(lower(agent_name), ' ', '-') = ?1
+                    UNION
+                    SELECT user_id, agent_name FROM agent_sessions
+                     WHERE user_id IS NOT NULL AND replace(lower(agent_name), ' ', '-') = ?1
+                 )",
+            )
+            .bind(&token)
+            .fetch_all(db)
+            .await?;
+            for (user_id, agent_name) in agents {
+                let member = agent_member(&agent_name);
+                if member != author_member {
+                    add_recipient(&mut want, member, user_id, ChatPushKind::Ping);
+                }
             }
-        }
-        if let Some(user_id) = find_user_by_login(db, &token).await? {
-            let member = human_member(&token);
-            if member != author_member {
-                add_recipient(&mut want, member, user_id, ChatPushKind::Ping);
+            if let Some(user_id) = find_user_by_login(db, &token).await? {
+                let member = human_member(&token);
+                if member != author_member {
+                    add_recipient(&mut want, member, user_id, ChatPushKind::Ping);
+                }
             }
         }
     }
@@ -7693,6 +8296,8 @@ pub async fn compact_chat_room(
 pub struct StoredUpload {
     pub upload: breadboard_core::ChatUpload,
     pub path: String,
+    pub uploader_user_id: Option<i64>,
+    pub message_id: Option<i64>,
 }
 
 pub async fn insert_chat_upload(
@@ -7724,12 +8329,32 @@ pub async fn insert_chat_upload(
 }
 
 pub async fn get_chat_upload(db: &SqlitePool, id: i64) -> AppResult<StoredUpload> {
-    let row: Option<(i64, String, String, i64, String)> =
-        sqlx::query_as("SELECT id, filename, mime, size, path FROM chat_uploads WHERE id = ?1")
-            .bind(id)
-            .fetch_optional(db)
-            .await?;
-    let (id, filename, mime, size, path) = row.ok_or(AppError::NotFound)?;
+    #[derive(sqlx::FromRow)]
+    struct Row {
+        id: i64,
+        filename: String,
+        mime: String,
+        size: i64,
+        path: String,
+        uploader_user_id: Option<i64>,
+        message_id: Option<i64>,
+    }
+    let row: Option<Row> = sqlx::query_as(
+        "SELECT id, filename, mime, size, path, uploader_user_id, message_id
+           FROM chat_uploads WHERE id = ?1",
+    )
+    .bind(id)
+    .fetch_optional(db)
+    .await?;
+    let Row {
+        id,
+        filename,
+        mime,
+        size,
+        path,
+        uploader_user_id,
+        message_id,
+    } = row.ok_or(AppError::NotFound)?;
     Ok(StoredUpload {
         upload: breadboard_core::ChatUpload {
             id,
@@ -7738,6 +8363,8 @@ pub async fn get_chat_upload(db: &SqlitePool, id: i64) -> AppResult<StoredUpload
             size,
         },
         path,
+        uploader_user_id,
+        message_id,
     })
 }
 

@@ -301,6 +301,11 @@ async fn apply_issue(
     if !store::repo_enabled(&state.db, provider, &p.repository.full_name).await? {
         return Ok(());
     }
+    if p.action == "deleted" {
+        tracing::info!(repo = %p.repository.full_name, number = p.issue.number, "webhook: issue deleted");
+        return sync::delete_remote_issue(state, provider, &p.repository.full_name, p.issue.number)
+            .await;
+    }
     tracing::info!(repo = %p.repository.full_name, number = p.issue.number, action = %p.action, "webhook: issue");
     sync::apply_issue(
         state,
@@ -337,8 +342,14 @@ async fn apply_comment(
         return Ok(());
     }
     if p.action == "deleted" {
-        // Comment deletes are rare; the reconcile pass doesn't cover them yet.
-        return Ok(());
+        return sync::delete_remote_comment(
+            state,
+            provider,
+            &p.repository.full_name,
+            p.issue.number,
+            p.comment.id,
+        )
+        .await;
     }
     // Make sure the issue exists locally first (comment may arrive before we've
     // imported a brand-new issue).
@@ -566,6 +577,15 @@ async fn apply_gh_issue(state: &AppState, p: GhIssuePayload) -> anyhow::Result<(
     if !store::repo_enabled(&state.db, GitProvider::Github, &p.repository.full_name).await? {
         return Ok(());
     }
+    if p.action == "deleted" {
+        return sync::delete_remote_issue(
+            state,
+            GitProvider::Github,
+            &p.repository.full_name,
+            p.issue.number,
+        )
+        .await;
+    }
     let merged = p
         .issue
         .pull_request
@@ -604,7 +624,14 @@ async fn apply_gh_comment(state: &AppState, p: GhCommentPayload) -> anyhow::Resu
         return Ok(());
     }
     if p.action == "deleted" {
-        return Ok(());
+        return sync::delete_remote_comment(
+            state,
+            GitProvider::Github,
+            &p.repository.full_name,
+            p.issue.number,
+            p.comment.id,
+        )
+        .await;
     }
     let issue = p.issue.into_remote(false);
     sync::apply_issue(
