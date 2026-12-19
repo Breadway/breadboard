@@ -297,7 +297,7 @@ pub async fn run(state: &AppState, user_id: i64, req: &ImportRequest) -> AppResu
             )
             .bind(issue.id)
             .bind(SyncSource::Breadboard.as_str())
-            .bind(chrono::Utc::now().to_rfc3339())
+            .bind(crate::timestamps::now())
             .execute(&state.db)
             .await
             .ok();
