@@ -204,6 +204,7 @@ pub struct UsageSummary {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UsageSettings {
     pub spend_warn_usd: f64,
 }
@@ -217,6 +218,7 @@ pub struct ImportReport {
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ImportRequest {
     /// Override the configured path for this import.
     #[serde(default)]

@@ -79,6 +79,7 @@ pub async fn start(State(app): State<AppState>) -> AppResult<Json<StartResponse>
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PollRequest {
     device_code: String,
 }
@@ -143,6 +144,7 @@ pub async fn page(Query(q): Query<PageQuery>) -> Html<String> {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ApproveRequest {
     user_code: String,
 }

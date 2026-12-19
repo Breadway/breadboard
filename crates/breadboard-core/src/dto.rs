@@ -13,6 +13,35 @@ fn non_empty(s: &str) -> Result<(), String> {
     }
 }
 
+/// Bounded intake for issue points and labels.
+pub const MAX_ESTIMATE: i64 = 1000;
+pub const MAX_LABELS: usize = 50;
+pub const MAX_LABEL_CHARS: usize = 50;
+
+fn validate_estimate(estimate: i64) -> Result<(), String> {
+    if !(0..=MAX_ESTIMATE).contains(&estimate) {
+        return Err(format!("estimate must be between 0 and {MAX_ESTIMATE}"));
+    }
+    Ok(())
+}
+
+fn validate_labels(labels: &[String]) -> Result<(), String> {
+    if labels.len() > MAX_LABELS {
+        return Err(format!("at most {MAX_LABELS} labels are allowed"));
+    }
+    for label in labels {
+        if label.trim().is_empty() {
+            return Err("labels must not be empty".into());
+        }
+        if label.chars().count() > MAX_LABEL_CHARS {
+            return Err(format!(
+                "each label must be {MAX_LABEL_CHARS} characters or fewer"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Only absolute http(s) URLs may be rendered as links. Anything else (a
 /// `javascript:` URL stored by a malicious agent) is rejected at the edge so
 /// the web client never has to trust it.
@@ -38,11 +67,13 @@ pub fn is_safe_http_url(s: &str) -> bool {
 /// Move an issue to a different project: `project` is a key or numeric id,
 /// same resolution as `NewIssue::project`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MoveProject {
     pub project: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NewProject {
     pub key: String,
     pub name: String,
@@ -72,6 +103,7 @@ impl NewProject {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProjectPatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -103,6 +135,7 @@ impl ProjectPatch {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NewEpic {
     pub key: String,
     pub title: String,
@@ -113,6 +146,7 @@ pub struct NewEpic {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EpicPatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
@@ -127,6 +161,7 @@ pub struct EpicPatch {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NewCycle {
     pub name: String,
     pub starts_on: chrono::NaiveDate,
@@ -136,6 +171,7 @@ pub struct NewCycle {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CyclePatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_ids: Option<Vec<i64>>,
@@ -145,6 +181,7 @@ pub struct CyclePatch {
 /// `project` is required as soon as there is more than one project, so a
 /// title-only card cannot silently land in the wrong tracker.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NewIssue {
     pub title: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -173,13 +210,18 @@ pub struct NewIssue {
 
 impl NewIssue {
     pub fn validate(&self) -> Result<(), String> {
-        non_empty(&self.title)
+        non_empty(&self.title)?;
+        if let Some(estimate) = self.estimate {
+            validate_estimate(estimate)?;
+        }
+        validate_labels(&self.labels)
     }
 }
 
 /// Partial update. A field present as `Some` is written; absent is left alone.
 /// Nullable fields use `Option<Option<T>>` so an explicit `null` clears them.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct IssuePatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
@@ -227,6 +269,19 @@ pub struct IssuePatch {
 }
 
 impl IssuePatch {
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(title) = &self.title {
+            non_empty(title)?;
+        }
+        if let Some(Some(estimate)) = self.estimate {
+            validate_estimate(estimate)?;
+        }
+        if let Some(labels) = &self.labels {
+            validate_labels(labels)?;
+        }
+        Ok(())
+    }
+
     pub fn is_empty(&self) -> bool {
         self.title.is_none()
             && self.body.is_none()
@@ -256,6 +311,7 @@ where
 /// tokens). `state` mirrors the opencode session lifecycle so the Agents
 /// page reads like the `bb-status` widget.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ClaimUpsert {
     /// Human/agent-chosen name, e.g. `opencode`, `codex-hermes`, `bb-worker-2`.
     pub agent_name: String,
@@ -308,6 +364,7 @@ impl ClaimUpsert {
 /// optional; absent = unchanged. Nullable fields use `Option<Option<T>>` so
 /// an explicit `null` clears them. Any update refreshes `last_heartbeat`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ClaimUpdate {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_name: Option<String>,
@@ -372,6 +429,7 @@ pub struct ClaimUpdate {
 
 /// `PUT /api/agents/message` body.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AgentMessage {
     pub agent_name: String,
     #[serde(default)]
@@ -381,6 +439,7 @@ pub struct AgentMessage {
 /// `POST /api/chat/messages`. With `agent_name` the author is that agent
 /// (must belong to the caller); without it the author is the signed-in human.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NewChatMessage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_name: Option<String>,
@@ -405,6 +464,7 @@ pub struct NewChatMessage {
 /// `POST /api/chat/rooms`: create a shared room. The global `lobby` always
 /// exists; anything else is fair game.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NewChatRoom {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -438,6 +498,7 @@ pub fn normalize_room_name(s: &str) -> Result<String, String> {
 
 /// `PUT /api/chat/push-subs`: toggle push for a shared room.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ChatPushSub {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_name: Option<String>,
@@ -448,6 +509,7 @@ pub struct ChatPushSub {
 
 /// `POST /api/chat/pushes/ack`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AckChatPushes {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_name: Option<String>,
@@ -456,6 +518,7 @@ pub struct AckChatPushes {
 
 /// `POST /api/chat/dm`: open (or fetch) a DM with an agent.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OpenDm {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_name: Option<String>,
@@ -469,6 +532,7 @@ pub struct OpenDm {
 /// one for agents already broken by a rename that did not migrate chat.
 /// Refused while the old name still has a live session.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RepairChatIdentity {
     pub old_name: String,
     pub new_name: String,
@@ -521,6 +585,7 @@ pub struct AgentStatusSummary {
 /// caller chose. A different explicit name for a session that already holds
 /// one is refused with a 409 that points at rename.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AgentRegister {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_name: Option<String>,
@@ -576,6 +641,7 @@ pub struct AgentRegistration {
 /// session: while the old name is held by a session, only that session may
 /// rename it (BB-187), so an omitted or mismatched id is refused.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AgentRename {
     pub new_name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -587,6 +653,7 @@ pub struct AgentRename {
 /// `orchestrator` clears the link. This is the explicit human override: unlike
 /// registration it never falls back to COALESCE, so it can clear a parent.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AgentOrchestratorUpdate {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub orchestrator: Option<String>,
@@ -732,6 +799,7 @@ pub struct AgentDispatchQueueEntry {
 
 /// `POST /api/issues/{key}/dispatch` body (BB-155).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct IssueDispatchRequest {
     /// The agent being assigned the issue. Must be a known roster name, not
     /// paused, and below its claim budget; anything else is refused.
@@ -747,6 +815,7 @@ pub struct IssueDispatchRequest {
 
 /// `POST /api/issues/{key}/dispatch/clear` body (BB-155).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct IssueDispatchClearRequest {
     /// The clearing agent's name, when an agent clears (the dispatcher or
     /// the dispatched agent). Same trust rules as the dispatch body.
@@ -778,6 +847,7 @@ pub struct IssueDispatchRecord {
 /// `POST /api/agents/launch` body (BB-156). Operator only: the server sends a
 /// typed job to the chosen machine's runner and never executes shell itself.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AgentLaunchRequest {
     pub agent_name: String,
     /// Machine name as configured in `[[launch.machines]]` on the server.
@@ -848,6 +918,7 @@ pub struct AutomationSetting {
 
 /// `PUT /api/automation/settings/{key}` body.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AutomationSettingsUpdate {
     #[serde(default)]
     pub enabled: bool,
@@ -875,6 +946,7 @@ pub struct AutomationRunRecord {
 
 /// `POST /api/automation/{key}/acquire` body.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AutomationAcquireRequest {
     #[serde(default)]
     pub detail: String,
@@ -892,6 +964,7 @@ pub struct AutomationAcquireResponse {
 
 /// `POST /api/automation/runs/{id}/finish` body.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AutomationFinishRequest {
     #[serde(default)]
     pub success: bool,
@@ -937,6 +1010,7 @@ pub struct IssueFilter {
 
 /// File a review request against an issue and the PR under review.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NewReviewRequest {
     /// Human login or agent name. Shared records, one field.
     pub reviewer: String,
@@ -985,6 +1059,7 @@ impl NewReviewRequest {
 /// Record a review outcome. `agent_name` is optional identity for an agent
 /// reviewer using a human session; humans omit it.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ReviewRequestPatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<crate::ReviewState>,
@@ -1019,6 +1094,7 @@ pub const MAX_APPROVAL_BODY_CHARS: usize = 64_000;
 /// uploaded to the ask's issue (`artifact_id`) or upload base64 data; the
 /// server stores uploads in the existing artifact table.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ApprovalAttachmentSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artifact_id: Option<i64>,
@@ -1050,6 +1126,7 @@ impl ApprovalAttachmentSpec {
 /// proposal. Times are RFC3339 instants; `timezone` is the IANA name used to
 /// render them.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NewMaintenanceWindow {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
@@ -1088,6 +1165,7 @@ impl NewMaintenanceWindow {
 /// Partial update of a proposed window, used by the agent's proposal endpoint
 /// and by an operator sending a revised slot back.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MaintenanceWindowPatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
@@ -1167,6 +1245,7 @@ fn validate_window(
 /// Create an ask as the owning agent. `project` and `issue` are a key/id; the
 /// issue wins for the project when both are supplied.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NewApprovalAsk {
     pub agent_name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1236,6 +1315,7 @@ impl NewApprovalAsk {
 /// Resubmit the same ask after a changes request. Omitted fields keep their
 /// current value; attachments append to the existing gallery.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ApprovalRevision {
     pub agent_name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1296,6 +1376,7 @@ impl ApprovalRevision {
 /// A non-decision message in the ask thread. An agent supplies its identity;
 /// an operator omits `agent_name`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ApprovalComment {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_name: Option<String>,
@@ -1319,6 +1400,7 @@ impl ApprovalComment {
 /// Operator decision. `agent_name` is supplied by a caller acting as an agent
 /// so the server can refuse it explicitly instead of silently accepting.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ApprovalDecisionInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_name: Option<String>,
@@ -1346,6 +1428,7 @@ impl ApprovalDecisionInput {
 
 /// Withdraw as the owning agent. `agent_name` is required.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ApprovalWithdrawal {
     pub agent_name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1356,6 +1439,7 @@ pub struct ApprovalWithdrawal {
 
 /// A freeze period for the maintenance calendar. Created by an operator.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NewFreezePeriod {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
@@ -1381,6 +1465,7 @@ impl NewFreezePeriod {
 /// replace a proposal. Always creates/replaces the ask's window when `ask_id`
 /// is present; otherwise it creates a standalone window row.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NewMaintenanceProposal {
     pub agent_name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
