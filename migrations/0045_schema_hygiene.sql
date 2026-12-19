@@ -131,6 +131,10 @@ BEGIN
     SELECT RAISE(ABORT, 'invalid enum value in issue_sessions');
 END;
 
+-- issue_artifacts rows are immutable by trigger (0021); the normalization
+-- updates below must bypass it, so drop and recreate it around them.
+DROP TRIGGER IF EXISTS issue_artifacts_immutable;
+
 -- Normalize stored RFC3339 timestamps to fixed-width UTC with Z.
 
 UPDATE agent_claims SET claimed_at = COALESCE(strftime('%Y-%m-%dT%H:%M:%f', claimed_at) || '000000Z', claimed_at) WHERE claimed_at IS NOT NULL;
@@ -298,3 +302,10 @@ UPDATE usage_sessions SET imported_at = COALESCE(strftime('%Y-%m-%dT%H:%M:%f', i
 UPDATE usage_settings SET updated_at = COALESCE(strftime('%Y-%m-%dT%H:%M:%f', updated_at) || '000000Z', updated_at) WHERE updated_at IS NOT NULL;
 
 UPDATE sync_log SET at = COALESCE(strftime('%Y-%m-%dT%H:%M:%f', at) || '000000Z', at) WHERE at IS NOT NULL;
+
+CREATE TRIGGER issue_artifacts_immutable
+BEFORE UPDATE ON issue_artifacts
+BEGIN
+    SELECT RAISE(ABORT, 'issue_artifacts rows are immutable');
+END;
+
