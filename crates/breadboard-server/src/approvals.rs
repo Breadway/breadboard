@@ -946,17 +946,27 @@ async fn notify_expired(app: &AppState, ask_id: i64) {
 }
 
 /// Hourly sweep so an expiry is recorded even when nobody opens the page.
-pub fn spawn_expiry_sweep(state: AppState) {
+pub fn spawn_expiry_sweep(state: AppState) -> tokio::task::JoinHandle<()> {
+    let mut shutdown = state.shutdown.subscribe();
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(60 * 60));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
-            tick.tick().await;
+            if *shutdown.borrow() {
+                break;
+            }
+            tokio::select! {
+                _ = crate::shutdown::cancelled(&mut shutdown) => break,
+                _ = tick.tick() => {}
+            }
+            if *shutdown.borrow() {
+                break;
+            }
             if let Err(error) = expire_due(&state).await {
                 tracing::warn!(%error, "approval expiry sweep failed");
             }
         }
-    });
+    })
 }
 
 /// Gotify delivery for an ask transition. Only high-urgency asks and asks on
