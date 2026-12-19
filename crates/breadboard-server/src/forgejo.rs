@@ -209,11 +209,21 @@ impl Forgejo {
         repo: &str,
         number: i64,
     ) -> anyhow::Result<Vec<RemoteComment>> {
-        self.json(self.req(
-            reqwest::Method::GET,
-            &format!("/repos/{owner}/{repo}/issues/{number}/comments"),
-        ))
-        .await
+        let mut out = Vec::new();
+        for page in 1..=50u32 {
+            let batch: Vec<RemoteComment> = self
+                .json(self.req(
+                    reqwest::Method::GET,
+                    &format!("/repos/{owner}/{repo}/issues/{number}/comments?limit=50&page={page}"),
+                ))
+                .await?;
+            let n = batch.len();
+            out.extend(batch);
+            if n < 50 {
+                break;
+            }
+        }
+        Ok(out)
     }
 
     /// PATCH title / body / state / assignees. `None` fields are left untouched.

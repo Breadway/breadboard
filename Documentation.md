@@ -1065,10 +1065,16 @@ webhooks → `POST /webhooks/forgejo`, HMAC-verified against
 **Reconcile:** every `forgejo.reconcile_interval_mins` minutes, per enabled repo,
 `GET .../issues?since=<repo_sync_state.last_synced_at>&state=all` (paginated,
 issues **and** PRs); apply anything the webhook path missed, fetch and upsert
-comments for the changed issues (capped per pass, advancing the cursor through
-the handled prefix when capped), then advance `last_synced_at`. A failed
-comments fetch leaves `last_synced_at` unchanged so the next pass retries.
-`POST /api/sync/reconcile` runs a pass on demand.
+comments for the changed issues (both providers paginate comment fetches to
+exhaustion), then advance `last_synced_at`. Comments are capped at 100 issues
+per repo per pass over whole remote `updated_at` tie groups ordered by
+`(updated_at, number)`: when the next whole tie group would overflow, that
+group and later ones are deferred and the cursor moves to the deferred group's
+timestamp so the next inclusive `since` pass starts there. A tie group larger
+than 100 issues alone cannot be split with the timestamp cursor, so it is
+deferred with the cursor unchanged. Any per-issue apply failure or comment
+fetch/apply failure also leaves `last_synced_at` unchanged so the next pass
+retries. `POST /api/sync/reconcile` runs a pass on demand.
 
 **Writeback:** with `forgejo.api_token` set:
 

@@ -1782,7 +1782,10 @@ async fn reconcile_imports_comments_for_changed_issues() {
             .await
             .unwrap()
             .expect("issue imported on the first pass");
-    assert!(store::list_comments(&app.db, issue.id).await.unwrap().is_empty());
+    assert!(store::list_comments(&app.db, issue.id)
+        .await
+        .unwrap()
+        .is_empty());
 
     fake.fail_comments.store(false, Ordering::SeqCst);
     sync::reconcile_once(&app.state).await.unwrap();
@@ -1792,4 +1795,452 @@ async fn reconcile_imports_comments_for_changed_issues() {
     assert_eq!(comments[0].body, "recovered comment");
     assert_eq!(comments[0].author_login.as_deref(), Some("remote-dev"));
     assert!(comments[0].author_id.is_some());
+}
+
+/// Reconcile comments per changed issue are capped at 100 and process only
+/// whole updated_at tie groups. A boundary tie group that would overflow is
+/// deferred whole; the cursor moves to its timestamp and the next pass picks
+/// up the remaining tied issues.
+#[tokio::test]
+async fn reconcile_comment_cap_defers_tied_remainder_to_next_pass() {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    #[derive(Clone)]
+    struct Fake {
+        issues: Arc<Vec<serde_json::Value>>,
+        comment_calls: Arc<AtomicUsize>,
+        called_numbers: Arc<std::sync::Mutex<Vec<i64>>>,
+    }
+
+    async fn list_issues(
+        axum::extract::State(fake): axum::extract::State<Fake>,
+        axum::extract::Query(query): axum::extract::Query<HashMap<String, String>>,
+    ) -> axum::Json<Vec<serde_json::Value>> {
+        let since = query
+            .get("since")
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .map(|d| d.with_timezone(&Utc));
+        let page: usize = query.get("page").and_then(|p| p.parse().ok()).unwrap_or(1);
+        let limit: usize = query
+            .get("limit")
+            .and_then(|p| p.parse().ok())
+            .unwrap_or(50);
+        let filtered: Vec<serde_json::Value> = fake
+            .issues
+            .iter()
+            .filter(|issue| {
+                let Some(since) = since else { return true };
+                issue["updated_at"]
+                    .as_str()
+                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                    .is_some_and(|updated| updated.with_timezone(&Utc) >= since)
+            })
+            .cloned()
+            .collect();
+        let start = page.saturating_sub(1).saturating_mul(limit);
+        let out = filtered.into_iter().skip(start).take(limit).collect();
+        axum::Json(out)
+    }
+
+    async fn issue_comments(
+        axum::extract::State(fake): axum::extract::State<Fake>,
+        axum::extract::Path(number): axum::extract::Path<i64>,
+    ) -> axum::Json<Vec<serde_json::Value>> {
+        fake.comment_calls.fetch_add(1, Ordering::SeqCst);
+        fake.called_numbers.lock().unwrap().push(number);
+        axum::Json(vec![json!({
+            "id": number,
+            "body": format!("comment {number}"),
+            "created_at": "2026-12-18T00:00:00Z",
+            "updated_at": "2026-12-18T00:00:00Z"
+        })])
+    }
+
+    let base = Utc::now() - Duration::seconds(180);
+    let t1 = base.to_rfc3339();
+    let t2 = (base + Duration::seconds(30)).to_rfc3339();
+    let mut issues = Vec::new();
+    for number in 1..=98 {
+        issues.push(json!({
+            "number": number,
+            "title": format!("early {number}"),
+            "body": "",
+            "state": "open",
+            "created_at": t1,
+            "updated_at": t1
+        }));
+    }
+    for number in 99..=101 {
+        issues.push(json!({
+            "number": number,
+            "title": format!("tied {number}"),
+            "body": "",
+            "state": "open",
+            "created_at": t2,
+            "updated_at": t2
+        }));
+    }
+    let fake = Fake {
+        issues: Arc::new(issues),
+        comment_calls: Arc::new(AtomicUsize::new(0)),
+        called_numbers: Arc::new(std::sync::Mutex::new(Vec::new())),
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = axum::Router::new()
+        .route(
+            "/api/v1/repos/Breadway/test/issues",
+            axum::routing::get(list_issues),
+        )
+        .route(
+            "/api/v1/repos/Breadway/test/issues/{number}/comments",
+            axum::routing::get(issue_comments),
+        )
+        .with_state(fake.clone());
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+
+    let app =
+        common::spawn_with_forgejo(Some((format!("http://{addr}"), "fake-token".into()))).await;
+    let repo = "Breadway/test";
+    ensure_repo_and_project(&app, repo, "TST").await;
+
+    sync::reconcile_once(&app.state).await.unwrap();
+    assert_eq!(
+        fake.comment_calls.load(Ordering::SeqCst),
+        98,
+        "first pass processes only the non-overflowing prefix under the 100 cap"
+    );
+    {
+        let called = fake.called_numbers.lock().unwrap();
+        assert!(called.iter().all(|n| *n <= 98));
+    }
+    let cursor: Option<String> = sqlx::query_scalar(
+        "SELECT last_synced_at FROM repo_sync_state
+         WHERE provider = 'forgejo' AND forgejo_repo = ?1",
+    )
+    .bind(repo)
+    .fetch_one(&app.db)
+    .await
+    .unwrap();
+    assert_eq!(
+        cursor.as_deref(),
+        Some(t2.as_str()),
+        "cursor points at the deferred tie group timestamp"
+    );
+
+    sync::reconcile_once(&app.state).await.unwrap();
+    assert_eq!(
+        fake.comment_calls.load(Ordering::SeqCst),
+        101,
+        "second pass processes the deferred tied remainder and stays under the cap"
+    );
+    {
+        let called = fake.called_numbers.lock().unwrap();
+        assert_eq!(&called[98..], &[99, 100, 101]);
+    }
+    let last =
+        store::find_issue_by_forgejo(&app.db, breadboard_core::GitProvider::Forgejo, repo, 101)
+            .await
+            .unwrap()
+            .expect("tied issue imported");
+    let comments = store::list_comments(&app.db, last.id).await.unwrap();
+    assert_eq!(comments.len(), 1);
+    assert_eq!(comments[0].body, "comment 101");
+}
+
+/// A failed issue apply keeps the cursor unchanged even when comment
+/// reconciliation succeeds, so the failed issue and its comments retry.
+#[tokio::test]
+async fn reconcile_apply_failure_keeps_cursor_with_comments_enabled() {
+    use std::collections::HashMap;
+
+    let stamp = (Utc::now() - Duration::seconds(60)).to_rfc3339();
+    let issues = vec![
+        json!({
+            "number": 1,
+            "title": "good issue",
+            "state": "open",
+            "created_at": stamp,
+            "updated_at": stamp
+        }),
+        json!({
+            "number": 2,
+            "title": "bad issue",
+            "state": "open",
+            "created_at": stamp,
+            "updated_at": stamp
+        }),
+    ];
+    async fn list_issues(
+        axum::extract::State(issues): axum::extract::State<Vec<serde_json::Value>>,
+        axum::extract::Query(query): axum::extract::Query<HashMap<String, String>>,
+    ) -> axum::Json<Vec<serde_json::Value>> {
+        let since = query
+            .get("since")
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .map(|d| d.with_timezone(&Utc));
+        let out = issues
+            .into_iter()
+            .filter(|issue| {
+                let Some(since) = since else { return true };
+                issue["updated_at"]
+                    .as_str()
+                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                    .is_some_and(|updated| updated.with_timezone(&Utc) >= since)
+            })
+            .collect();
+        axum::Json(out)
+    }
+    async fn issue_comments() -> axum::Json<Vec<serde_json::Value>> {
+        axum::Json(Vec::new())
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = axum::Router::new()
+        .route(
+            "/api/v1/repos/Breadway/test/issues",
+            axum::routing::get(list_issues),
+        )
+        .route(
+            "/api/v1/repos/Breadway/test/issues/{number}/comments",
+            axum::routing::get(issue_comments),
+        )
+        .with_state(issues);
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+
+    let app =
+        common::spawn_with_forgejo(Some((format!("http://{addr}"), "fake-token".into()))).await;
+    let repo = "Breadway/test";
+    ensure_repo_and_project(&app, repo, "TST").await;
+    sqlx::query(
+        "CREATE TRIGGER forced_apply_failure BEFORE INSERT ON issues
+         WHEN NEW.title = 'bad issue'
+         BEGIN SELECT RAISE(ABORT, 'forced apply failure'); END",
+    )
+    .execute(&app.db)
+    .await
+    .unwrap();
+
+    sync::reconcile_once(&app.state).await.unwrap();
+    let cursor: Option<String> = sqlx::query_scalar(
+        "SELECT last_synced_at FROM repo_sync_state
+         WHERE provider = 'forgejo' AND forgejo_repo = ?1",
+    )
+    .bind(repo)
+    .fetch_one(&app.db)
+    .await
+    .unwrap();
+    assert!(
+        cursor.is_none(),
+        "apply failure must leave cursor unchanged, got {cursor:?}"
+    );
+
+    sqlx::query("DROP TRIGGER forced_apply_failure")
+        .execute(&app.db)
+        .await
+        .unwrap();
+    sync::reconcile_once(&app.state).await.unwrap();
+    let bad = store::find_issue_by_forgejo(&app.db, breadboard_core::GitProvider::Forgejo, repo, 2)
+        .await
+        .unwrap()
+        .expect("failed issue retried on next pass");
+    assert_eq!(bad.title, "bad issue");
+}
+
+/// Forgejo issue comments are fetched to exhaustion with explicit limit/page
+/// parameters instead of stopping at the default first page.
+#[tokio::test]
+async fn forgejo_issue_comments_paginate_all_pages() {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    type Queries = Arc<Mutex<Vec<(String, String)>>>;
+    async fn comments(
+        axum::extract::Query(query): axum::extract::Query<HashMap<String, String>>,
+    ) -> axum::Json<Vec<serde_json::Value>> {
+        queries_hook(&query);
+        let page: usize = query.get("page").and_then(|p| p.parse().ok()).unwrap_or(1);
+        let count = match page {
+            1 => 50,
+            2 => 2,
+            _ => 0,
+        };
+        let start = if page == 1 { 1 } else { 51 };
+        let out = (start..start + count)
+            .map(|id| {
+                json!({
+                    "id": id,
+                    "body": format!("comment {id}"),
+                    "created_at": "2026-12-18T00:00:00Z",
+                    "updated_at": "2026-12-18T00:00:00Z"
+                })
+            })
+            .collect();
+        axum::Json(out)
+    }
+    // The handler cannot capture a local without State; use a tiny static.
+    static QUERIES: std::sync::OnceLock<Queries> = std::sync::OnceLock::new();
+    fn queries_hook(query: &HashMap<String, String>) {
+        let q = QUERIES.get_or_init(|| Arc::new(Mutex::new(Vec::new())));
+        q.lock().unwrap().push((
+            query.get("limit").cloned().unwrap_or_default(),
+            query.get("page").cloned().unwrap_or_default(),
+        ));
+    }
+    QUERIES.get_or_init(|| Arc::new(Mutex::new(Vec::new())));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = axum::Router::new().route(
+        "/api/v1/repos/Breadway/test/issues/7/comments",
+        axum::routing::get(comments),
+    );
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    let client = breadboard_server::forgejo::Forgejo::new(
+        reqwest::Client::new(),
+        &breadboard_server::config::ForgejoConfig {
+            base_url: format!("http://{addr}"),
+            api_token: "fake-token".into(),
+            ..Default::default()
+        },
+    );
+    let got = client.issue_comments("Breadway", "test", 7).await.unwrap();
+    assert_eq!(got.len(), 52);
+    assert_eq!(got.first().unwrap().id, 1);
+    assert_eq!(got[49].id, 50);
+    assert_eq!(got[50].id, 51);
+    assert_eq!(got.last().unwrap().id, 52);
+    let seen = QUERIES.get().unwrap().lock().unwrap().clone();
+    assert_eq!(
+        seen,
+        vec![
+            ("50".to_string(), "1".to_string()),
+            ("50".to_string(), "2".to_string())
+        ]
+    );
+}
+
+/// GitHub issue comments use per_page=100 and follow page increments until a
+/// short page instead of importing only the first page.
+#[tokio::test]
+async fn github_issue_comments_paginate_all_pages() {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    const TEST_KEY: &str = r#"-----BEGIN PRIVATE KEY-----
+MIIEvwIBADANBgkqhkiG9w0BAQEFAASCBKkwggSlAgEAAoIBAQCxMHz5A3gzphvN
+npdaEjrcmGnSi+GuNia/ImPP9J46mzTeOUsB4xDyitTVAYEPb5GbNaTOgGgMslAl
+qs/ezlRYmRNfNNtOYhHeb932YDbqNDwErCzKDODBAb/cmgvSKMS6Jz1qterY6wrN
+nDDdxHtelbJBAH3stLBQO2ypbtxP/uqU89MzWKPQlJDLFg/j9Im3mB1Aggd2FsfX
+OdZ4TDQtvvVmeHXvOyOI6SUmvQhEJwlROb5sh40a9ARKas7N32GLVsrK3LU9gVhF
+i78M+MWez3AP4CRAkPllr85szXuYOAvQBto9MV3nLsAnnES/a9wKzm/4AGwpjGOa
+Tby7zfiLAgMBAAECggEAVVxzMHGr9FHnXhEzgAh9Q+3HOU/7Sra6xuTV6gbCPaCt
+AQvf50pRTU91xiJB30JUBs56laNFvSwgMW1PVFrZRo+ERh8MMgBL9Hm3GGz0t7Kv
+YV7i+vnmQwVJPYkW/cl3MOkbjO+T8qmVHEXNQuFXv9LlO6x1fdX0hMqECEIor/5k
+ZOV9VPcZfLi67OuKWgaqKvN5vC5pp+RIvA77HWNYq4QRVMPQMlIGu7DzQBlkVNut
+0DVEyQ3EknGtnhov81C4G6dnLdSRaaJkEpVncN/KtGDhu7P1VsSXe0LRryAxQ3im
+Oj7SoziWUj3E0BlpBTUaUYJ83GPThDB/fPPxvVCENQKBgQDoCWxG5yY80pDaQ0+7
+nUWoA5p5RSIJpY3DiaXeBcZv4D/TUJrQciVThXhP1w8iNbC9whCU3fO7UN3WSsMu
+S7+FjKDhlJvJnlVI1338NOXFHsSFzsHzckEaeWX3eYxz3NrRqxzHYe6iK8wMr5de
+1Scr1bBfvHW1e6ewHnU076qyXQKBgQDDfQMxrOOhXptwVNOMMMhMtz22BIMIa/8f
+IXV5Q+yf3Gl3A2oFpviS0XOTB4Sj2JDkoxxTsHD/TcJ8Lk21lfr4nk1z7FP5FYCj
++5B+1U6x3UFVSZ87+B+E0xPFDjs9492ufcoNAH4FYqOk62UKpAuRq67VoXQuazXd
+LVqP4y34BwKBgQCMoWlmb6HVKylvn2wroV4ePlDZPvUqM5R/9mT48zcZhygnwqqR
+uxy0Siho+0bIzRGZcIzsLLkTxictQZKZ9H7XSiwXjCH/SF8YDsLkoIrBtawWDQGv
+soeSrBEItDpT3n8gpDyE+u3OjAzXg3SSnU1oW9LRsz8EBzXSoCMZOkiSYQKBgQCi
+Ru1W2EEh3MpFxnTR5FDxtg8pQLeRTy06J2lAIA2War61yATD6mZgYjSBsfT+mjE1
+St2h707t8BvpP/rMKVNr/OUovN68X4gpGBRL5UBtT9EDPplLi96GQT4hD35IExcb
+2VnXzzfNuqNDrRB0c9cStqTsvBkYy3CsSRDrbtfjEwKBgQDlHIm17FXEVo+PpU8o
+CQlUTCb65MOQFIg8DX7gfo4asfke2dav8pyR+nrzrkxv/kEviUiNmAgSdLAagg+Z
+I3vr/dXU6JaiT6fxvEqQNx88UE2AQ8+DH649i+glLl86EabbxNXZYObExHgRKqDT
+Zv0CpuG1TDY7olmTiKznUjLVCQ==
+-----END PRIVATE KEY-----
+"#;
+    type Queries = Arc<Mutex<Vec<(String, String)>>>;
+    static QUERIES: std::sync::OnceLock<Queries> = std::sync::OnceLock::new();
+    QUERIES.get_or_init(|| Arc::new(Mutex::new(Vec::new())));
+
+    async fn access_token() -> axum::Json<serde_json::Value> {
+        axum::Json(json!({ "token": "install-token", "expires_in": 3600 }))
+    }
+    async fn comments(
+        axum::extract::Query(query): axum::extract::Query<HashMap<String, String>>,
+    ) -> axum::Json<Vec<serde_json::Value>> {
+        QUERIES.get().unwrap().lock().unwrap().push((
+            query.get("per_page").cloned().unwrap_or_default(),
+            query.get("page").cloned().unwrap_or_default(),
+        ));
+        let page: usize = query.get("page").and_then(|p| p.parse().ok()).unwrap_or(1);
+        let count = match page {
+            1 => 100,
+            2 => 3,
+            _ => 0,
+        };
+        let start = if page == 1 { 1 } else { 101 };
+        let out = (start..start + count)
+            .map(|id| {
+                json!({
+                    "id": id,
+                    "body": format!("gh comment {id}"),
+                    "user": { "id": 77, "login": "octocat" },
+                    "created_at": "2026-12-18T00:00:00Z",
+                    "updated_at": "2026-12-18T00:00:00Z"
+                })
+            })
+            .collect();
+        axum::Json(out)
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = axum::Router::new()
+        .route(
+            "/app/installations/99/access_tokens",
+            axum::routing::post(access_token),
+        )
+        .route(
+            "/repos/acme/rocket/issues/7/comments",
+            axum::routing::get(comments),
+        );
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    let app = breadboard_server::github::GitHubApp::new(
+        reqwest::Client::new(),
+        &breadboard_server::config::GitHubConfig {
+            app_id: "123".into(),
+            client_id: "cid".into(),
+            client_secret: "csec".into(),
+            app_slug: "breadboard".into(),
+            private_key: TEST_KEY.into(),
+            private_key_path: None,
+            webhook_secret: String::new(),
+            api_url: format!("http://{addr}"),
+            web_url: "https://github.com".into(),
+        },
+    )
+    .unwrap();
+    let got = app.issue_comments(99, "acme", "rocket", 7).await.unwrap();
+    assert_eq!(got.len(), 103);
+    assert_eq!(got.first().unwrap().id, 1);
+    assert_eq!(got[99].id, 100);
+    assert_eq!(got[100].id, 101);
+    assert_eq!(got.last().unwrap().id, 103);
+    let seen = QUERIES.get().unwrap().lock().unwrap().clone();
+    assert_eq!(
+        seen,
+        vec![
+            ("100".to_string(), "1".to_string()),
+            ("100".to_string(), "2".to_string())
+        ]
+    );
 }
