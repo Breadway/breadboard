@@ -4303,6 +4303,17 @@ async fn upsert_agent_session(
     // has stopped heartbeating past the live window. A false WHERE clause
     // leaves the row untouched and rows_affected() == 0, which callers turn
     // into a name-taken refusal.
+    let mut tx = crate::db::begin_write(db).await?;
+    // Canonical uniqueness (BB-307): a space/hyphen variant of an identity
+    // owned by another user must not create a second owned name. Same-user
+    // updates of the same canonical identity remain allowed.
+    let canonical = canonical_agent_identity(name);
+    let owners = canonical_agent_owners_conn(&mut tx, &canonical).await?;
+    if canonical_identity_owned_by_other(&owners, user_id) {
+        return Err(AppError::Conflict(format!(
+            "agent identity '{canonical}' is already owned by another user"
+        )));
+    }
     let stale_before = (Utc::now() - chrono::Duration::seconds(AGENT_LIVE_SECS)).to_rfc3339();
     let result = sqlx::query(
         "INSERT INTO agent_sessions
@@ -4346,8 +4357,9 @@ async fn upsert_agent_session(
     .bind(user_id)
     .bind(ts)
     .bind(&stale_before)
-    .execute(db)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(result.rows_affected() > 0)
 }
 
@@ -4442,6 +4454,54 @@ fn alternatives_suffix(alternatives: &[String]) -> String {
 
 fn canonical_agent_identity(name: &str) -> String {
     names::normalize(name).replace(' ', "-")
+}
+
+/// Every owning user for a canonical agent identity across sessions,
+/// profiles, claims and bound agent tokens. `None` entries are identity rows
+/// with no owner (legacy session rows), which callers treat as a collision so
+/// a spoofed variant cannot inherit an unowned identity.
+async fn canonical_agent_owners_conn(
+    conn: &mut SqliteConnection,
+    canonical: &str,
+) -> AppResult<Vec<Option<i64>>> {
+    Ok(sqlx::query_scalar(
+        "SELECT user_id FROM (
+            SELECT user_id FROM agent_sessions
+             WHERE replace(lower(trim(agent_name)), ' ', '-') = ?1
+            UNION
+            SELECT user_id FROM agent_profiles
+             WHERE replace(lower(trim(agent_name)), ' ', '-') = ?1
+            UNION
+            SELECT claimed_by AS user_id FROM agent_claims
+             WHERE replace(lower(trim(agent_name)), ' ', '-') = ?1
+            UNION
+            SELECT user_id FROM api_tokens
+             WHERE principal_kind = 'agent'
+               AND principal_agent_name IS NOT NULL
+               AND trim(principal_agent_name) <> ''
+               AND replace(lower(trim(principal_agent_name)), ' ', '-') = ?1
+         )",
+    )
+    .bind(canonical)
+    .fetch_all(&mut *conn)
+    .await?)
+}
+
+/// Canonical owners of a named agent identity, across every identity table.
+pub(crate) async fn canonical_agent_owners(
+    db: &SqlitePool,
+    agent_name: &str,
+) -> AppResult<Vec<Option<i64>>> {
+    let mut conn = db.acquire().await?;
+    let canonical = canonical_agent_identity(agent_name);
+    canonical_agent_owners_conn(&mut conn, &canonical).await
+}
+
+/// True when the canonical identity already has an owner other than
+/// `user_id` (or an unowned legacy row). The legitimate owner refreshing or
+/// updating its own registration stays allowed.
+fn canonical_identity_owned_by_other(owners: &[Option<i64>], user_id: i64) -> bool {
+    owners.iter().any(|owner| *owner != Some(user_id))
 }
 
 async fn unavailable_agent_names_conn(
@@ -5179,6 +5239,14 @@ pub async fn ensure_agent_writable(
     let name = names::normalize(raw_name);
     validate_agent_name(&name)?;
 
+    let canonical = canonical_agent_identity(&name);
+    let owners = canonical_agent_owners(db, &name).await?;
+    if canonical_identity_owned_by_other(&owners, user_id) {
+        return Err(AppError::forbidden_msg(format!(
+            "agent identity '{canonical}' belongs to another user"
+        )));
+    }
+
     if let Some(session) = session_id {
         let existing = session_registered_names(db, session).await?;
         if !existing.is_empty() && !existing.contains(&name) {
@@ -5652,6 +5720,13 @@ pub async fn rename_agent(
     if known.contains(&new) {
         return Err(AppError::Conflict(format!(
             "agent name '{new}' is already in use"
+        )));
+    }
+    let canonical_new = canonical_agent_identity(&new);
+    let owners = canonical_agent_owners(db, &new).await?;
+    if canonical_identity_owned_by_other(&owners, user_id) {
+        return Err(AppError::Conflict(format!(
+            "agent identity '{canonical_new}' is already owned by another user"
         )));
     }
 

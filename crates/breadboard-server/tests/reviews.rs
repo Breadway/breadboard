@@ -400,6 +400,156 @@ async fn agent_reviewers_use_the_same_records_and_chat_push_path() {
 }
 
 #[tokio::test]
+async fn bystander_variant_registration_cannot_spoof_agent_review() {
+    let app = tu::spawn().await;
+    let c = reqwest::Client::new();
+    let base = format!("http://{}", app.addr);
+    let auth = format!("Bearer {}", app.token);
+    let key = project_and_issue(&base, &auth).await;
+
+    let requester_id = add_user_with_token(&app, 9, "requester", "requester-token-variant").await;
+    let requester_auth = "Bearer requester-token-variant";
+    let bystander_id = add_user_with_token(&app, 10, "bystander", "bystander-token-variant").await;
+    let bystander_auth = "Bearer bystander-token-variant";
+    let project_id: i64 = sqlx::query_scalar("SELECT id FROM projects WHERE key = 'BREAD'")
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO project_shares (project_id, user_id, role, created_at) VALUES (?1, ?2, 'editor', '2026-01-01T00:00:00Z')",
+    )
+    .bind(project_id)
+    .bind(requester_id)
+    .execute(&app.db)
+    .await
+    .unwrap();
+
+    let registered: Value = c
+        .post(format!("{base}/api/agents/register"))
+        .header("authorization", &auth)
+        .json(&json!({ "agent_name": "Zesty Rye", "session_id": "ses_owner" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(registered["agent_name"], "zesty rye");
+
+    let created: Value = c
+        .post(format!("{base}/api/issues/{key}/reviews"))
+        .header("authorization", requester_auth)
+        .json(&json!({
+            "reviewer": "Zesty Rye",
+            "pr_number": 43,
+            "pr_repo": "Breadway/breadboard"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(created["reviewer_kind"], "agent");
+    let id = created["id"].as_i64().unwrap();
+
+    // A bystander cannot register the alternate space/hyphen spelling of an
+    // agent identity owned by another user.
+    let variant = c
+        .post(format!("{base}/api/agents/register"))
+        .header("authorization", bystander_auth)
+        .json(&json!({ "agent_name": "zesty-rye", "session_id": "ses_bystander" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(variant.status(), 409);
+    let leaked: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM agent_sessions WHERE lower(agent_name) = 'zesty-rye' AND user_id = ?1",
+    )
+    .bind(bystander_id)
+    .fetch_one(&app.db)
+    .await
+    .unwrap();
+    assert_eq!(
+        leaked, 0,
+        "refused variant registration must not leave a row"
+    );
+
+    for presented in ["Zesty Rye", "zesty-rye"] {
+        let forged = c
+            .patch(format!("{base}/api/reviews/{id}"))
+            .header("authorization", bystander_auth)
+            .json(&json!({ "state": "approved", "agent_name": presented }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(forged.status(), 403, "forged name {presented}");
+    }
+
+    // Defense in depth: even a legacy duplicate identity record owned by the
+    // bystander cannot authorize the outcome while the owner also holds the
+    // canonical identity.
+    sqlx::query(
+        "INSERT INTO agent_profiles (user_id, agent_name, message, updated_at)
+         VALUES (?1, 'zesty-rye', 'legacy duplicate', ?2)",
+    )
+    .bind(bystander_id)
+    .bind(Utc::now().to_rfc3339())
+    .execute(&app.db)
+    .await
+    .unwrap();
+    let legacy = c
+        .patch(format!("{base}/api/reviews/{id}"))
+        .header("authorization", bystander_auth)
+        .json(&json!({ "state": "approved", "agent_name": "zesty-rye" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(legacy.status(), 403);
+    sqlx::query("DELETE FROM agent_profiles WHERE user_id = ?1 AND agent_name = 'zesty-rye'")
+        .bind(bystander_id)
+        .execute(&app.db)
+        .await
+        .unwrap();
+
+    let still: Value = c
+        .get(format!("{base}/api/issues/{key}/reviews"))
+        .header("authorization", &auth)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(still[0]["state"], "requested");
+
+    // The legitimate owner can refresh its registration and register its own
+    // variant spelling (same user, same canonical identity).
+    for (name, session) in [("Zesty Rye", "ses_owner"), ("zesty-rye", "ses_owner_alt")] {
+        let updated = c
+            .post(format!("{base}/api/agents/register"))
+            .header("authorization", &auth)
+            .json(&json!({ "agent_name": name, "session_id": session }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(updated.status(), 200, "owner update {name}");
+    }
+
+    let ok: Value = c
+        .patch(format!("{base}/api/reviews/{id}"))
+        .header("authorization", &auth)
+        .json(&json!({ "state": "approved", "agent_name": "zesty-rye" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ok["state"], "approved");
+}
+
+#[tokio::test]
 async fn issue_and_outstanding_filters_compose() {
     let app = tu::spawn().await;
     let c = reqwest::Client::new();

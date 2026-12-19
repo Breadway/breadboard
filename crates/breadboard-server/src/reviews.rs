@@ -144,13 +144,15 @@ async fn canonical_agent_name(db: &SqlitePool, agent_name: &str) -> AppResult<Op
     .await?)
 }
 
-/// Whether a human account owns the named agent, matching either spelling of
-/// a space/hyphen separator. Used when a human credential presents an agent
-/// name to record that agent reviewer's outcome.
+/// Whether a human account is the unique owner of the named agent's canonical
+/// identity across sessions, profiles, claims and bound agent tokens. Owning
+/// one spelling is not enough if another user (or an unowned legacy row) also
+/// holds the canonical identity; this is the stronger proof available in the
+/// existing schema. Used when a human credential presents an agent name to
+/// record that agent reviewer's outcome.
 async fn user_owns_agent(db: &SqlitePool, user_id: i64, agent_name: &str) -> AppResult<bool> {
-    let wanted = normalize_agent(agent_name);
-    let owned = store::owned_agent_names(db, user_id).await?;
-    Ok(owned.iter().any(|name| normalize_agent(name) == wanted))
+    let owners = store::canonical_agent_owners(db, agent_name).await?;
+    Ok(!owners.is_empty() && owners.iter().all(|owner| *owner == Some(user_id)))
 }
 
 /// The owner user for an agent name, if any. Mirrors `store::agent_owners`
