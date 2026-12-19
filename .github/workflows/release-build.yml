@@ -11,6 +11,7 @@ name: release build
 on:
   push:
     tags: ["v*", "!v*-rc.*"]
+    branches: ['fix/infra-327-breadboard-builds']
   workflow_dispatch:
     inputs:
       version:
@@ -49,6 +50,17 @@ jobs:
           set -euo pipefail
           if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
             echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+            BASE_VERSION="${GITHUB_REF_NAME#v}"
+            BASE_VERSION="${BASE_VERSION%%-rc.*}"
+            python3 - "$BASE_VERSION" <<'PY'
+          import sys, tomllib
+          for path in ['Cargo.toml', 'apps/desktop/Cargo.toml']:
+              with open(path, 'rb') as source:
+                  manifest = tomllib.load(source)
+              version = manifest.get('workspace', {}).get('package', manifest.get('package', {}))['version']
+              if version != sys.argv[1]:
+                  raise SystemExit(f'{path} version does not match release tag')
+          PY
           else
             echo "VERSION=0.0.0-manual" >> "$GITHUB_ENV"
           fi
