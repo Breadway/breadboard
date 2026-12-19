@@ -216,6 +216,52 @@ async fn github_webhook_imports_issues_and_comments() {
     assert_eq!(detail["comments"].as_array().unwrap().len(), 1);
     assert_eq!(detail["comments"][0]["body"], "first comment");
 
+    // Deleting the comment on GitHub removes the synced local row.
+    let deleted_comment = json!({
+        "action": "deleted",
+        "issue": {
+            "number": 1,
+            "title": "from github",
+            "body": "hello from the other host",
+            "state": "open",
+            "created_at": "2026-12-01T00:00:00Z",
+            "updated_at": "2026-12-01T00:00:00Z"
+        },
+        "comment": {
+            "id": 9001,
+            "body": "first comment",
+            "user": { "id": 77, "login": "octocat" },
+            "created_at": "2026-12-01T00:01:00Z",
+            "updated_at": "2026-12-01T00:01:00Z"
+        },
+        "repository": { "full_name": "acme/rocket" }
+    })
+    .to_string();
+    let mut req = c.post(format!("{base}/webhooks/github"));
+    for (k, v) in github_headers(
+        "issue_comment",
+        tu::sign_with(GH_SECRET, deleted_comment.as_bytes()),
+    ) {
+        req = req.header(k, v);
+    }
+    assert_eq!(
+        req.body(deleted_comment).send().await.unwrap().status(),
+        200
+    );
+    let detail: Value = c
+        .get(format!("{base}/api/issues/GH-1"))
+        .header("authorization", format!("Bearer {}", app.token))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        detail["comments"].as_array().unwrap().is_empty(),
+        "deleted GitHub comment webhook removes the synced row"
+    );
+
     // A bad signature is rejected before any work happens.
     let mut req = c.post(format!("{base}/webhooks/github"));
     for (k, v) in github_headers("issues", "deadbeef".to_string()) {
