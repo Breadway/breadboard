@@ -1661,3 +1661,135 @@ async fn reconcile_passes_do_not_overlap() {
         "the second pass is skipped while the first holds the lock"
     );
 }
+
+/// Reconcile fetches comments for changed issues; a transient comments fetch
+/// failure leaves the cursor unadvanced so the next pass retries and imports
+/// the comment a webhook never delivered.
+#[tokio::test]
+async fn reconcile_imports_comments_for_changed_issues() {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    #[derive(Clone)]
+    struct Fake {
+        issues: Arc<Vec<serde_json::Value>>,
+        fail_comments: Arc<AtomicBool>,
+        comment_calls: Arc<AtomicUsize>,
+    }
+
+    async fn list_issues(
+        axum::extract::State(fake): axum::extract::State<Fake>,
+        axum::extract::Query(query): axum::extract::Query<HashMap<String, String>>,
+    ) -> axum::Json<Vec<serde_json::Value>> {
+        let since = query
+            .get("since")
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .map(|d| d.with_timezone(&Utc));
+        let out = fake
+            .issues
+            .iter()
+            .filter(|issue| {
+                let Some(since) = since else { return true };
+                issue["updated_at"]
+                    .as_str()
+                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                    .is_some_and(|updated| updated.with_timezone(&Utc) >= since)
+            })
+            .cloned()
+            .collect();
+        axum::Json(out)
+    }
+
+    async fn issue_comments(
+        axum::extract::State(fake): axum::extract::State<Fake>,
+    ) -> (axum::http::StatusCode, axum::Json<serde_json::Value>) {
+        fake.comment_calls.fetch_add(1, Ordering::SeqCst);
+        if fake.fail_comments.load(Ordering::SeqCst) {
+            return (
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                axum::Json(json!({ "message": "try again" })),
+            );
+        }
+        let created = "2026-12-18T00:00:00Z";
+        (
+            axum::http::StatusCode::OK,
+            axum::Json(json!([{
+                "id": 77,
+                "body": "recovered comment",
+                "user": {
+                    "id": 88,
+                    "login": "remote-dev",
+                    "full_name": "Remote Dev",
+                    "avatar_url": null
+                },
+                "created_at": created,
+                "updated_at": created
+            }])),
+        )
+    }
+
+    let stamp = (Utc::now() - Duration::seconds(60)).to_rfc3339();
+    let fake = Fake {
+        issues: Arc::new(vec![json!({
+            "number": 700,
+            "title": "comment recovery",
+            "body": "",
+            "state": "open",
+            "created_at": stamp,
+            "updated_at": stamp
+        })]),
+        fail_comments: Arc::new(AtomicBool::new(true)),
+        comment_calls: Arc::new(AtomicUsize::new(0)),
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = axum::Router::new()
+        .route(
+            "/api/v1/repos/Breadway/test/issues",
+            axum::routing::get(list_issues),
+        )
+        .route(
+            "/api/v1/repos/Breadway/test/issues/{number}/comments",
+            axum::routing::get(issue_comments),
+        )
+        .with_state(fake.clone());
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+
+    let app =
+        common::spawn_with_forgejo(Some((format!("http://{addr}"), "fake-token".into()))).await;
+    let repo = "Breadway/test";
+    ensure_repo_and_project(&app, repo, "TST").await;
+
+    sync::reconcile_once(&app.state).await.unwrap();
+    assert_eq!(fake.comment_calls.load(Ordering::SeqCst), 1);
+    let last_synced: Option<String> = sqlx::query_scalar(
+        "SELECT last_synced_at FROM repo_sync_state
+         WHERE provider = 'forgejo' AND forgejo_repo = ?1",
+    )
+    .bind(repo)
+    .fetch_one(&app.db)
+    .await
+    .unwrap();
+    assert!(
+        last_synced.is_none(),
+        "a failed comments fetch must leave the cursor unadvanced, got {last_synced:?}"
+    );
+    let issue =
+        store::find_issue_by_forgejo(&app.db, breadboard_core::GitProvider::Forgejo, repo, 700)
+            .await
+            .unwrap()
+            .expect("issue imported on the first pass");
+    assert!(store::list_comments(&app.db, issue.id).await.unwrap().is_empty());
+
+    fake.fail_comments.store(false, Ordering::SeqCst);
+    sync::reconcile_once(&app.state).await.unwrap();
+    let comments = store::list_comments(&app.db, issue.id).await.unwrap();
+    assert_eq!(comments.len(), 1);
+    assert_eq!(comments[0].external_id, Some(77));
+    assert_eq!(comments[0].body, "recovered comment");
+    assert_eq!(comments[0].author_login.as_deref(), Some("remote-dev"));
+    assert!(comments[0].author_id.is_some());
+}

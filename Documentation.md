@@ -1062,8 +1062,11 @@ webhooks → `POST /webhooks/forgejo`, HMAC-verified against
 
 **Reconcile:** every `forgejo.reconcile_interval_mins` minutes, per enabled repo,
 `GET .../issues?since=<repo_sync_state.last_synced_at>&state=all` (paginated,
-issues **and** PRs); apply anything the webhook path missed, then advance
-`last_synced_at`. `POST /api/sync/reconcile` runs a pass on demand.
+issues **and** PRs); apply anything the webhook path missed, fetch and upsert
+comments for the changed issues (capped per pass, advancing the cursor through
+the handled prefix when capped), then advance `last_synced_at`. A failed
+comments fetch leaves `last_synced_at` unchanged so the next pass retries.
+`POST /api/sync/reconcile` runs a pass on demand.
 
 **Writeback:** with `forgejo.api_token` set:
 
@@ -1121,8 +1124,9 @@ recognises it two ways and never duplicates it:
 A comment that originates in Forgejo is inserted once (keyed by `external_id`)
 and is never written back: only `POST /api/issues/{key}/comments` triggers
 writeback, and the webhook path does not. Redelivery and edits (same Forgejo id,
-new body) update the row in place. Known gaps: comment deletions and comments on
-an issue whose creation webhook was missed are not reconciled (webhook only).
+new body) update the row in place. Reconcile also re-fetches and upserts
+comments for changed issues, covering missed comment webhooks and comments on
+an issue imported late. Known gap: comment deletions are not reconciled.
 
 **Scope:** only repos in `repo_sync_state` with `enabled = 1`, each mapped to a
 project via `projects.forgejo_repo` (`POST /api/repos`). Issues in an enabled

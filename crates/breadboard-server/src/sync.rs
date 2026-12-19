@@ -25,6 +25,10 @@ fn parse_ts(s: &str) -> Option<DateTime<Utc>> {
         .map(|d| d.with_timezone(&Utc))
 }
 
+/// Maximum changed issues whose comments one repo fetches per reconcile pass.
+/// A larger pass advances the cursor only through the issues it handled.
+const MAX_RECONCILE_COMMENT_ISSUES: usize = 100;
+
 /// Forgejo only tracks open/closed; breadboard's finer statuses survive except
 /// across the done boundary. `pub` for tests.
 pub fn map_status(fg_closed: bool, current: Status) -> Status {
@@ -636,6 +640,23 @@ pub async fn apply_comment(
     Ok(())
 }
 
+/// Reconciled comments for one changed remote issue.
+async fn sync_issue_comments(
+    state: &AppState,
+    client: &crate::git::GitClient,
+    provider: GitProvider,
+    repo: &str,
+    number: i64,
+) -> anyhow::Result<usize> {
+    let (owner, name) = split_repo(repo)?;
+    let comments = client.issue_comments(owner, name, number).await?;
+    let count = comments.len();
+    for comment in &comments {
+        apply_comment(state, provider, repo, number, comment).await?;
+    }
+    Ok(count)
+}
+
 /// Push a breadboard change back to Forgejo. Called after a successful PATCH.
 /// The webhook echo this generates is absorbed by the equality check in
 /// [`apply_issue`].
@@ -1071,10 +1092,81 @@ pub async fn reconcile_once(state: &AppState) -> anyhow::Result<()> {
                         tracing::warn!(%repo, number = fg.number, error = %e, "reconcile apply failed");
                     }
                 }
-                store::set_repo_synced_at(&state.db, provider, &repo, &started)
-                    .await
-                    .ok();
-                tracing::info!(%repo, provider = provider.as_str(), count, "reconcile pass complete");
+
+                // Reconcile comments for the issues that changed since the
+                // cursor. Order by remote updated_at so a pass capped at
+                // MAX_RECONCILE_COMMENT_ISSUES can advance the cursor through
+                // the handled prefix without skipping the rest forever.
+                let epoch = DateTime::<Utc>::from_timestamp(0, 0).unwrap_or_default();
+                let mut comment_targets: Vec<(DateTime<Utc>, String, i64)> = issues
+                    .iter()
+                    .map(|fg| {
+                        (
+                            parse_ts(&fg.updated_at).unwrap_or(epoch),
+                            fg.updated_at.clone(),
+                            fg.number,
+                        )
+                    })
+                    .collect();
+                comment_targets.sort_by(|a, b| a.0.cmp(&b.0).then(a.2.cmp(&b.2)));
+                let mut end = comment_targets.len().min(MAX_RECONCILE_COMMENT_ISSUES);
+                if end > 0 && end < comment_targets.len() {
+                    // Include every issue tied at the boundary timestamp so
+                    // the next inclusive `since` pass cannot split the group.
+                    let boundary = comment_targets[end - 1].0;
+                    while end < comment_targets.len() && comment_targets[end].0 == boundary {
+                        end += 1;
+                    }
+                    // If that whole prefix shares one timestamp and more
+                    // issues remain, include the next timestamp group too so
+                    // the cursor moves forward rather than repeating the same
+                    // capped prefix forever.
+                    if end < comment_targets.len()
+                        && comment_targets[0].0 == comment_targets[end - 1].0
+                    {
+                        let next = comment_targets[end].0;
+                        while end < comment_targets.len() && comment_targets[end].0 == next {
+                            end += 1;
+                        }
+                    }
+                }
+                let truncated = end < comment_targets.len();
+                let mut comment_failed = false;
+                for (_, _, number) in &comment_targets[..end] {
+                    if let Err(e) =
+                        sync_issue_comments(state, &client, provider, &repo, *number).await
+                    {
+                        comment_failed = true;
+                        tracing::warn!(%repo, number, error = %e, "reconcile comments failed");
+                    }
+                }
+                if comment_failed {
+                    // Keep the previous cursor so the next pass retries the
+                    // issue and its comments.
+                    tracing::warn!(
+                        %repo,
+                        provider = provider.as_str(),
+                        count,
+                        "reconcile comments failed; leaving cursor unchanged"
+                    );
+                } else if truncated {
+                    let cursor = &comment_targets[end - 1].1;
+                    store::set_repo_synced_at(&state.db, provider, &repo, cursor)
+                        .await
+                        .ok();
+                    tracing::info!(
+                        %repo,
+                        provider = provider.as_str(),
+                        count,
+                        comments = end,
+                        "reconcile pass handled a partial comment batch"
+                    );
+                } else {
+                    store::set_repo_synced_at(&state.db, provider, &repo, &started)
+                        .await
+                        .ok();
+                    tracing::info!(%repo, provider = provider.as_str(), count, "reconcile pass complete");
+                }
             }
             Err(e) => tracing::warn!(%repo, error = %e, "reconcile fetch failed"),
         }
