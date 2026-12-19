@@ -32,6 +32,7 @@ pub mod shutdown;
 pub mod store;
 pub mod summary;
 pub mod sync;
+pub mod timestamps;
 pub mod uploads;
 pub mod usage;
 pub mod webhook;
