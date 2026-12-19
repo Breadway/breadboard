@@ -1149,6 +1149,27 @@ async fn hydrate(db: &SqlitePool, r: IssueRow) -> AppResult<Issue> {
     Ok(issue)
 }
 
+/// [`hydrate`] on a caller-held connection so a write transaction reads the
+/// row, labels, links and latest handoff within its lock.
+async fn hydrate_conn(conn: &mut SqliteConnection, r: IssueRow) -> AppResult<Issue> {
+    let labels: Vec<String> =
+        sqlx::query_scalar("SELECT label FROM issue_labels WHERE issue_id = ?1 ORDER BY label")
+            .bind(r.id)
+            .fetch_all(&mut *conn)
+            .await?;
+
+    let link_rows: Vec<(i64, String)> =
+        sqlx::query_as("SELECT target_id, kind FROM issue_links WHERE issue_id = ?1")
+            .bind(r.id)
+            .fetch_all(&mut *conn)
+            .await?;
+
+    let last_handoff = latest_handoff_conn(conn, r.id).await?;
+    let mut issue = finish_issue(r, labels, link_rows);
+    issue.last_handoff = last_handoff;
+    Ok(issue)
+}
+
 /// Hydrate a page in two grouped queries instead of two per row. A list of N
 /// issues costs 3 queries total (base select, labels, links), so the request
 /// cost no longer grows with the page size (BB-126).
@@ -1316,6 +1337,20 @@ pub async fn latest_handoff(db: &SqlitePool, issue_id: i64) -> AppResult<Option<
     Ok(row.map(Into::into))
 }
 
+async fn latest_handoff_conn(
+    conn: &mut SqliteConnection,
+    issue_id: i64,
+) -> AppResult<Option<HandoffNote>> {
+    let row: Option<HandoffRow> = sqlx::query_as(&format!(
+        "SELECT {HANDOFF_COLS} FROM handoff_notes h JOIN issues i ON i.id = h.issue_id \
+          WHERE h.issue_id = ?1 ORDER BY h.created_at DESC, h.id DESC LIMIT 1"
+    ))
+    .bind(issue_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(row.map(Into::into))
+}
+
 /// Handoff history for an issue, newest first.
 pub async fn list_issue_handoffs(
     db: &SqlitePool,
@@ -1442,6 +1477,18 @@ pub async fn get_issue_by_key(db: &SqlitePool, key: &str) -> AppResult<Issue> {
         .await?
         .ok_or(AppError::NotFound)?;
     hydrate(db, row).await
+}
+
+/// [`get_issue_by_key`] on a caller-held connection so a write transaction
+/// snapshots the before row after acquiring its write lock.
+pub async fn get_issue_by_key_conn(conn: &mut SqliteConnection, key: &str) -> AppResult<Issue> {
+    let row: Option<IssueRow> =
+        sqlx::query_as(&format!("SELECT {ISSUE_COLS} FROM issues WHERE key = ?1"))
+            .bind(key)
+            .fetch_optional(&mut *conn)
+            .await?;
+    let row = row.ok_or(AppError::NotFound)?;
+    hydrate_conn(conn, row).await
 }
 
 /// Default page size for `GET /api/issues`; keeps a browser tab or CLI from
@@ -1700,10 +1747,13 @@ pub async fn update_issue(
     actor_id: Option<i64>,
     source: SyncSource,
 ) -> AppResult<Issue> {
+    // Take the write lock before reading the before row so the diff and the
+    // review gate are computed from the row as it exists under the lock.
+    let mut tx = crate::db::begin_write(db).await?;
     if source == SyncSource::Breadboard {
         patch.validate().map_err(AppError::BadRequest)?;
     }
-    let before = get_issue_by_key(db, key).await?;
+    let before = get_issue_by_key_conn(&mut tx, key).await?;
 
     // Review requests gate `done` the same way CI does: only an approved
     // request clears the card. A user-facing mutation is refused with a
@@ -1711,9 +1761,9 @@ pub async fn update_issue(
     // close cannot bypass an outstanding review.
     let review_hold = patch.status == Some(Status::Done)
         && before.status != Status::Done
-        && crate::reviews::has_outstanding(db, before.id).await?;
+        && crate::reviews::has_outstanding_on(&mut tx, before.id).await?;
     if review_hold && source == SyncSource::Breadboard {
-        let reviewer = crate::reviews::first_outstanding(db, before.id)
+        let reviewer = crate::reviews::first_outstanding_on(&mut tx, before.id)
             .await?
             .map(|r| format!("{} ({})", r.reviewer, r.state.as_str()))
             .unwrap_or_else(|| "a reviewer".to_string());
@@ -1723,7 +1773,6 @@ pub async fn update_issue(
         )));
     }
 
-    let mut tx = crate::db::begin_write(db).await?;
     if let Some(Some(assignee_id)) = patch.assignee_id {
         let exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE id = ?1")
             .bind(assignee_id)
