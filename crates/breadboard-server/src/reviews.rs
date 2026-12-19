@@ -86,7 +86,7 @@ impl ReviewRow {
 }
 
 fn now_rfc3339() -> String {
-    Utc::now().to_rfc3339()
+    crate::timestamps::now()
 }
 
 fn parse_ts(s: &str) -> DateTime<Utc> {
@@ -450,7 +450,7 @@ pub async fn escalate_stale(
     db: &SqlitePool,
     now: DateTime<Utc>,
 ) -> AppResult<Vec<ReviewRequestRecord>> {
-    let cutoff = (now - chrono::Duration::seconds(REVIEW_ESCALATION_SECS)).to_rfc3339();
+    let cutoff = crate::timestamps::format(now - chrono::Duration::seconds(REVIEW_ESCALATION_SECS));
     let ids: Vec<i64> = sqlx::query_scalar(
         "UPDATE review_requests
             SET escalated_at = ?1
@@ -459,7 +459,7 @@ pub async fn escalate_stale(
             AND updated_at <= ?2
         RETURNING id",
     )
-    .bind(now.to_rfc3339())
+    .bind(crate::timestamps::format(now))
     .bind(cutoff)
     .fetch_all(db)
     .await?;

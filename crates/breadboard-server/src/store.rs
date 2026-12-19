@@ -24,13 +24,21 @@ use crate::error::{AppError, AppResult};
 use crate::names;
 
 fn now_rfc3339() -> String {
-    Utc::now().to_rfc3339()
+    crate::timestamps::now()
 }
 
 fn parse_ts(s: &str) -> DateTime<Utc> {
-    DateTime::parse_from_rfc3339(s)
-        .map(|dt| dt.with_timezone(&Utc))
-        .unwrap_or_else(|_| Utc::now())
+    match DateTime::parse_from_rfc3339(s) {
+        Ok(dt) => dt.with_timezone(&Utc),
+        Err(error) => {
+            tracing::warn!(
+                value = %s,
+                %error,
+                "store: invalid RFC3339 timestamp; using now"
+            );
+            Utc::now()
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -4314,7 +4322,8 @@ async fn upsert_agent_session(
             "agent identity '{canonical}' is already owned by another user"
         )));
     }
-    let stale_before = (Utc::now() - chrono::Duration::seconds(AGENT_LIVE_SECS)).to_rfc3339();
+    let stale_before =
+        crate::timestamps::format(Utc::now() - chrono::Duration::seconds(AGENT_LIVE_SECS));
     let result = sqlx::query(
         "INSERT INTO agent_sessions
             (agent_name, session_id, session_title, parent_session_id, parent_agent_name,
@@ -5109,7 +5118,7 @@ pub async fn pending_agent_launch(
     agent_name: &str,
     within_secs: i64,
 ) -> AppResult<Option<AgentLaunchRecord>> {
-    let since = (Utc::now() - chrono::Duration::seconds(within_secs)).to_rfc3339();
+    let since = crate::timestamps::format(Utc::now() - chrono::Duration::seconds(within_secs));
     let row: Option<AgentLaunchRow> = sqlx::query_as(
         "SELECT id, agent_name, machine, area, model, persistent, restart_policy, status,
                 session_id, error, requested_by_login, created_at, updated_at
@@ -7018,9 +7027,9 @@ pub async fn create_chat_pushes(
                 .fetch_all(db)
                 .await?
             } else {
-                let cutoff = (Utc::now()
-                    - chrono::Duration::minutes(everyone_active_minutes as i64))
-                .to_rfc3339();
+                let cutoff = crate::timestamps::format(
+                    Utc::now() - chrono::Duration::minutes(everyone_active_minutes as i64),
+                );
                 sqlx::query_as(
                     "SELECT DISTINCT user_id, agent_name FROM (
                         SELECT user_id, lower(agent_name) AS agent_name FROM agent_profiles
@@ -7861,4 +7870,48 @@ pub async fn ensure_seed(db: &SqlitePool) -> anyhow::Result<()> {
         tracing::info!("no projects yet: create one with POST /api/projects before filing issues");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_ts;
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
+
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Capture {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn parse_ts_warns_on_corrupt_timestamp() {
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let writer_buf = buf.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || Capture(writer_buf.clone()))
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+        let before = chrono::Utc::now();
+        let parsed = tracing::subscriber::with_default(subscriber, || parse_ts("not-a-timestamp"));
+        let after = chrono::Utc::now();
+        assert!(parsed >= before && parsed <= after);
+        let logs = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+        assert!(
+            logs.contains("invalid RFC3339 timestamp"),
+            "expected a warning, got: {logs}"
+        );
+        assert!(
+            logs.contains("not-a-timestamp"),
+            "warning should name the bad value, got: {logs}"
+        );
+    }
 }
