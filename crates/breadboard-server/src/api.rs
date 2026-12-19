@@ -1323,6 +1323,34 @@ async fn require_chat_room_access(
     Ok(())
 }
 
+/// Uploads inherit the visibility of the room their message belongs to; an
+/// unattached upload is visible only to its uploader. Missing access is a 404
+/// so sequential ids cannot be enumerated as proof an upload exists.
+async fn require_chat_upload_access(
+    app: &AppState,
+    user: &breadboard_core::User,
+    stored: &store::StoredUpload,
+) -> AppResult<()> {
+    if auth::is_instance_owner(app, user.id).await? {
+        return Ok(());
+    }
+    if let Some(message_id) = stored.message_id {
+        let message = store::get_chat_message(&app.db, message_id)
+            .await?
+            .ok_or(AppError::NotFound)?;
+        let room = store::get_chat_room(&app.db, message.room_id).await?;
+        return match require_chat_room_access(app, user, &room).await {
+            Ok(()) => Ok(()),
+            Err(AppError::Forbidden) => Err(AppError::NotFound),
+            Err(other) => Err(other),
+        };
+    }
+    if stored.uploader_user_id == Some(user.id) {
+        return Ok(());
+    }
+    Err(AppError::NotFound)
+}
+
 async fn resolve_chat_room(
     app: &AppState,
     room: Option<&str>,
@@ -1986,10 +2014,11 @@ pub async fn upload_chat_file_base64(
 
 pub async fn get_chat_upload(
     State(app): State<AppState>,
-    _user: AuthUser,
+    user: AuthUser,
     Path(id): Path<i64>,
 ) -> AppResult<Response> {
     let stored = store::get_chat_upload(&app.db, id).await?;
+    require_chat_upload_access(&app, &user.0, &stored).await?;
     let path = app.config.uploads_dir().join(&stored.path);
     let body = crate::files::stream_file_body(&path)
         .await
