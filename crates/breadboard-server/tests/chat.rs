@@ -345,6 +345,57 @@ async fn uploads_attach_to_messages() {
     assert_eq!(reuse.status(), 400);
 }
 
+/// Multipart uploads stream through a spool file and download in chunks, so a
+/// payload larger than one stream chunk round-trips byte for byte.
+#[tokio::test]
+async fn multipart_upload_streams_large_payload_and_downloads_intact() {
+    let app = tu::spawn().await;
+    let c = reqwest::Client::new();
+    let base = format!("http://{}", app.addr);
+    let auth = format!("Bearer {}", app.token);
+
+    let payload: Vec<u8> = (0..150_000).map(|i| (i % 251) as u8).collect();
+    let boundary = "----bb332stream";
+    let mut body = Vec::new();
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"blob.bin\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(&payload);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+    let upload: Value = c
+        .post(format!("{base}/api/chat/uploads"))
+        .header("authorization", &auth)
+        .header(
+            "content-type",
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(body)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let upload_id = upload["id"].as_i64().unwrap();
+    assert_eq!(upload["size"], payload.len() as i64);
+
+    let downloaded = c
+        .get(format!("{base}/api/chat/uploads/{upload_id}"))
+        .header("authorization", &auth)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(downloaded.status(), 200);
+    assert_eq!(
+        downloaded.bytes().await.unwrap().as_ref(),
+        payload.as_slice()
+    );
+}
+
 /// Read cursors: unread counts drop when a room is read, and your own
 /// messages never count as unread.
 #[tokio::test]

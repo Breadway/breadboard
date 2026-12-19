@@ -18,6 +18,7 @@ pub mod device;
 pub mod dispatch;
 pub mod dto;
 pub mod error;
+pub mod files;
 pub mod forgejo;
 pub mod git;
 pub mod github;
