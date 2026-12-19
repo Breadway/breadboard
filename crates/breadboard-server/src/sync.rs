@@ -4,9 +4,9 @@
 //! Conflict model: per-field, the side with the newer issue-level `updated_at`
 //! wins, and a value that already matches is a no-op (this absorbs the webhook
 //! echo of our own writeback). Every applied change is logged to `sync_log` by
-//! the store layer. A reconcile pass (not the webhook fast path) that finds a
-//! field the two sides disagree on also emits a `sync.drift` event, carrying
-//! both values and the winning side: the live signal that a webhook was missed.
+//! the store layer. Any inbound diff (webhook fast path or reconcile pass) also
+//! emits a `sync.drift` event carrying both values and the winning side, so a
+//! last-write-wins overwrite of a concurrent edit stays visible and recoverable.
 
 use anyhow::Context;
 use breadboard_core::{BoardEvent, GitProvider, Issue, IssueType, Project, Status, SyncSource};
@@ -485,9 +485,10 @@ pub async fn apply_issue(
         _ => true,
     };
 
-    // Diff the mapped fields. On a reconcile pass (not the webhook fast path),
-    // any field the two sides disagree on is drift: a webhook the fast path
-    // missed. Record it with both values and the winning side; Forgejo's value
+    // Diff the mapped fields. Any field the two sides disagree on is a
+    // conflict: record it with both values and the winning side, on both the
+    // reconcile pass and the webhook fast path, so a whole-issue last-writer
+    // overwrite is visible and recoverable instead of silent. Forgejo's value
     // is still applied when Forgejo is the newer side.
     let mut patch = IssuePatch::default();
     let is_reconcile = source == SyncSource::ForgejoReconcile;
@@ -506,14 +507,12 @@ pub async fn apply_issue(
                 if fg_newer {
                     $apply
                 }
-                if is_reconcile {
-                    drift.push(Drift {
-                        field: $name,
-                        breadboard_value: $bb,
-                        forgejo_value: $fg,
-                        fg_won: fg_newer,
-                    });
-                }
+                drift.push(Drift {
+                    field: $name,
+                    breadboard_value: $bb,
+                    forgejo_value: $fg,
+                    fg_won: fg_newer,
+                });
             }
         };
     }

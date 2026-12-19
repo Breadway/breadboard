@@ -1124,12 +1124,13 @@ sha256 and character count so the audit table does not duplicate whole bodies. W
 the newer side its value is applied; when breadboard is the newer side no change
 is applied and writeback (or the next breadboard edit) resolves it.
 
-**Drift signal:** when the *reconcile* pass (not the webhook fast path) finds a
-field the two sides disagree on, a `sync.drift` event fires in addition to the
-`sync_log` row: it carries `field`, both values, the winning side, and a
-timestamp. This is the live signal that a webhook was missed. It fires whether
-Forgejo or breadboard won the field. The webhook path stays silent: an
-out-of-order webhook is not a missed one.
+**Drift signal:** when an inbound sync (webhook fast path or reconcile pass)
+finds a field the two sides disagree on, a `sync.drift` event fires in
+addition to the `sync_log` row (when applied): it carries `field`, both values,
+the winning side, and a timestamp. Because conflict resolution is whole-issue
+last-writer-wins, this keeps overwritten concurrent edits visible and
+recoverable on both paths; the echo of a writeback differs in no fields and
+stays silent.
 
 **Comment echo suppression:** a breadboard-authored comment is stored with a
 null `external_id`, then writeback records the Forgejo comment id on it. When

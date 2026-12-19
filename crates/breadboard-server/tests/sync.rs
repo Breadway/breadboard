@@ -881,8 +881,8 @@ async fn reconcile_drift_signals_a_missed_webhook() {
         "breadboard's value is kept"
     );
 
-    // 3. The webhook fast path never emits drift, even for an out-of-order
-    //    (stale) webhook: that is not a missed webhook.
+    // 3. The webhook fast path now also signals divergence: an out-of-order
+    //    (stale) webhook is still visible as drift with breadboard winning.
     let mut ooo = fg.clone();
     ooo.title = "another stale title".into();
     ooo.updated_at = (Utc::now() - Duration::days(3)).to_rfc3339();
@@ -895,9 +895,110 @@ async fn reconcile_drift_signals_a_missed_webhook() {
     )
     .await
     .unwrap();
-    assert!(
-        drain_drift(&mut rx).is_empty(),
-        "webhook path stays silent on divergence"
+    let drift = drain_drift(&mut rx);
+    assert_eq!(drift.len(), 1);
+    assert_eq!(drift[0].0, "title");
+    assert_eq!(drift[0].1, "breadboard");
+    assert_eq!(drift[0].3, "another stale title");
+    assert_eq!(
+        store::get_issue_by_key(&app.db, "BREAD-1")
+            .await
+            .unwrap()
+            .title,
+        "OSD renders on the wrong monitor",
+        "stale webhook does not overwrite the newer local title"
+    );
+}
+
+#[tokio::test]
+async fn webhook_conflict_emits_drift_for_both_winners() {
+    let app = common::spawn().await;
+    let repo = "Breadway/bread";
+    store::upsert_project_for_repo(
+        &app.db,
+        "BREAD",
+        "bread",
+        repo,
+        breadboard_core::GitProvider::Forgejo,
+        Some(1),
+    )
+    .await
+    .unwrap();
+    store::upsert_repo(&app.db, breadboard_core::GitProvider::Forgejo, repo, true)
+        .await
+        .unwrap();
+
+    let mut fg = fg_issue(12, "local title", Utc::now());
+    sync::apply_issue(
+        &app.state,
+        breadboard_core::GitProvider::Forgejo,
+        repo,
+        &fg,
+        SyncSource::ForgejoWebhook,
+    )
+    .await
+    .unwrap();
+    let mut rx = app.state.bus.subscribe();
+
+    // Local side is newer: the stale webhook is dropped but the differing
+    // value is visible as drift instead of silently ignored.
+    let mut stale = fg.clone();
+    stale.title = "stale title".into();
+    stale.updated_at = (Utc::now() - Duration::days(1)).to_rfc3339();
+    sync::apply_issue(
+        &app.state,
+        breadboard_core::GitProvider::Forgejo,
+        repo,
+        &stale,
+        SyncSource::ForgejoWebhook,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        drain_drift(&mut rx),
+        vec![(
+            "title".to_string(),
+            "breadboard".to_string(),
+            "local title".to_string(),
+            "stale title".to_string(),
+        )]
+    );
+    assert_eq!(
+        store::get_issue_by_key(&app.db, "BREAD-1")
+            .await
+            .unwrap()
+            .title,
+        "local title"
+    );
+
+    // Forgejo side is newer: drift records the overwritten local value before
+    // applying the new title, so a concurrent local edit remains recoverable.
+    fg.title = "remote title".into();
+    fg.updated_at = (Utc::now() + Duration::seconds(60)).to_rfc3339();
+    sync::apply_issue(
+        &app.state,
+        breadboard_core::GitProvider::Forgejo,
+        repo,
+        &fg,
+        SyncSource::ForgejoWebhook,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        drain_drift(&mut rx),
+        vec![(
+            "title".to_string(),
+            "forgejo".to_string(),
+            "local title".to_string(),
+            "remote title".to_string(),
+        )]
+    );
+    assert_eq!(
+        store::get_issue_by_key(&app.db, "BREAD-1")
+            .await
+            .unwrap()
+            .title,
+        "remote title"
     );
 }
 
