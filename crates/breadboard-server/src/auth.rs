@@ -358,7 +358,7 @@ pub async fn authenticate_context(app: &AppState, headers: &HeaderMap) -> AppRes
                 if !last_used_is_fresh {
                     sqlx::query("UPDATE api_tokens SET last_used = ?2 WHERE token_hash = ?1")
                         .bind(&hash)
-                        .bind(now.to_rfc3339())
+                        .bind(crate::timestamps::format(now))
                         .execute(&app.db)
                         .await
                         .ok();
@@ -522,8 +522,8 @@ async fn create_session(app: &AppState, user_id: i64) -> AppResult<Cookie<'stati
     )
     .bind(sha256_hex(&token))
     .bind(user_id)
-    .bind(now.to_rfc3339())
-    .bind(expires.to_rfc3339())
+    .bind(crate::timestamps::format(now))
+    .bind(crate::timestamps::format(expires))
     .execute(&app.db)
     .await?;
 
@@ -788,7 +788,7 @@ pub async fn mint_agent_token(
     .bind(auth.user.id)
     .bind(format!("agent:{agent_name}"))
     .bind(sha256_hex(&token))
-    .bind(Utc::now().to_rfc3339())
+    .bind(crate::timestamps::now())
     .bind(&agent_name)
     .execute(&app.db)
     .await?;
