@@ -7551,11 +7551,13 @@ pub async fn delete_chat_message(db: &SqlitePool, id: i64, deleted_by: &str) -> 
     Ok(true)
 }
 
-/// Insert a summary message and hide every visible message below it.
+/// Insert a summary message and hide only the visible messages that were
+/// actually included in its transcript.
 pub async fn compact_chat_room(
     db: &SqlitePool,
     room_id: i64,
     summary: &str,
+    included_ids: &[i64],
 ) -> AppResult<breadboard_core::ChatMessage> {
     let mut tx = crate::db::begin_write(db).await?;
     let now = now_rfc3339();
@@ -7571,16 +7573,21 @@ pub async fn compact_chat_room(
     .fetch_one(&mut *tx)
     .await?;
 
-    sqlx::query(
-        "UPDATE chat_messages SET compacted_at = ?1
-          WHERE room_id = ?2 AND id < ?3
-            AND deleted_at IS NULL AND compacted_at IS NULL",
-    )
-    .bind(&now)
-    .bind(room_id)
-    .bind(row.id)
-    .execute(&mut *tx)
-    .await?;
+    if !included_ids.is_empty() {
+        let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+            "UPDATE chat_messages SET compacted_at = ",
+        );
+        qb.push_bind(&now);
+        qb.push(" WHERE room_id = ").push_bind(room_id);
+        qb.push(" AND id < ").push_bind(row.id);
+        qb.push(" AND deleted_at IS NULL AND compacted_at IS NULL AND id IN (");
+        let mut sep = qb.separated(", ");
+        for id in included_ids {
+            sep.push_bind(*id);
+        }
+        qb.push(")");
+        qb.build().execute(&mut *tx).await?;
+    }
 
     sqlx::query(
         "DELETE FROM chat_pushes
