@@ -408,6 +408,8 @@ pub async fn apply_issue(
     let existing = store::find_issue_by_forgejo(&state.db, provider, repo, fg.number).await?;
     let assignee_id = resolve_user(state, provider, fg.first_assignee()).await?;
     let labels = fg.label_names();
+    let fg_created_at = crate::timestamps::normalize_or_warn(&fg.created_at, "forgejo.created_at");
+    let fg_updated_at = crate::timestamps::normalize_or_warn(&fg.updated_at, "forgejo.updated_at");
 
     let Some(before) = existing else {
         if store::issue_tombstoned(&state.db, provider, repo, fg.number).await? {
@@ -452,8 +454,8 @@ pub async fn apply_issue(
             &labels,
             assignee_id,
             fg.milestone.as_ref().map(|m| m.title.as_str()),
-            &fg.created_at,
-            &fg.updated_at,
+            &fg_created_at,
+            &fg_updated_at,
             source,
         )
         .await?;
@@ -478,7 +480,7 @@ pub async fn apply_issue(
         return Ok(());
     };
 
-    let fg_newer = match (parse_ts(&fg.updated_at), Some(before.updated_at)) {
+    let fg_newer = match (parse_ts(&fg_updated_at), Some(before.updated_at)) {
         (Some(fg_t), Some(bb_t)) => fg_t >= bb_t,
         _ => true,
     };
@@ -575,7 +577,7 @@ pub async fn apply_issue(
     );
 
     if !drift.is_empty() {
-        let at = Utc::now().to_rfc3339();
+        let at = crate::timestamps::now();
         for d in drift {
             let event = BoardEvent::SyncDrift {
                 issue_id: before.id,
@@ -650,14 +652,16 @@ pub async fn apply_comment(
         return Ok(());
     };
     let author_id = resolve_user(state, provider, fg.user.as_ref()).await?;
+    let created_at = crate::timestamps::normalize_or_warn(&fg.created_at, "forgejo.comment.created_at");
+    let updated_at = crate::timestamps::normalize_or_warn(&fg.updated_at, "forgejo.comment.updated_at");
     store::upsert_synced_comment(
         &state.db,
         issue.id,
         fg.id,
         author_id,
         &fg.body,
-        &fg.created_at,
-        &fg.updated_at,
+        &created_at,
+        &updated_at,
     )
     .await?;
     state.bus.publish(BoardEvent::CardUpdated {
@@ -1117,7 +1121,7 @@ pub async fn reconcile_once(state: &AppState) -> anyhow::Result<()> {
     };
     let repos = store::enabled_repos(&state.db).await?;
     for (provider, repo, last_synced) in repos {
-        let started = Utc::now().to_rfc3339();
+        let started = crate::timestamps::now();
         let (owner, name) = match split_repo(&repo) {
             Ok(v) => v,
             Err(e) => {

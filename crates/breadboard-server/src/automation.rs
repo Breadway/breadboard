@@ -37,7 +37,7 @@ use crate::{
 };
 
 fn now_rfc3339() -> String {
-    Utc::now().to_rfc3339()
+    crate::timestamps::now()
 }
 
 fn parse_ts(s: &str) -> DateTime<Utc> {
@@ -156,12 +156,13 @@ async fn row_for(db: &SqlitePool, key: &str) -> AppResult<SettingRow> {
 
 /// Runs acquired (started, ran or failed) since UTC midnight, for cap math.
 async fn runs_today(conn: &mut sqlx::SqliteConnection, key: &str) -> AppResult<i64> {
-    let day_start = Utc::now()
-        .date_naive()
-        .and_hms_opt(0, 0, 0)
-        .map(|d| d.and_utc())
-        .unwrap_or_else(Utc::now)
-        .to_rfc3339();
+    let day_start = crate::timestamps::format(
+        Utc::now()
+            .date_naive()
+            .and_hms_opt(0, 0, 0)
+            .map(|d| d.and_utc())
+            .unwrap_or_else(Utc::now),
+    );
     let n: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM automation_runs
           WHERE trigger_key = ?1 AND status IN ('started', 'ran', 'failed')
@@ -342,7 +343,7 @@ pub async fn try_acquire(
     // at the call sites is what closes slots promptly, this only cleans up
     // after a crash. Disabled triggers never reach here, so the disabled
     // path still writes nothing.
-    let stale_cutoff = (Utc::now() - chrono::Duration::days(1)).to_rfc3339();
+    let stale_cutoff = crate::timestamps::format(Utc::now() - chrono::Duration::days(1));
     let reaped = sqlx::query(
         "UPDATE automation_runs
             SET status = 'failed',
