@@ -148,6 +148,51 @@ git pull
 docker compose -f packaging/compose.yaml --project-directory . up -d --build
 ```
 
+### Existing-volume ownership handoff (uid 10001)
+
+Images before BB-333 ran `breadboard-server` as root, so an existing
+`breadboard-data` volume has `breadboard.db`, its `-wal`/`-shm` files and
+`uploads/` owned by uid 0. The current image runs as uid 10001 (`breadboard`)
+and cannot open or migrate a root-owned database; on an existing deployment it
+will crash-loop until ownership is handed off.
+
+Stop the server and backup sidecar, chown the volume through a one-off root
+container, then start the new image and verify health:
+
+```sh
+docker compose -f packaging/compose.yaml --project-directory . stop breadboard litestream
+docker compose -f packaging/compose.yaml --project-directory . run --rm --no-deps \
+  --user 0 --entrypoint sh breadboard -c \
+  'chown -R 10001:10001 /var/lib/breadboard'
+docker compose -f packaging/compose.yaml --project-directory . up -d --build
+curl -fsS http://127.0.0.1:7280/healthz
+```
+
+The compose project name defaults to the repository directory name
+(`breadboard` for the documented `~/breadboard` checkout), so the named volume
+is normally `breadboard_breadboard-data`; `docker volume ls` shows the exact
+name. A host-side equivalent is to chown that volume's `_data` directory
+(`/var/lib/docker/volumes/<project>_breadboard-data/_data`) to `10001:10001`
+as root while both containers are stopped. Fresh volumes are created owned by
+10001 and need no handoff.
+
+Rollback: redeploy the previous root-running image (`git checkout` the prior
+commit, then `up -d --build`). The uid change itself does not alter the
+database, so the old root image needs no chown; to return the volume to root
+ownership after rollback, run the one-off container again with
+`chown -R 0:0 /var/lib/breadboard`. If a newer application migration has
+already run, use an image with matching migrations or restore the pre-upgrade
+Litestream backup.
+
+Litestream sidecar note: the `litestream` service in `packaging/compose.yaml`
+still runs as the image default root user. It can read and write the shared
+volume, but shadow WAL or other files it creates are root-owned, which may
+prevent the uid 10001 server from replacing or removing those files if SQLite
+or upload maintenance needs to. The sidecar still functions, so this is a
+documented risk rather than an immediate break. Follow-up alignment: run
+litestream as uid 10001 (or chown the volume after stopping the sidecar) once
+the sidecar image is verified to work non-root.
+
 ## Backups
 
 The database is a single SQLite file on the `breadboard-data` volume. The

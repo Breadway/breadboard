@@ -24,8 +24,10 @@ COPY xtask xtask
 RUN cargo build --release --locked -p breadboard-server
 
 FROM docker.io/library/debian:bookworm-slim
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libssl3 \
-    && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libssl3 curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --uid 10001 --home-dir /var/lib/breadboard --shell /usr/sbin/nologin breadboard \
+    && install -d -o breadboard -g breadboard /var/lib/breadboard
 COPY --from=server /s/target/release/breadboard-server /usr/local/bin/breadboard-server
 COPY --from=web /w/apps/web/dist /usr/local/share/breadboard/web
 ENV BREADBOARD_LISTEN=0.0.0.0:7280 \
@@ -33,4 +35,7 @@ ENV BREADBOARD_LISTEN=0.0.0.0:7280 \
     BREADBOARD_WEB_DIR=/usr/local/share/breadboard/web
 VOLUME /var/lib/breadboard
 EXPOSE 7280
+USER breadboard
+HEALTHCHECK --interval=30s --timeout=3s --start-period=10s --retries=3 \
+    CMD curl -fsS http://127.0.0.1:7280/healthz || exit 1
 ENTRYPOINT ["breadboard-server"]

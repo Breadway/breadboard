@@ -35,8 +35,35 @@ pub fn map_status(fg_closed: bool, current: Status) -> Status {
     }
 }
 
+/// Remove the hidden `breadboard-import` marker writeback appends for dedup
+/// (and any whitespace before it) from the end of a body. The marker is only
+/// a transport detail; it must never enter a local body or a later update.
+fn strip_import_marker(s: &str) -> String {
+    const PREFIX: &str = "<!-- breadboard-import:";
+    const SUFFIX: &str = " -->";
+    let mut out = s.trim_end();
+    while let Some(start) = out.rfind(PREFIX) {
+        let marker = &out[start..];
+        let Some(key) = marker
+            .strip_prefix(PREFIX)
+            .and_then(|rest| rest.strip_suffix(SUFFIX))
+        else {
+            break;
+        };
+        if key.is_empty()
+            || !key
+                .chars()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '-')
+        {
+            break;
+        }
+        out = out[..start].trim_end();
+    }
+    out.to_string()
+}
+
 fn norm_body(s: &str) -> String {
-    s.replace("\r\n", "\n").trim_end().to_string()
+    strip_import_marker(&s.replace("\r\n", "\n"))
 }
 
 const CLOSE_KEYWORDS: &[&str] = &[
@@ -381,6 +408,8 @@ pub async fn apply_issue(
     let existing = store::find_issue_by_forgejo(&state.db, provider, repo, fg.number).await?;
     let assignee_id = resolve_user(state, provider, fg.first_assignee()).await?;
     let labels = fg.label_names();
+    let fg_created_at = crate::timestamps::normalize_or_warn(&fg.created_at, "forgejo.created_at");
+    let fg_updated_at = crate::timestamps::normalize_or_warn(&fg.updated_at, "forgejo.updated_at");
 
     let Some(before) = existing else {
         // New to breadboard, but first check whether this is the echo of an
@@ -421,8 +450,8 @@ pub async fn apply_issue(
             &labels,
             assignee_id,
             fg.milestone.as_ref().map(|m| m.title.as_str()),
-            &fg.created_at,
-            &fg.updated_at,
+            &fg_created_at,
+            &fg_updated_at,
             source,
         )
         .await?;
@@ -447,7 +476,7 @@ pub async fn apply_issue(
         return Ok(());
     };
 
-    let fg_newer = match (parse_ts(&fg.updated_at), Some(before.updated_at)) {
+    let fg_newer = match (parse_ts(&fg_updated_at), Some(before.updated_at)) {
         (Some(fg_t), Some(bb_t)) => fg_t >= bb_t,
         _ => true,
     };
@@ -544,7 +573,7 @@ pub async fn apply_issue(
     );
 
     if !drift.is_empty() {
-        let at = Utc::now().to_rfc3339();
+        let at = crate::timestamps::now();
         for d in drift {
             let event = BoardEvent::SyncDrift {
                 issue_id: before.id,
@@ -619,14 +648,16 @@ pub async fn apply_comment(
         return Ok(());
     };
     let author_id = resolve_user(state, provider, fg.user.as_ref()).await?;
+    let created_at = crate::timestamps::normalize_or_warn(&fg.created_at, "forgejo.comment.created_at");
+    let updated_at = crate::timestamps::normalize_or_warn(&fg.updated_at, "forgejo.comment.updated_at");
     store::upsert_synced_comment(
         &state.db,
         issue.id,
         fg.id,
         author_id,
         &fg.body,
-        &fg.created_at,
-        &fg.updated_at,
+        &created_at,
+        &updated_at,
     )
     .await?;
     state.bus.publish(BoardEvent::CardUpdated {
@@ -770,7 +801,7 @@ pub async fn writeback_new_issue_result(state: &AppState, issue: Issue) -> (Issu
         None => vec![],
     };
 
-    let remote_body = format!("{}\n\n{}", issue.body, marker);
+    let remote_body = format!("{}\n\n{}", norm_body(&issue.body), marker);
     let fg = match client
         .create_issue(owner, name, &issue.title, &remote_body, &assignees)
         .await
@@ -1042,7 +1073,7 @@ pub async fn reconcile_once(state: &AppState) -> anyhow::Result<()> {
     };
     let repos = store::enabled_repos(&state.db).await?;
     for (provider, repo, last_synced) in repos {
-        let started = Utc::now().to_rfc3339();
+        let started = crate::timestamps::now();
         let (owner, name) = match split_repo(&repo) {
             Ok(v) => v,
             Err(e) => {
@@ -1085,23 +1116,36 @@ pub async fn reconcile_once(state: &AppState) -> anyhow::Result<()> {
 }
 
 /// Spawn the background reconcile loop.
-pub fn spawn_reconcile(state: AppState) {
+pub fn spawn_reconcile(state: AppState) -> tokio::task::JoinHandle<()> {
     let interval_mins = state.config.forgejo.reconcile_interval_mins.max(1);
+    let mut shutdown = state.shutdown.subscribe();
     tokio::spawn(async move {
         // Let startup traffic settle: a restart should not immediately walk
         // every repo while clients are loading the board for the first time.
-        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        tokio::select! {
+            _ = crate::shutdown::cancelled(&mut shutdown) => return,
+            _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => {}
+        }
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(interval_mins * 60));
         // A pass that overruns the interval must not fire the missed ticks back
         // to back; wait a full interval after it finishes instead.
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
-            tick.tick().await;
+            if *shutdown.borrow() {
+                break;
+            }
+            tokio::select! {
+                _ = crate::shutdown::cancelled(&mut shutdown) => break,
+                _ = tick.tick() => {}
+            }
+            if *shutdown.borrow() {
+                break;
+            }
             if let Err(e) = reconcile_once(&state).await {
                 tracing::warn!(error = %e, "reconcile loop error");
             }
         }
-    });
+    })
 }
 
 // --- helpers -------------------------------------------------------------

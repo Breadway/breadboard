@@ -29,11 +29,18 @@ struct ReplyMessage {
     content: Option<String>,
 }
 
+/// Result of summarizing a room slice: the model text plus the ids of the
+/// messages that actually fit into the transcript window.
+pub struct SummaryResult {
+    pub text: String,
+    pub included_message_ids: Vec<i64>,
+}
+
 pub async fn summarize(
     cfg: &SummaryConfig,
     room: &ChatRoom,
     messages: &[ChatMessage],
-) -> Result<String> {
+) -> Result<SummaryResult> {
     if cfg.url.trim().is_empty() {
         anyhow::bail!(
             "compaction is not configured: set BREADBOARD_SUMMARY_URL to an OpenAI-compatible endpoint"
@@ -49,6 +56,7 @@ pub async fn summarize(
     };
     let mut transcript = String::new();
     let mut included = 0usize;
+    let mut included_message_ids = Vec::new();
     for message in messages.iter().rev() {
         let line = format!(
             "{} [{}]: {}\n",
@@ -61,6 +69,10 @@ pub async fn summarize(
         }
         transcript.insert_str(0, &line);
         included += 1;
+        included_message_ids.push(message.id);
+    }
+    if included_message_ids.is_empty() {
+        anyhow::bail!("no messages fit in the summary transcript");
     }
 
     let system = "You compact a work chat room for a Kanban tracker. Return at most 12 short \
@@ -114,5 +126,8 @@ pub async fn summarize(
         .filter(|text| !text.is_empty())
         .context("summary endpoint returned no text")?;
 
-    Ok(text.chars().take(MAX_SUMMARY_CHARS).collect())
+    Ok(SummaryResult {
+        text: text.chars().take(MAX_SUMMARY_CHARS).collect(),
+        included_message_ids,
+    })
 }
