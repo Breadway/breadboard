@@ -19,12 +19,26 @@ pub fn emit_bread(state: &AppState, event: &BoardEvent) {
     let Ok(payload) = serde_json::to_string(event) else {
         return;
     };
-    let _ = std::process::Command::new("bread-emit")
+    let mut command = std::process::Command::new("bread-emit");
+    command
         .arg(name)
         .arg(payload)
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
+        .stderr(std::process::Stdio::null());
+    if let Ok(child) = command.spawn() {
+        reap_child(child);
+    }
+}
+
+/// Wait on a spawned `bread-emit` child on a helper thread so short-lived
+/// children are reaped instead of accumulating as zombies for the life of the
+/// server process. The request path never waits for the child.
+fn reap_child(mut child: std::process::Child) {
+    let _ = std::thread::Builder::new()
+        .name("bread-emit-reaper".into())
+        .spawn(move || {
+            let _ = child.wait();
+        });
 }
 
 /// Create a notification row (respecting the user's prefs) and wake their clients.
@@ -238,6 +252,38 @@ fn parse_mentions(text: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    fn process_exists(pid: u32) -> bool {
+        Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stderr(Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+    }
+
+    #[test]
+    fn spawned_child_is_reaped_instead_of_left_zombie() {
+        let child = Command::new("sh")
+            .args(["-c", "exit 0"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        super::reap_child(child);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if !process_exists(pid) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("child {pid} was not reaped");
+    }
+
     #[test]
     fn mention_parsing() {
         assert_eq!(
