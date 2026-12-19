@@ -1064,17 +1064,31 @@ pub async fn reconcile_once(state: &AppState) -> anyhow::Result<()> {
         {
             Ok(issues) => {
                 let count = issues.len();
+                let mut failed = false;
                 for fg in &issues {
                     if let Err(e) =
                         apply_issue(state, provider, &repo, fg, SyncSource::ForgejoReconcile).await
                     {
+                        failed = true;
                         tracing::warn!(%repo, number = fg.number, error = %e, "reconcile apply failed");
                     }
                 }
-                store::set_repo_synced_at(&state.db, provider, &repo, &started)
-                    .await
-                    .ok();
-                tracing::info!(%repo, provider = provider.as_str(), count, "reconcile pass complete");
+                if failed {
+                    // Keep the previous cursor: the next pass re-requests the
+                    // failed issue (and re-applies already-handled ones as
+                    // idempotent no-ops) instead of skipping it forever.
+                    tracing::warn!(
+                        %repo,
+                        provider = provider.as_str(),
+                        count,
+                        "reconcile pass had apply failures; leaving cursor unchanged"
+                    );
+                } else {
+                    store::set_repo_synced_at(&state.db, provider, &repo, &started)
+                        .await
+                        .ok();
+                    tracing::info!(%repo, provider = provider.as_str(), count, "reconcile pass complete");
+                }
             }
             Err(e) => tracing::warn!(%repo, error = %e, "reconcile fetch failed"),
         }

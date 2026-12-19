@@ -1063,7 +1063,9 @@ webhooks → `POST /webhooks/forgejo`, HMAC-verified against
 **Reconcile:** every `forgejo.reconcile_interval_mins` minutes, per enabled repo,
 `GET .../issues?since=<repo_sync_state.last_synced_at>&state=all` (paginated,
 issues **and** PRs); apply anything the webhook path missed, then advance
-`last_synced_at`. `POST /api/sync/reconcile` runs a pass on demand.
+`last_synced_at`. A pass with any per-issue apply failure leaves
+`last_synced_at` unchanged so the next pass retries the failed issue.
+`POST /api/sync/reconcile` runs a pass on demand.
 
 **Writeback:** with `forgejo.api_token` set:
 
