@@ -1085,11 +1085,18 @@ webhooks → `POST /webhooks/forgejo`, HMAC-verified against
 
 **Reconcile:** every `forgejo.reconcile_interval_mins` minutes, per enabled repo,
 `GET .../issues?since=<repo_sync_state.last_synced_at>&state=all` (paginated,
-issues **and** PRs) applies anything the webhook path missed, then advances
-`last_synced_at`. A pass with any per-issue apply failure leaves
-`last_synced_at` unchanged so the next pass retries the failed issue. When
-synced cards exist the pass also reads a full paginated snapshot of issues and
-PRs to detect remote deletions (see **Deletions**).
+issues **and** PRs); apply anything the webhook path missed, fetch and upsert
+comments for the changed issues (both providers paginate comment fetches to
+exhaustion), then advance `last_synced_at`. Comments are capped at 100 issues
+per repo per pass over whole remote `updated_at` tie groups ordered by
+`(updated_at, number)`: when the next whole tie group would overflow, that
+group and later ones are deferred and the cursor moves to the deferred group's
+timestamp so the next inclusive `since` pass starts there. A tie group larger
+than 100 issues alone cannot be split with the timestamp cursor, so it is
+deferred with the cursor unchanged. Any per-issue apply failure or comment
+fetch/apply failure also leaves `last_synced_at` unchanged so the next pass
+retries. When synced cards exist the pass also reads a full paginated snapshot
+of issues and PRs to detect remote deletions (see **Deletions**).
 `POST /api/sync/reconcile` runs a pass on demand.
 
 **Writeback:** with `forgejo.api_token` set:
@@ -1152,9 +1159,10 @@ A comment that originates in Forgejo is inserted once (keyed by `external_id`)
 and is never written back: only `POST /api/issues/{key}/comments` triggers
 writeback, and the webhook path does not. Redelivery and edits (same Forgejo id,
 new body) update the row in place. An `issue_comment` `deleted` webhook removes
-the synced local comment by `external_id` on both providers. Known gaps:
-comment deletions whose webhook was missed, and comments on an issue whose
-creation webhook was missed, are not reconciled (webhook only).
+the synced local comment by `external_id` on both providers. Reconcile also
+re-fetches and upserts comments for changed issues, covering missed comment
+webhooks and comments on an issue imported late. Known gap: comment deletions
+whose webhook was missed are not reconciled.
 
 **Deletions:** local `DELETE /api/issues/{key}` writes an `issue_tombstones`
 row carrying the key and remote ref; webhook, reconcile and a repo re-add skip

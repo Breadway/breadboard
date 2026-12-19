@@ -25,6 +25,11 @@ fn parse_ts(s: &str) -> Option<DateTime<Utc>> {
         .map(|d| d.with_timezone(&Utc))
 }
 
+/// Hard cap on changed issues whose comments one repo fetches per reconcile
+/// pass. Only whole remote `updated_at` tie groups are processed; a boundary
+/// group that would overflow is deferred to the next pass.
+const MAX_RECONCILE_COMMENT_ISSUES: usize = 100;
+
 /// Forgejo only tracks open/closed; breadboard's finer statuses survive except
 /// across the done boundary. `pub` for tests.
 pub fn map_status(fg_closed: bool, current: Status) -> Status {
@@ -670,6 +675,23 @@ pub async fn apply_comment(
     Ok(())
 }
 
+/// Reconciled comments for one changed remote issue.
+async fn sync_issue_comments(
+    state: &AppState,
+    client: &crate::git::GitClient,
+    provider: GitProvider,
+    repo: &str,
+    number: i64,
+) -> anyhow::Result<usize> {
+    let (owner, name) = split_repo(repo)?;
+    let comments = client.issue_comments(owner, name, number).await?;
+    let count = comments.len();
+    for comment in &comments {
+        apply_comment(state, provider, repo, number, comment).await?;
+    }
+    Ok(count)
+}
+
 /// Delete one remote-synced comment by external id (an `issue_comment`
 /// deleted webhook). Local comments without an external id are never touched.
 pub async fn delete_remote_comment(
@@ -1142,13 +1164,66 @@ pub async fn reconcile_once(state: &AppState) -> anyhow::Result<()> {
         {
             Ok(issues) => {
                 let count = issues.len();
-                let mut failed = false;
+                let mut apply_failed = false;
                 for fg in &issues {
                     if let Err(e) =
                         apply_issue(state, provider, &repo, fg, SyncSource::ForgejoReconcile).await
                     {
-                        failed = true;
+                        apply_failed = true;
                         tracing::warn!(%repo, number = fg.number, error = %e, "reconcile apply failed");
+                    }
+                }
+
+                // Reconcile comments for changed issues, ordered by remote
+                // updated_at (number breaks ties). Only whole updated_at tie
+                // groups are processed within a hard cap of
+                // MAX_RECONCILE_COMMENT_ISSUES per repo per pass. When the next
+                // group would overflow, defer that group and set the cursor to
+                // its timestamp so the next inclusive `since` pass starts
+                // there and never splits the tie group.
+                let epoch = DateTime::<Utc>::from_timestamp(0, 0).unwrap_or_default();
+                let mut comment_targets: Vec<(DateTime<Utc>, String, i64)> = issues
+                    .iter()
+                    .map(|fg| {
+                        (
+                            parse_ts(&fg.updated_at).unwrap_or(epoch),
+                            fg.updated_at.clone(),
+                            fg.number,
+                        )
+                    })
+                    .collect();
+                comment_targets.sort_by(|a, b| a.0.cmp(&b.0).then(a.2.cmp(&b.2)));
+                let mut end = 0usize;
+                let mut deferred_at: Option<String> = None;
+                let mut tie_group_blocked = false;
+                while end < comment_targets.len() {
+                    let group_ts = comment_targets[end].0;
+                    let mut group_end = end + 1;
+                    while group_end < comment_targets.len()
+                        && comment_targets[group_end].0 == group_ts
+                    {
+                        group_end += 1;
+                    }
+                    if group_end > MAX_RECONCILE_COMMENT_ISSUES {
+                        if end == 0 {
+                            // One timestamp group alone exceeds the cap. It
+                            // cannot be split with the timestamp cursor, so
+                            // defer the whole pass instead of exceeding the cap.
+                            tie_group_blocked = true;
+                        } else {
+                            deferred_at = Some(comment_targets[end].1.clone());
+                        }
+                        break;
+                    }
+                    end = group_end;
+                }
+                let mut comment_failed = false;
+                for (_, _, number) in &comment_targets[..end] {
+                    if let Err(e) =
+                        sync_issue_comments(state, &client, provider, &repo, *number).await
+                    {
+                        comment_failed = true;
+                        tracing::warn!(%repo, number, error = %e, "reconcile comments failed");
                     }
                 }
                 // Vanished remote issues: only a complete full snapshot can
@@ -1193,15 +1268,29 @@ pub async fn reconcile_once(state: &AppState) -> anyhow::Result<()> {
                     Ok(_) => {}
                     Err(e) => tracing::warn!(%repo, error = %e, "listing synced issues failed"),
                 }
-                if failed {
-                    // Keep the previous cursor: the next pass re-requests the
-                    // failed issue (and re-applies already-handled ones as
-                    // idempotent no-ops) instead of skipping it forever.
+                if apply_failed || comment_failed || tie_group_blocked {
+                    // Keep the previous cursor on any apply or comment failure
+                    // so the next pass retries the failed work.
                     tracing::warn!(
                         %repo,
                         provider = provider.as_str(),
                         count,
-                        "reconcile pass had apply failures; leaving cursor unchanged"
+                        apply_failed,
+                        comment_failed,
+                        tie_group_blocked,
+                        "reconcile pass incomplete; leaving cursor unchanged"
+                    );
+                } else if let Some(deferred) = deferred_at {
+                    store::set_repo_synced_at(&state.db, provider, &repo, &deferred)
+                        .await
+                        .ok();
+                    tracing::info!(
+                        %repo,
+                        provider = provider.as_str(),
+                        count,
+                        comments = end,
+                        cursor = %deferred,
+                        "reconcile pass deferred a comment tie group"
                     );
                 } else {
                     store::set_repo_synced_at(&state.db, provider, &repo, &started)

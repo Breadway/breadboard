@@ -567,28 +567,33 @@ impl GitHubApp {
         number: i64,
     ) -> anyhow::Result<Vec<RemoteComment>> {
         let token = self.installation_token(installation_id).await?;
-        let comments: Vec<GhComment> = self
-            .json(self.with_token(
-                self.req(
-                    reqwest::Method::GET,
-                    format!(
-                        "{}/{number}/comments?per_page=100",
-                        self.issue_url(owner, repo)
+        let mut out = Vec::new();
+        for page in 1..=50u32 {
+            let comments: Vec<GhComment> = self
+                .json(self.with_token(
+                    self.req(
+                        reqwest::Method::GET,
+                        format!(
+                            "{}/{number}/comments?per_page=100&page={page}",
+                            self.issue_url(owner, repo)
+                        ),
                     ),
-                ),
-                &token,
-            ))
-            .await?;
-        Ok(comments
-            .into_iter()
-            .map(|c| RemoteComment {
+                    &token,
+                ))
+                .await?;
+            let n = comments.len();
+            out.extend(comments.into_iter().map(|c| RemoteComment {
                 id: c.id,
                 body: c.body.unwrap_or_default(),
                 user: c.user.map(map_user),
                 created_at: c.created_at,
                 updated_at: c.updated_at,
-            })
-            .collect())
+            }));
+            if n < 100 {
+                break;
+            }
+        }
+        Ok(out)
     }
 
     pub async fn patch_issue(
