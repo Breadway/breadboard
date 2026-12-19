@@ -7602,6 +7602,8 @@ pub async fn compact_chat_room(
 pub struct StoredUpload {
     pub upload: breadboard_core::ChatUpload,
     pub path: String,
+    pub uploader_user_id: Option<i64>,
+    pub message_id: Option<i64>,
 }
 
 pub async fn insert_chat_upload(
@@ -7633,12 +7635,32 @@ pub async fn insert_chat_upload(
 }
 
 pub async fn get_chat_upload(db: &SqlitePool, id: i64) -> AppResult<StoredUpload> {
-    let row: Option<(i64, String, String, i64, String)> =
-        sqlx::query_as("SELECT id, filename, mime, size, path FROM chat_uploads WHERE id = ?1")
-            .bind(id)
-            .fetch_optional(db)
-            .await?;
-    let (id, filename, mime, size, path) = row.ok_or(AppError::NotFound)?;
+    #[derive(sqlx::FromRow)]
+    struct Row {
+        id: i64,
+        filename: String,
+        mime: String,
+        size: i64,
+        path: String,
+        uploader_user_id: Option<i64>,
+        message_id: Option<i64>,
+    }
+    let row: Option<Row> = sqlx::query_as(
+        "SELECT id, filename, mime, size, path, uploader_user_id, message_id
+           FROM chat_uploads WHERE id = ?1",
+    )
+    .bind(id)
+    .fetch_optional(db)
+    .await?;
+    let Row {
+        id,
+        filename,
+        mime,
+        size,
+        path,
+        uploader_user_id,
+        message_id,
+    } = row.ok_or(AppError::NotFound)?;
     Ok(StoredUpload {
         upload: breadboard_core::ChatUpload {
             id,
@@ -7647,6 +7669,8 @@ pub async fn get_chat_upload(db: &SqlitePool, id: i64) -> AppResult<StoredUpload
             size,
         },
         path,
+        uploader_user_id,
+        message_id,
     })
 }
 

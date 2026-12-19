@@ -286,6 +286,125 @@ async fn chat_rejects_empty_and_huge_messages() {
     assert_eq!(huge.status(), 400);
 }
 
+/// Create a non-owner user with an API token.
+async fn add_user(app: &tu::TestApp, forgejo_id: i64, login: &str) -> String {
+    let user_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (forgejo_id, login, display_name) VALUES (?1, ?2, ?2) RETURNING id",
+    )
+    .bind(forgejo_id)
+    .bind(login)
+    .fetch_one(&app.db)
+    .await
+    .unwrap();
+    let token = format!("{login}-chat-token");
+    sqlx::query(
+        "INSERT INTO api_tokens (user_id, name, token_hash, created_at) VALUES (?1, 'test', ?2, '2026-01-01T00:00:00Z')",
+    )
+    .bind(user_id)
+    .bind(breadboard_server::auth::sha256_hex(&token))
+    .execute(&app.db)
+    .await
+    .unwrap();
+    token
+}
+
+/// Attached uploads require access to their room; unattached uploads require
+/// being the uploader. Non-members get 404 so ids cannot be enumerated.
+#[tokio::test]
+async fn upload_download_requires_owning_room_or_uploader() {
+    let app = tu::spawn().await;
+    let c = reqwest::Client::new();
+    let base = format!("http://{}", app.addr);
+    let owner_auth = format!("Bearer {}", app.token);
+    let alice = format!("Bearer {}", add_user(&app, 2, "alice").await);
+    let mallory = format!("Bearer {}", add_user(&app, 3, "mallory").await);
+
+    let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
+    // Unattached upload: only its uploader (or the instance owner) may fetch it.
+    let upload: Value = c
+        .post(format!("{base}/api/chat/uploads/base64"))
+        .header("authorization", &alice)
+        .json(&json!({ "filename": "secret.png", "mime": "image/png", "data_base64": png }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let upload_id = upload["id"].as_i64().unwrap();
+    let url = format!("{base}/api/chat/uploads/{upload_id}");
+    assert_eq!(
+        c.get(&url)
+            .header("authorization", &alice)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        c.get(&url)
+            .header("authorization", &owner_auth)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        c.get(&url)
+            .header("authorization", &mallory)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404,
+        "a non-uploader cannot enumerate an unattached upload"
+    );
+
+    // Attach it to a DM between alice and tester.
+    let message = c
+        .post(format!("{base}/api/chat/messages"))
+        .header("authorization", &alice)
+        .json(&json!({ "to": "tester", "body": "DM attachment", "uploads": [upload_id] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(message.status(), 201);
+
+    assert_eq!(
+        c.get(&url)
+            .header("authorization", &alice)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200,
+        "sender and DM member can download"
+    );
+    assert_eq!(
+        c.get(&url)
+            .header("authorization", &owner_auth)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200,
+        "DM recipient can download"
+    );
+    assert_eq!(
+        c.get(&url)
+            .header("authorization", &mallory)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404,
+        "non-member cannot read a DM attachment by id"
+    );
+}
+
 /// Uploads attach to a message once, render inline for safe images, and reuse
 /// is rejected.
 #[tokio::test]
