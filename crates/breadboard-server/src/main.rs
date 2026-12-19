@@ -39,7 +39,6 @@ async fn main() -> anyhow::Result<()> {
     let db = db::connect(&config.database_url())
         .await
         .context("opening database")?;
-    db::spawn_wal_maintenance(db.clone(), config.database_path.clone());
     tracing::info!(
         elapsed_ms = elapsed_ms(started),
         "startup stage: database ready"
@@ -61,13 +60,22 @@ async fn main() -> anyhow::Result<()> {
         "startup stage: app state built"
     );
 
+    let mut background = Vec::new();
+    background.push(db::spawn_wal_maintenance(
+        state.db.clone(),
+        state.config.database_path.clone(),
+        state.shutdown.subscribe(),
+    ));
+
     if let Err(error) = breadboard_server::artifacts::purge_expired(&state).await {
         tracing::warn!(%error, "artifact expiry on startup failed");
     }
-    breadboard_server::artifacts::spawn_expiry_sweep(state.clone());
+    background.push(breadboard_server::artifacts::spawn_expiry_sweep(
+        state.clone(),
+    ));
 
     if state.forgejo.is_configured() {
-        sync::spawn_reconcile(state.clone());
+        background.push(sync::spawn_reconcile(state.clone()));
         tracing::info!(
             interval_mins = state.config.forgejo.reconcile_interval_mins,
             "forgejo reconcile loop started"
@@ -76,13 +84,13 @@ async fn main() -> anyhow::Result<()> {
         tracing::info!("forgejo.api_token unset: sync disabled");
     }
 
-    agent_events::spawn_pruner(state.clone());
+    background.push(agent_events::spawn_pruner(state.clone()));
     tracing::info!(
         retain_days = agent_events::AGENT_EVENT_RETENTION_DAYS,
         "agent event retention loop started"
     );
 
-    agent_prune::spawn_pruner(state.clone());
+    background.push(agent_prune::spawn_pruner(state.clone()));
     tracing::info!(
         maintenance_interval_mins = state.config.agents.maintenance_interval_mins,
         prune_after_hours = state.config.agents.prune_after_hours,
@@ -93,16 +101,16 @@ async fn main() -> anyhow::Result<()> {
     );
 
     if state.config.notifications.daily_digest {
-        notify::spawn_daily_digest(state.clone());
+        background.push(notify::spawn_daily_digest(state.clone()));
         tracing::info!(
             hour = state.config.notifications.digest_hour,
             "daily digest job started"
         );
     }
 
-    reviews::spawn_escalation(state.clone());
-    approvals::spawn_expiry_sweep(state.clone());
-    automation::spawn_sweep_scheduler(state.clone());
+    background.push(reviews::spawn_escalation(state.clone()));
+    background.push(approvals::spawn_expiry_sweep(state.clone()));
+    background.push(automation::spawn_sweep_scheduler(state.clone()));
     tracing::info!(
         sweep_interval_mins = state.config.automation.sweep_interval_mins,
         "nightly sweep scheduler loop started (inert while the nightly_sweep trigger is disabled)"
@@ -113,7 +121,9 @@ async fn main() -> anyhow::Result<()> {
     );
 
     if state.config.usage.opencode_db.is_some() {
-        usage::spawn_importer(state.clone());
+        if let Some(handle) = usage::spawn_importer(state.clone()) {
+            background.push(handle);
+        }
         tracing::info!(
             interval_mins = state.config.usage.import_interval_mins,
             "usage importer started"
@@ -146,7 +156,39 @@ async fn main() -> anyhow::Result<()> {
         .await
         .context("server error")?;
 
+    drain_background(background).await;
     Ok(())
+}
+
+/// Wait for background loops to stop between units of work. A loop stuck in a
+/// long unit is aborted after the drain budget so process exit stays bounded.
+async fn drain_background(handles: Vec<tokio::task::JoinHandle<()>>) {
+    const DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+    if handles.is_empty() {
+        return;
+    }
+    let abort_handles: Vec<_> = handles.iter().map(|h| h.abort_handle()).collect();
+    match tokio::time::timeout(DRAIN_TIMEOUT, futures::future::join_all(handles)).await {
+        Ok(results) => {
+            for result in results {
+                if let Err(error) = result {
+                    if !error.is_cancelled() {
+                        tracing::warn!(%error, "background loop ended with error");
+                    }
+                }
+            }
+            tracing::info!("background loops stopped");
+        }
+        Err(_) => {
+            for handle in abort_handles {
+                handle.abort();
+            }
+            tracing::warn!(
+                timeout_secs = DRAIN_TIMEOUT.as_secs(),
+                "background loops did not stop in time; aborted"
+            );
+        }
+    }
 }
 
 fn elapsed_ms(started: Instant) -> u64 {

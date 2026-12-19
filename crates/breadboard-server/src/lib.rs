@@ -27,6 +27,7 @@ pub mod launch;
 pub mod names;
 pub mod notify;
 pub mod reviews;
+pub mod shutdown;
 pub mod store;
 pub mod summary;
 pub mod sync;

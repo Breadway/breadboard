@@ -224,17 +224,27 @@ pub async fn purge_expired(state: &AppState) -> AppResult<usize> {
 
 /// Startup sweep plus a daily re-check. Expired evidence is removed on both
 /// the database row and the file, never just hidden.
-pub fn spawn_expiry_sweep(state: AppState) {
+pub fn spawn_expiry_sweep(state: AppState) -> tokio::task::JoinHandle<()> {
+    let mut shutdown = state.shutdown.subscribe();
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(24 * 60 * 60));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
-            tick.tick().await;
+            if *shutdown.borrow() {
+                break;
+            }
+            tokio::select! {
+                _ = crate::shutdown::cancelled(&mut shutdown) => break,
+                _ = tick.tick() => {}
+            }
+            if *shutdown.borrow() {
+                break;
+            }
             if let Err(error) = purge_expired(&state).await {
                 tracing::warn!(%error, "artifact expiry sweep failed");
             }
         }
-    });
+    })
 }
 
 fn safe_join(base: &FsPath, stored: &str) -> AppResult<std::path::PathBuf> {
