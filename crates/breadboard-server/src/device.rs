@@ -20,6 +20,7 @@ use crate::AppState;
 
 const TTL_MINUTES: i64 = 10;
 const POLL_INTERVAL_SECS: u64 = 3;
+const SWEEP_INTERVAL_SECS: u64 = 60 * 60;
 
 fn gen_user_code() -> String {
     const ALPHABET: &[u8] = b"BCDFGHJKLMNPQRSTVWXZ23456789"; // no vowels / ambiguous
@@ -83,49 +84,83 @@ pub struct PollRequest {
     device_code: String,
 }
 
-pub async fn poll(State(app): State<AppState>, Json(body): Json<PollRequest>) -> Response {
-    let row: Option<(String, Option<String>)> =
-        sqlx::query_as("SELECT expires_at, token FROM device_codes WHERE device_code = ?1")
-            .bind(&body.device_code)
-            .fetch_optional(&app.db)
-            .await
-            .unwrap_or(None);
+enum PollOutcome {
+    Unknown,
+    Expired,
+    Pending,
+    Approved(String),
+}
 
-    let Some((expires_at, token)) = row else {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(json!({ "error": "invalid device_code" })),
-        )
-            .into_response();
+async fn poll_inner(app: &AppState, device_code: &str) -> AppResult<PollOutcome> {
+    let mut tx = crate::db::begin_write(&app.db).await?;
+    let row: Option<(String, Option<i64>)> =
+        sqlx::query_as("SELECT expires_at, approved_by FROM device_codes WHERE device_code = ?1")
+            .bind(device_code)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let Some((expires_at, approved_by)) = row else {
+        return Ok(PollOutcome::Unknown);
     };
-
     let expired = chrono::DateTime::parse_from_rfc3339(&expires_at)
         .map(|e| e < Utc::now())
         .unwrap_or(true);
     if expired {
         sqlx::query("DELETE FROM device_codes WHERE device_code = ?1")
-            .bind(&body.device_code)
-            .execute(&app.db)
-            .await
-            .ok();
-        return (StatusCode::GONE, Json(json!({ "error": "expired_token" }))).into_response();
+            .bind(device_code)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        return Ok(PollOutcome::Expired);
     }
+    let Some(user_id) = approved_by else {
+        return Ok(PollOutcome::Pending);
+    };
 
-    match token {
-        Some(t) => {
-            // One-time handoff.
-            sqlx::query("DELETE FROM device_codes WHERE device_code = ?1")
-                .bind(&body.device_code)
-                .execute(&app.db)
-                .await
-                .ok();
-            (StatusCode::OK, Json(json!({ "access_token": t }))).into_response()
+    // Mint the one-time CLI token only when the CLI collects it. Nothing
+    // secret is stored in device_codes, and the write transaction serializes
+    // concurrent polls so exactly one poll receives the token.
+    let token = random_token();
+    let now = Utc::now().to_rfc3339();
+    sqlx::query(
+        "INSERT INTO api_tokens (user_id, name, token_hash, created_at, principal_kind)
+         VALUES (?1, 'cli', ?2, ?3, 'human')",
+    )
+    .bind(user_id)
+    .bind(sha256_hex(&token))
+    .bind(&now)
+    .execute(&mut *tx)
+    .await?;
+    let deleted = sqlx::query("DELETE FROM device_codes WHERE device_code = ?1")
+        .bind(device_code)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    if deleted != 1 {
+        return Err(anyhow::anyhow!("device code disappeared during poll transaction").into());
+    }
+    tx.commit().await?;
+    Ok(PollOutcome::Approved(token))
+}
+
+pub async fn poll(State(app): State<AppState>, Json(body): Json<PollRequest>) -> Response {
+    match poll_inner(&app, &body.device_code).await {
+        Ok(PollOutcome::Approved(token)) => {
+            (StatusCode::OK, Json(json!({ "access_token": token }))).into_response()
         }
-        None => (
+        Ok(PollOutcome::Pending) => (
             StatusCode::ACCEPTED,
             Json(json!({ "status": "authorization_pending" })),
         )
             .into_response(),
+        Ok(PollOutcome::Expired) => {
+            (StatusCode::GONE, Json(json!({ "error": "expired_token" }))).into_response()
+        }
+        Ok(PollOutcome::Unknown) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "invalid device_code" })),
+        )
+            .into_response(),
+        Err(error) => error.into_response(),
     }
 }
 
@@ -159,10 +194,14 @@ pub async fn approve(
         code
     };
 
+    // One write transaction makes approval atomic: a concurrent approver
+    // observes the first approval and cannot mint a second credential. The
+    // conditional UPDATE is the authority even if two writers race.
+    let mut tx = crate::db::begin_write(&app.db).await?;
     let row: Option<(String, Option<i64>)> =
         sqlx::query_as("SELECT expires_at, approved_by FROM device_codes WHERE user_code = ?1")
             .bind(&code)
-            .fetch_optional(&app.db)
+            .fetch_optional(&mut *tx)
             .await?;
     let Some((expires_at, approved_by)) = row else {
         return Err(AppError::bad_request("unknown code"));
@@ -177,27 +216,61 @@ pub async fn approve(
         return Ok(Json(json!({ "status": "already_approved" })));
     }
 
-    let token = random_token();
-    // The device flow is the human signing in for their own CLI, so the
-    // minted credential is an explicit human principal (BB-258). Agent
-    // credentials are minted separately per agent identity.
-    sqlx::query(
-        "INSERT INTO api_tokens (user_id, name, token_hash, created_at, principal_kind) VALUES (?1, 'cli', ?2, ?3, 'human')",
+    let updated = sqlx::query(
+        "UPDATE device_codes SET approved_by = ?2, token = NULL
+          WHERE user_code = ?1 AND approved_by IS NULL",
     )
+    .bind(&code)
     .bind(user.0.id)
-    .bind(sha256_hex(&token))
-    .bind(Utc::now().to_rfc3339())
-    .execute(&app.db)
-    .await?;
-
-    sqlx::query("UPDATE device_codes SET approved_by = ?2, token = ?3 WHERE user_code = ?1")
-        .bind(&code)
-        .bind(user.0.id)
-        .bind(&token)
-        .execute(&app.db)
-        .await?;
-
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if updated == 0 {
+        return Ok(Json(json!({ "status": "already_approved" })));
+    }
+    tx.commit().await?;
     Ok(Json(json!({ "status": "approved" })))
+}
+
+/// Remove expired device codes and web sessions. Runs hourly so abandoned
+/// rows do not accumulate when nobody polls the code again.
+pub async fn sweep_expired(db: &sqlx::SqlitePool) -> AppResult<(u64, u64)> {
+    let now = Utc::now().to_rfc3339();
+    let codes = sqlx::query(
+        "DELETE FROM device_codes
+          WHERE julianday(expires_at) IS NULL OR julianday(expires_at) <= julianday(?1)",
+    )
+    .bind(&now)
+    .execute(db)
+    .await?
+    .rows_affected();
+    let sessions = sqlx::query(
+        "DELETE FROM sessions
+          WHERE julianday(expires_at) IS NULL OR julianday(expires_at) <= julianday(?1)",
+    )
+    .bind(&now)
+    .execute(db)
+    .await?
+    .rows_affected();
+    Ok((codes, sessions))
+}
+
+/// Hourly expiry sweep for device codes and web sessions.
+pub fn spawn_expiry_sweep(state: AppState) {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(SWEEP_INTERVAL_SECS));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            match sweep_expired(&state.db).await {
+                Ok((codes, sessions)) if codes + sessions > 0 => {
+                    tracing::info!(codes, sessions, "expired device codes and sessions swept");
+                }
+                Ok(_) => {}
+                Err(error) => tracing::warn!(%error, "expired device code/session sweep failed"),
+            }
+        }
+    });
 }
 
 fn html_escape(s: &str) -> String {

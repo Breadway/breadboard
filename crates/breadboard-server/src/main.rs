@@ -102,6 +102,7 @@ async fn main() -> anyhow::Result<()> {
 
     reviews::spawn_escalation(state.clone());
     approvals::spawn_expiry_sweep(state.clone());
+    breadboard_server::device::spawn_expiry_sweep(state.clone());
     automation::spawn_sweep_scheduler(state.clone());
     tracing::info!(
         sweep_interval_mins = state.config.automation.sweep_interval_mins,
