@@ -114,6 +114,7 @@ async fn main() -> anyhow::Result<()> {
 
     background.push(reviews::spawn_escalation(state.clone()));
     background.push(approvals::spawn_expiry_sweep(state.clone()));
+    background.push(breadboard_server::device::spawn_expiry_sweep(state.clone()));
     background.push(automation::spawn_sweep_scheduler(state.clone()));
     tracing::info!(
         sweep_interval_mins = state.config.automation.sweep_interval_mins,

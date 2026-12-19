@@ -252,6 +252,21 @@ the client or its chat poller on a name it cannot own, so `apps/mcp` records its
 name only after the server accepts it and restores the previous identity when a
 rename or registration is refused.
 
+Agent ownership is canonical across space and hyphen spellings. A registration,
+rename, claim or chat write whose name canonicalizes to an identity owned by
+another user is refused (`409` on registration and rename, `403` on chat/claim
+writes) so owning one spelling cannot authorize another user's agent. The check
+runs inside the same write transaction as the session upsert or rename. A
+legacy session row with no owner (`agent_sessions.user_id IS NULL`) is treated
+as unowned, not as another user's: registering or writing as that canonical
+identity with the existing `session_id` atomically adopts the NULL-owner rows
+for that authenticated user when no other user owns the canonical identity;
+without that session proof the request is refused with a distinct unowned
+identity message. Operators can also remove the legacy name and re-register it.
+Administrative session ensures (pause, pin and launch completion) refresh or
+create the session row without changing an existing owner, including a NULL
+owner, and do not claim or refuse another user's agent.
+
 The mirror also holds: one session holds exactly one name. An explicit
 `agent_name` different from the name that session already registered is refused
 with `409`, including a claim or chat write, and names the existing name plus
@@ -390,7 +405,7 @@ neither is valid.
 | `GET` | `/api/connections` | `{ forgejo_configured, github_configured, forgejo: { connected, login?, avatar_url? }, github: { … }, github_installations: [{ id, account_login, account_type }] }` |
 | `GET` | `/api/users?q=` | search users by login or display name (minimum 2 characters, max 20) for the share dialog |
 | `GET` | `/api/projects` | projects the user can read: `{ id, key, name, forgejo_repo, provider, owner_id, visibility, member_count, next_number, archived }` |
-| `POST` | `/api/projects` | `{ key, name, forgejo_repo?, provider?, visibility? }`; `key` = uppercase letters/digits; `visibility` defaults to `private`; creator becomes owner; `forgejo_repo` accepts `owner/name`, `github:owner/name` or `forgejo:owner/name`; `201` |
+| `POST` | `/api/projects` | `{ key, name, forgejo_repo?, provider?, visibility? }`; `key` = uppercase letters/digits; `visibility` defaults to `private`; creator becomes owner; `forgejo_repo` accepts `owner/name`, `github:owner/name` or `forgejo:owner/name` (each segment ASCII letters/digits/`.`/`_`/`-`, never `.` or `..`); `201` |
 | `GET` | `/api/projects/{id}` | one project (owner or member, or public) |
 | `PATCH` | `/api/projects/{id}` | `{ name?, archived?, visibility?, provider?, forgejo_repo? }` (`forgejo_repo: null` detaches; a `github:`/`forgejo:` prefix sets the provider). Owner only |
 | `GET` | `/api/projects/{id}/shares` | owner plus explicit members: `[{ user_id, login, display_name, avatar_url, role }]`; owner role is `owner`, members are `editor` or `viewer` |
@@ -414,7 +429,7 @@ selecting that project's id. No selected cycle means no default. Multiple matchi
 open cycles return `409 conflict`; callers must provide `cycle_id`. Explicit cycle
 assignment always takes precedence. Changing project selections never moves existing
 issues. Markdown imports use the same issue-creation rule.
-| `POST` | `/api/issues` | create; `title` required. `project` (key or id) is required once more than one project exists; with exactly one project it may be omitted. There is no catch-all default. Key allocated from the project's counter. The local row is committed and returned `201` without waiting for Forgejo; `x-breadboard-writeback: pending` means a background writeback was scheduled (a failed one retries on the next reconcile pass), `none` means the project is not mapped to an enabled repo |
+| `POST` | `/api/issues` | create; `title` required. `project` (key or id) is required once more than one project exists; with exactly one project it may be omitted. There is no catch-all default. Key allocated from the project's counter. `estimate` is 0..1000, at most 50 labels of 1..50 characters each, and unknown request fields are rejected with `422`; invalid `assignee_id`/`epic_id`/`cycle_id` return `400`. The local row is committed and returned `201` without waiting for Forgejo; `x-breadboard-writeback: pending` means a background writeback was scheduled (a failed one retries on the next reconcile pass), `none` means the project is not mapped to an enabled repo |
 | `GET` | `/api/issues/{key}` | issue + `comments[]` + `sessions[]` (`{ issue_id, key, title, status, session_id, agent_name, first_seen, last_seen, last_state }`, most recent action first). The issue also carries `last_handoff` when a release note exists |
 | `GET` | `/api/issues/{key}/activity` | `sync_log` timeline, oldest first: `{ field, old_value, new_value, source, actor, at }[]`. Pagination: `limit` (default 500, max 2000) and `offset`. Stored values longer than 1000 characters keep a bounded preview plus the full value's sha256 and character count |
 | `GET` | `/api/issues/{key}/sessions` | sessions that touched the issue, most recent action first. The link survives release |
@@ -430,7 +445,7 @@ issues. Markdown imports use the same issue-creation rule.
 | `GET` | `/api/issues/{key}/reviews` | review requests for the issue, newest first, joined with `issue_key`, `issue_title`, `issue_status` |
 | `POST` | `/api/issues/{key}/reviews` | `{ reviewer, reviewer_kind?, pr_url?, pr_number?, pr_repo?, note? }`: file a request against an issue and the PR under review. At least one of `pr_url` / `pr_number` is required. `reviewer` is a human login or an agent name; the kind is inferred when omitted and both kinds share one table. The reviewer gets a `review` notification (human) or a DM push (agent). One active request per issue/reviewer; a duplicate is `409`. `201` |
 | `GET` | `/api/reviews` | review queue. `?reviewer=` returns that human/agent reviewer's records, accepting either `scratch sentinel` or `scratch-sentinel`; `?outstanding=true` limits it to unresolved requests and composes with `?issue=`; `?issue=` returns one issue's requests; neither returns every outstanding request. `limit` caps the unfiltered list at 500 |
-| `PATCH` | `/api/reviews/{id}` | `{ state, note?, agent_name? }`: record `accepted`, `changes_requested` or `approved`. `agent_name` is the identity check for an agent reviewer using a shared human session. Only the named reviewer may record an outcome; the requester gets `403` and must withdraw instead. An approved request is terminal. Emits `review.updated`; an outcome notifies the requester |
+| `PATCH` | `/api/reviews/{id}` | `{ state, note?, agent_name? }`: record `accepted`, `changes_requested` or `approved`. `agent_name` is the identity check for an agent reviewer using a shared human session; a human credential presenting an agent name must be the unique owner of that agent's canonical identity (space/hyphen equivalent, across sessions, profiles, claims and bound tokens; the same ownership gate as chat attribution and artifacts). Only the named reviewer may record an outcome; the requester gets `403` and must withdraw instead. An approved request is terminal. Emits `review.updated`; an outcome notifies the requester |
 | `DELETE` | `/api/reviews/{id}` | requester withdraws an unresolved request: the record is removed so it no longer gates done. `204`. A non-requester is `403`; an approved request cannot be withdrawn (`409`). Emits `review.updated` with `state: "withdrawn"` |
 | `GET` | `/api/approvals` | approval inbox. Filters: `filter` (`needs`, `all`, `approval`, `maintenance`, `info`, `changes`, `answered`), `status`, `kind`, `project` (key or id), `issue`, `urgency`, `agent`, `unread`, `q` (title/summary/body substring), `limit` (default 200, max 500), `offset`. Pending asks sort first, then newest. Each ask carries its events, screenshot links and proposed window. Reading with no `?agent=` uses your operator read cursor for `unread` |
 | `GET` | `/api/approvals/counts` | `{ needs, unread, all, approval, maintenance, info, changes, answered }` for the navigation badge and filter chips |
@@ -446,7 +461,7 @@ issues. Markdown imports use the same issue-creation rule.
 | `GET` | `/api/maintenance/freezes` | freeze and blackout periods overlapping `from`/`to`, optional `project`. The calendar renders these; overlaps never block a proposal or a decision |
 | `POST` | `/api/maintenance/freezes` | **operator only** (human principal credential, as for decisions): `{ label, starts_at, ends_at, project? }`. `201` |
 | `PATCH` | `/api/issues/{key}` | partial update (see IssuePatch below); synced-field changes append `sync_log` rows. The response does not wait for Forgejo; `x-breadboard-writeback: pending` means the push runs in the background |
-| `DELETE` | `/api/issues/{key}` | `204`, emits `card.deleted` |
+| `DELETE` | `/api/issues/{key}` | `204`, emits `card.deleted`. Records an `issue_tombstones` row for the key and its remote ref so later sync cannot re-import that ref; the remote issue itself is left untouched |
 | `PUT` | `/api/issues/{key}/project` | `{ project }` (key or id): moves the issue to a different project: re-keys it from the target project's counter and clears any Forgejo link (it belonged to the old project's repo). Best-effort closes the old linked Forgejo issue with a note, then re-creates it fresh on the new project's repo if one is mapped. Emits `card.updated` |
 | `POST` | `/api/issues/{key}/comments` | `{ body }`: adds a comment; pushed to Forgejo if the issue is linked. `201` |
 | `POST` | `/api/issues/{key}/claim` | agent claim: `{ agent_name, message?, mode?, session_id?, state?, note?, branch?, worktree?, repo?, pr_url?, pr_number?, head_sha? }`. `mode` is `exclusive` (default) or `intent`. Exclusive is first-wins (`409` on conflict) and moves a `backlog`/`todo` card to `doing` plus assigns it; taking the work also removes that same agent's queued intent. Exclusive also enforces the live budgets (10 per agent name, 100 per orchestrator tree) and returns `409` naming the limit and what to release; intents are not capped. While an issue is dispatched to a named agent (BB-155), only that name may take the exclusive claim (checked inside the same claim transaction); other names get `409` naming the dispatched agent, and the dispatched agent's successful claim completes the dispatch. Intents are not gated by dispatch. Intent is a soft reservation that never blocks, moves or assigns. `pr_url`, when present, must be an absolute http(s) URL. Re-claiming your own intent updates it. A claim carrying a `session_id` also upserts that session's link on the issue. Emits `agent.claimed`. `201` |
@@ -468,10 +483,10 @@ issues. Markdown imports use the same issue-creation rule.
 | `PUT` | `/api/chat/push-subs` | `{ room, enabled, agent_name? }`: toggle push for a shared room. DMs reject subscriptions because they always push |
 | `POST` | `/api/chat/uploads` | multipart `file` field: upload one image/file (10 MB max). Returns `{ id, filename, mime, size }`; attach ids to a message with `uploads: [id]` |
 | `POST` | `/api/chat/uploads/base64` | `{ filename, mime?, data_base64 }`: same, for MCP/CLI clients that cannot send multipart |
-| `GET` | `/api/chat/uploads/{id}` | authenticated download. Safe images (png/jpeg/gif/webp) render inline; everything else is served as an attachment with `nosniff` |
+| `GET` | `/api/chat/uploads/{id}` | authenticated download; requires access to the uploader or to the room of the message the upload is attached to (`404` otherwise, so ids are not enumerable). Safe images (png/jpeg/gif/webp) render inline; everything else is served as an attachment with `nosniff` |
 | `GET` | `/api/agents` | live agent claims (each joined with its issue key/title/status), exclusive first then intents, most-recent heartbeat first |
 | `GET` | `/api/agents/status` | server-side roll-up mirroring the opencode `bb-status` widget line: `{ total, live, stale, queued, done, active, review, verifying, blocked, remaining, line, claims[] }`. Counts cover exclusive work only; `queued` counts intents, and the line adds `N queued` when any exist |
-| `POST` | `/api/agents/register` | `{ agent_name?, session_id?, session_title?, host?, pid?, note?, parent_session_id?, orchestrator? }`: upsert this session and refresh `last_seen`. Omit `agent_name` for a unique curated name, or to reuse the name the session already holds (one name per session). An explicit `agent_name` different from that session's existing name is refused with `409` and `rename_required`; use the rename route. A bound agent credential must present its bound name (omitting it is `403`); an unbound agent credential may present a fresh, unclaimed name or omit `agent_name` for a server-assigned fresh name to bootstrap its binding, and the token row is bound atomically with registration. Bootstrap refuses any name already present in the agent identity tables or bound on any agent token, regardless of user or `session_id`, leaving the token unbound with no side effects (BB-296). `session_title` is the human-readable OpenCode title (the chat plugin reports it); a trimmed non-empty value replaces the stored title, while an omitted or empty value never clears one. `parent_session_id` is the OpenCode parent (the chat plugin reports it); `orchestrator` is an optional known name stored as the explicit `parent_agent_name` edge, which wins on display and may point at a sessionless agent, while its registered session (when any) is kept for fallback. Returns `{ agent_name, alternatives[], live, paused, session_id, session_title, parent_session_id, parent_agent_name, orchestrator, orchestrator_session_id }`; registration refreshes a paused name without unpausing it. `200` |
+| `POST` | `/api/agents/register` | `{ agent_name?, session_id?, session_title?, host?, pid?, note?, parent_session_id?, orchestrator? }`: upsert this session and refresh `last_seen`. Omit `agent_name` for a unique curated name, or to reuse the name the session already holds (one name per session). An explicit `agent_name` different from that session's existing name is refused with `409` and `rename_required`; use the rename route. A normal registration whose name canonicalizes (spaces and hyphens equivalent) to an identity owned by another user is refused with `409`; the same owner updating its own canonical identity is allowed. An unowned legacy row (`user_id` NULL) is refused with a distinct unowned message unless the request presents the existing `session_id`, which atomically adopts the NULL-owner rows for the authenticated user when no other owner exists; an operator can also remove and re-register the name (BB-307). A bound agent credential must present its bound name (omitting it is `403`); an unbound agent credential may present a fresh, unclaimed name or omit `agent_name` for a server-assigned fresh name to bootstrap its binding, and the token row is bound atomically with registration. Bootstrap refuses any name already present in the agent identity tables or bound on any agent token, regardless of user or `session_id`, leaving the token unbound with no side effects (BB-296). `session_title` is the human-readable OpenCode title (the chat plugin reports it); a trimmed non-empty value replaces the stored title, while an omitted or empty value never clears one. `parent_session_id` is the OpenCode parent (the chat plugin reports it); `orchestrator` is an optional known name stored as the explicit `parent_agent_name` edge, which wins on display and may point at a sessionless agent, while its registered session (when any) is kept for fallback. Returns `{ agent_name, alternatives[], live, paused, session_id, session_title, parent_session_id, parent_agent_name, orchestrator, orchestrator_session_id }`; registration refreshes a paused name without unpausing it. `200` |
 | `GET` | `/api/agents/roster` | the union of `agent_sessions`, `agent_profiles` and `agent_claims`, deduplicated by lowercased name: `{ agent_name, session_id, session_title, host, pid, note, first_seen, last_seen, live, paused, status, abandoned, abandoned_reason, message, state, claim_count, exclusive_count, intent_count, exclusive_limit, orchestrator_exclusive_count, orchestrator_exclusive_limit, user_id, login, paused_by, paused_by_login, paused_at, pinned, pinned_by, pinned_by_login, pinned_at, hidden, hidden_by, hidden_by_login, hidden_at, parent_session_id, parent_agent_name, orchestrator, orchestrator_session_id, launch_id, launch_machine, launch_area, launch_model, persistent, restart_policy, launch_status, launch_error, dispatches }`. `session_title` is the human-readable OpenCode title reported at registration and omitted when no title was ever supplied. `live` is a heartbeat inside 120 seconds on a name that is not paused; `status` is `live`, `stale` or `paused`. `abandoned` is true when the next maintenance pass would remove the row: no claims, no chat membership or DM, no open review request, not paused, not pinned, and a heartbeat older than `agents.subagent_prune_after_hours` for a row with a parent, `agents.ephemeral_prune_after_hours` for a sessionless row, or `agents.prune_after_hours` for a row with a session id; `abandoned_reason` explains it and names the window in use. Hidden rows are still returned so clients can count and reveal them. `orchestrator` is resolved name-first from `parent_agent_name`, then from `parent_session_id` matched against another roster entry's `session_id`; when neither matches, the raw link stays populated and `orchestrator` is omitted so clients can show it. `exclusive_limit` is the per-agent claim cap and `orchestrator_exclusive_count` / `orchestrator_exclusive_limit` are the live usage and cap for the whole tree this name belongs to (an unlinked agent is its own one-name tree). The `launch_*` fields come from the newest `agent_launches` row for the name (BB-156) and are present only for agents created through the launch form: `launch_machine` also wins over the registration-reported `host`; `persistent` marks a persistent launch (a successful one also pins the row); `launch_status` is `pending`, `launched` or `failed`, and `launch_error` carries the failure reason shown on the card. A name whose only trace is a failed launch still gets a roster entry, and it is never marked `abandoned`. `dispatches` lists the agent's active dispatch queue (BB-155), oldest first, each `{ dispatch_id, issue_key, issue_title, note, dispatched_by_login, dispatched_by_agent_name }`; it is empty for agents with nothing dispatched to them |
 
 | `POST` | `/api/agents/launch` | `{ agent_name, machine, area?, model, opening_prompt?, persistent?, restart_policy? }`: create and launch an agent on the chosen machine (BB-156). Operator only: requires a human principal on the instance owner account, so agent credentials are refused (403). Field validation failures are `400` with no row. Every later attempt is recorded in `agent_launches`: `200` with the launch record when the machine runner reports a session id, `409` when refused before the runner call (machine not configured or not launchable, name already live, another launch for the name still in flight), `502` when the runner call itself fails (unreachable, error response, or no session id reported); failures answer `{ error, launch }` and the reason shows on the agent card. The server sends a typed HMAC-signed job to the configured `[[launch.machines]]` runner and never executes shell; there is no fallback to another machine, and launching creates no claim. `restart_policy` is `off`, `always` or `on-failure` and requires `persistent` unless `off` |
@@ -499,12 +514,12 @@ issues. Markdown imports use the same issue-creation rule.
 | `POST` | `/api/automation/runs/{id}/finish` | close an acquired run: `{ success, detail? }` marks it `ran` or `failed`. Only a `started` row transitions; an unknown or already terminal run is `404` and keeps its recorded outcome. Any authenticated caller |
 | `GET` | `/api/agents/{name}/events` | per-agent activity timeline, newest first: `{ events[], has_more, next_before }`; each event is `{ id, agent_name, kind, issue_id?, issue_key?, pr_url?, pr_number?, room_id?, message_id?, summary, detail?, actor?, at }`. `kind` is `registered`, `claimed`, `released`, `state_change`, `paused`, `removed`, `pr_opened`, `pr_merged`, `ci_result`, `chat_sent` or `handoff`. Filter with a comma-separated `kind`, bound with RFC 3339 `since` / `until`, and page with `limit` (1-200, default 50) plus `before` from the previous page's `next_before`. Rows are written where the action happens and retained for 90 days; a kind whose action does not exist yet simply has no rows |
 | `GET` | `/api/repos` | synced repos visible to the user: `{ provider, repo, project_key, enabled, last_synced_at }` |
-| `POST` | `/api/repos` | `{ repo, key, name?, provider? }`: maps the repo to a project (created if absent), enables sync, kicks an initial import. `repo` accepts `owner/name`, `github:owner/name` or `forgejo:owner/name`; the prefix wins over `provider`. `provider` is `forgejo` (default) or `github`; a GitHub repo must be covered by an App installation. `201` |
+| `POST` | `/api/repos` | `{ repo, key, name?, provider? }`: maps the repo to a project (created if absent), enables sync, kicks an initial import. `repo` accepts `owner/name`, `github:owner/name` or `forgejo:owner/name` (segments ASCII letters/digits/`.`/`_`/`-`, never `.` or `..`); the prefix wins over `provider`. `provider` is `forgejo` (default) or `github`; a GitHub repo must be covered by an App installation. `201` |
 | `DELETE` | `/api/repos/{owner}/{name}?provider=` | disables sync for the repo (keeps imported data). `204` |
 | `GET` | `/api/github/repos` | repositories visible to the signed-in user through linked GitHub App installations: `[{ full_name, private, installation }]` |
 | `POST` | `/api/github/connect` | first-run helper: `{ repos: [{ repo, key?, name? }] }`; connects each App-visible repo to a private project, deriving a unique key from the repo name when `key` is omitted. Existing mappings are returned unchanged; per-repo failures are collected in `errors[]`. Returns `{ connected: RepoView[], errors: string[] }` |
-| `POST` | `/api/sync/reconcile` | run a reconcile pass now (background). `202 { "ok": true }` |
-| `POST` | `/api/import` | `{ project, markdown, dry_run?, repair? }`: headings → epics, checklist items → issues (`[x]` creates closed/done remotely too); returns created/skipped entries, `remote_would_create[]`, and `pending_writebacks[]` (`key`, `error`). Ordinary imports mirror only cards created in that request. Set `repair: true` to retry existing unlinked matches; combine with `dry_run: true` to list local keys that would be created remotely without writing. Duplicate item titles in one outline and multiply-matched existing cards are rejected as ambiguous. |
+| `POST` | `/api/sync/reconcile` | run a reconcile pass now (background). Instance owner only (`403` for other authenticated users). `202 { "ok": true }` |
+| `POST` | `/api/import` | `{ project, markdown, dry_run?, repair? }`: headings → epics, checklist items → issues (`[x]` creates closed/done remotely too); returns created/skipped entries, `remote_would_create[]`, and `pending_writebacks[]` (`key`, `error`). Requires edit access to the target project (`403` for non-members and viewers). Ordinary imports mirror only cards created in that request. Set `repair: true` to retry existing unlinked matches; combine with `dry_run: true` to list local keys that would be created remotely without writing. Duplicate item titles in one outline and multiply-matched existing cards are rejected as ambiguous. |
 | `POST` | `/webhooks/forgejo` | inbound sync: **no session auth**; HMAC-SHA256 over the raw body in `X-Forgejo-Signature` (or `X-Gitea-Signature`), verified against `forgejo.webhook_secret`. Handles `issues`, `issue_comment` and `pull_request` events for enabled repos; always `200` once authenticated (reconcile is the safety net); `401` on a bad signature |
 | `POST` | `/webhooks/github` | GitHub App webhook: **no session auth**; HMAC-SHA256 in `X-Hub-Signature-256` (`sha256=` prefix), verified against `github.webhook_secret`. Handles `issues`, `issue_comment`, `pull_request` and `installation` events; unknown or disabled repos are `200` |
 
@@ -575,7 +590,11 @@ full but prices only the cycle the allowance applies to.
 
 **IssuePatch**: every field optional; absent = unchanged. `title`, `body`,
 `status`, `priority` take a value. `estimate`, `assignee_id`, `epic_id`,
-`cycle_id` accept `null` to clear. `labels` and `links` replace the whole set.
+`cycle_id` accept `null` to clear. `estimate` is 0..1000, and `labels` allows
+at most 50 non-blank labels of 50 characters each; unknown fields, including
+nested objects such as `links[]`, are rejected with `422`. `labels` and `links`
+replace the whole set; invalid foreign ids
+(`assignee_id`, `epic_id`, `cycle_id`, or a link `target_id`) return `400`.
 
 ### Agent launches and runners (BB-156)
 
@@ -856,8 +875,8 @@ override note.
 | --- | --- | --- |
 | `POST` | `/auth/device` | start: `{ device_code, user_code, verification_uri, verification_uri_complete, expires_in, interval }` |
 | `GET` | `/auth/device?user_code=…` | approval page (bounces through Forgejo OAuth if not signed in) |
-| `POST` | `/auth/device/approve` | **session-authed**: `{ user_code }`; mints a `cli` token and attaches it to the pending code |
-| `POST` | `/auth/device/token` | poll: `{ device_code }` → `200 { access_token }` (one-time), `202 { status: "authorization_pending" }`, `410` expired, `404` unknown |
+| `POST` | `/auth/device/approve` | **session-authed**: `{ user_code }`; atomically marks the pending code approved (one approving writer wins; concurrent approvals return `already_approved`) and stores no token |
+| `POST` | `/auth/device/token` | poll: `{ device_code }` → `200 { access_token }` (one-time `cli` token minted in the same transaction as consuming the approved code), `202 { status: "authorization_pending" }`, `410` expired, `404` unknown. Expired device codes and web sessions are swept hourly |
 
 ### Notifications
 
@@ -939,9 +958,11 @@ all of them. Messages are capped at 2000 characters and append-only, except
 for soft deletion and room compaction (below). New messages fan out on SSE as
 `chat.message` so open clients update live.
 
-Push: DMs always push, and **@pings always push** (a ping is `@crumb-baron` or
-`@Crumb Baron` slugged to match the agent, or `@login` for a human). In a
-shared room, `@everyone` pings every human regardless of subscription, and
+Push: DMs always push, and in shared rooms **@pings always push** (a ping is
+`@crumb-baron` or `@Crumb Baron` slugged to match the agent, or `@login` for a
+human). Mention fan-out does not run for DMs: every DM member already gets the
+DM push, and mentioning an agent or human outside the DM never pushes the DM
+content to them. In a shared room, `@everyone` pings every human regardless of subscription, and
 every agent whose session heartbeat is inside `chat.everyone_active_minutes`
 (default 15, `0` pings every known agent) or that is pinned. An idle agent is
 not pinged, but it still reads the message from history when it wakes, so
@@ -1074,7 +1095,9 @@ timestamp so the next inclusive `since` pass starts there. A tie group larger
 than 100 issues alone cannot be split with the timestamp cursor, so it is
 deferred with the cursor unchanged. Any per-issue apply failure or comment
 fetch/apply failure also leaves `last_synced_at` unchanged so the next pass
-retries. `POST /api/sync/reconcile` runs a pass on demand.
+retries. When synced cards exist the pass also reads a full paginated snapshot
+of issues and PRs to detect remote deletions (see **Deletions**).
+`POST /api/sync/reconcile` runs a pass on demand.
 
 **Writeback:** with `forgejo.api_token` set:
 
@@ -1112,12 +1135,13 @@ sha256 and character count so the audit table does not duplicate whole bodies. W
 the newer side its value is applied; when breadboard is the newer side no change
 is applied and writeback (or the next breadboard edit) resolves it.
 
-**Drift signal:** when the *reconcile* pass (not the webhook fast path) finds a
-field the two sides disagree on, a `sync.drift` event fires in addition to the
-`sync_log` row: it carries `field`, both values, the winning side, and a
-timestamp. This is the live signal that a webhook was missed. It fires whether
-Forgejo or breadboard won the field. The webhook path stays silent: an
-out-of-order webhook is not a missed one.
+**Drift signal:** when an inbound sync (webhook fast path or reconcile pass)
+finds a field the two sides disagree on, a `sync.drift` event fires in
+addition to the `sync_log` row (when applied): it carries `field`, both values,
+the winning side, and a timestamp. Because conflict resolution is whole-issue
+last-writer-wins, this keeps overwritten concurrent edits visible and
+recoverable on both paths; the echo of a writeback differs in no fields and
+stays silent.
 
 **Comment echo suppression:** a breadboard-authored comment is stored with a
 null `external_id`, then writeback records the Forgejo comment id on it. When
@@ -1134,9 +1158,21 @@ recognises it two ways and never duplicates it:
 A comment that originates in Forgejo is inserted once (keyed by `external_id`)
 and is never written back: only `POST /api/issues/{key}/comments` triggers
 writeback, and the webhook path does not. Redelivery and edits (same Forgejo id,
-new body) update the row in place. Reconcile also re-fetches and upserts
-comments for changed issues, covering missed comment webhooks and comments on
-an issue imported late. Known gap: comment deletions are not reconciled.
+new body) update the row in place. An `issue_comment` `deleted` webhook removes
+the synced local comment by `external_id` on both providers. Reconcile also
+re-fetches and upserts comments for changed issues, covering missed comment
+webhooks and comments on an issue imported late. Known gap: comment deletions
+whose webhook was missed are not reconciled.
+
+**Deletions:** local `DELETE /api/issues/{key}` writes an `issue_tombstones`
+row carrying the key and remote ref; webhook, reconcile and a repo re-add skip
+that ref on import, and the remote issue is left untouched. Remote deletions
+flow back locally: `issues` and `issue_comment` `deleted` webhooks remove the
+synced card or comment, and each reconcile pass with synced cards takes a
+complete full snapshot of issues and PRs (all states) and removes local synced
+cards absent from it. A truncated snapshot at the page cap skips vanished-issue
+detection. Remote-deleted cards are removed without a tombstone so a restored
+or recreated remote issue can be imported again.
 
 **Scope:** only repos in `repo_sync_state` with `enabled = 1`, each mapped to a
 project via `projects.forgejo_repo` (`POST /api/repos`). Issues in an enabled

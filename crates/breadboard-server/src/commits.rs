@@ -40,6 +40,7 @@ pub fn routes() -> Router<AppState> {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NewCommit {
     /// `owner/name`. Stored as given; lookups are case-insensitive.
     pub repo: String,

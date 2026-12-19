@@ -1607,6 +1607,71 @@ async fn allowance_range_extends_past_thirty_days() {
     }
 }
 
+#[tokio::test]
+async fn usage_queries_use_covering_indexes() {
+    let app = tu::spawn().await;
+    let indexes: Vec<String> = sqlx::query_scalar(
+        "SELECT name FROM sqlite_master
+          WHERE type = 'index' AND tbl_name = 'usage_sessions'",
+    )
+    .fetch_all(&app.db)
+    .await
+    .unwrap();
+    assert!(
+        indexes
+            .iter()
+            .any(|name| name == "idx_usage_sessions_session_day"),
+        "missing session/day covering index: {indexes:?}"
+    );
+
+    let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(
+        "EXPLAIN QUERY PLAN
+         SELECT SUM(input_tokens) FROM usage_sessions
+          WHERE session_id = 'ses_x'
+            AND day >= '2026-01-01' AND day < '2026-02-01'",
+    )
+    .fetch_all(&app.db)
+    .await
+    .unwrap();
+    assert!(
+        plan.iter()
+            .any(|row| row.3.contains("idx_usage_sessions_session_day")),
+        "session/day lookup does not use covering index: {plan:?}"
+    );
+
+    let session_plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(
+        "EXPLAIN QUERY PLAN
+         SELECT agent_name FROM agent_sessions
+          WHERE session_id = 'ses_x'
+          ORDER BY last_seen DESC, agent_name ASC LIMIT 1",
+    )
+    .fetch_all(&app.db)
+    .await
+    .unwrap();
+    assert!(
+        session_plan
+            .iter()
+            .any(|row| row.3.contains("idx_agent_sessions_resolution")),
+        "resolution lookup does not use covering index: {session_plan:?}"
+    );
+
+    let claim_plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(
+        "EXPLAIN QUERY PLAN
+         SELECT lower(agent_name) FROM agent_claims
+          WHERE session_id = 'ses_x'
+          ORDER BY last_heartbeat DESC, agent_name ASC LIMIT 1",
+    )
+    .fetch_all(&app.db)
+    .await
+    .unwrap();
+    assert!(
+        claim_plan
+            .iter()
+            .any(|row| row.3.contains("idx_agent_claims_resolution")),
+        "claim resolution lookup does not use covering index: {claim_plan:?}"
+    );
+}
+
 fn approx(actual: f64, expected: f64) {
     assert!(
         (actual - expected).abs() < 1e-6,

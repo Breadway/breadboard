@@ -6,7 +6,8 @@ use common as tu;
 use std::time::Duration;
 
 use breadboard_server::{
-    agent_events, agent_prune, approvals, artifacts, automation, db, notify, reviews, sync, uploads,
+    agent_events, agent_prune, approvals, artifacts, automation, db, device, notify, reviews, sync,
+    uploads,
 };
 
 #[tokio::test]
@@ -27,6 +28,7 @@ async fn background_loops_stop_when_shutdown_is_signalled() {
         notify::spawn_daily_digest(state.clone()),
         reviews::spawn_escalation(state.clone()),
         approvals::spawn_expiry_sweep(state.clone()),
+        device::spawn_expiry_sweep(state.clone()),
         automation::spawn_sweep_scheduler(state.clone()),
     ];
 
