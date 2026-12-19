@@ -12,6 +12,9 @@ pub struct Forgejo {
     http: reqwest::Client,
     base: String,
     token: String,
+    /// Upper bound on pages per list walk; tests can lower it to exercise the
+    /// loud pagination-cap error without generating hundreds of pages.
+    max_pages: u32,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -113,13 +116,26 @@ pub struct RemoteComment {
     pub updated_at: String,
 }
 
+/// Forgejo clamps `limit` to `max_response_items` (50 on the live instance).
+const ISSUE_PAGE_SIZE: usize = 50;
+const LABEL_PAGE_SIZE: usize = 50;
+const MAX_PAGES: u32 = 1000;
+
 impl Forgejo {
     pub fn new(http: reqwest::Client, cfg: &ForgejoConfig) -> Self {
         Self {
             http,
             base: format!("{}/api/v1", cfg.base_url.trim_end_matches('/')),
             token: cfg.api_token.clone(),
+            max_pages: MAX_PAGES,
         }
+    }
+
+    /// Override the pagination page cap (mainly for tests exercising the
+    /// loud cap error path).
+    pub fn with_max_pages(mut self, max_pages: u32) -> Self {
+        self.max_pages = max_pages.max(1);
+        self
     }
 
     pub fn is_configured(&self) -> bool {
@@ -130,6 +146,19 @@ impl Forgejo {
         self.http
             .request(method, format!("{}{path}", self.base))
             .header("Authorization", format!("token {}", self.token))
+    }
+
+    /// Validate and percent-encode the owner/repo pair before building a
+    /// request path, so a stored or caller-supplied ref cannot reshape the
+    /// request made with the service token.
+    fn repo_base(owner: &str, repo: &str) -> anyhow::Result<String> {
+        let full = format!("{owner}/{repo}");
+        crate::git::validate_repo_ref(&full)?;
+        Ok(format!(
+            "/repos/{}/{}",
+            urlencoding::encode(owner),
+            urlencoding::encode(repo)
+        ))
     }
 
     async fn json<T: serde::de::DeserializeOwned>(
@@ -159,20 +188,24 @@ impl Forgejo {
         repo: &str,
         since: Option<&str>,
     ) -> anyhow::Result<Vec<RemoteIssue>> {
+        let base = Self::repo_base(owner, repo)?;
         let mut out = Vec::new();
-        for page in 1..=50u32 {
-            let mut url = format!("/repos/{owner}/{repo}/issues?state=all&limit=50&page={page}");
+        for page in 1..=self.max_pages {
+            let mut url = format!("{base}/issues?state=all&limit={ISSUE_PAGE_SIZE}&page={page}");
             if let Some(s) = since {
                 url.push_str(&format!("&since={}", urlencoding::encode(s)));
             }
             let batch: Vec<RemoteIssue> = self.json(self.req(reqwest::Method::GET, &url)).await?;
             let n = batch.len();
             out.extend(batch);
-            if n < 50 {
-                break;
+            if n < ISSUE_PAGE_SIZE {
+                return Ok(out);
             }
         }
-        Ok(out)
+        Err(anyhow!(
+            "forgejo issue pagination exceeded {} pages for {owner}/{repo}",
+            self.max_pages
+        ))
     }
 
     /// Full issues-and-PRs snapshot (all states), paginated, for reconcile
@@ -203,11 +236,9 @@ impl Forgejo {
         repo: &str,
         number: i64,
     ) -> anyhow::Result<RemoteIssue> {
-        self.json(self.req(
-            reqwest::Method::GET,
-            &format!("/repos/{owner}/{repo}/issues/{number}"),
-        ))
-        .await
+        let base = Self::repo_base(owner, repo)?;
+        self.json(self.req(reqwest::Method::GET, &format!("{base}/issues/{number}")))
+            .await
     }
 
     pub async fn find_import_issue(
@@ -216,13 +247,22 @@ impl Forgejo {
         repo: &str,
         marker: &str,
     ) -> anyhow::Result<Option<RemoteIssue>> {
-        let issues: Vec<RemoteIssue> = self
-            .json(self.req(
-                reqwest::Method::GET,
-                &format!("/repos/{owner}/{repo}/issues?state=all&limit=50&page=1"),
-            ))
-            .await?;
-        Ok(issues.into_iter().find(|issue| issue.body.contains(marker)))
+        let base = Self::repo_base(owner, repo)?;
+        for page in 1..=self.max_pages {
+            let url = format!("{base}/issues?state=all&limit={ISSUE_PAGE_SIZE}&page={page}");
+            let issues: Vec<RemoteIssue> = self.json(self.req(reqwest::Method::GET, &url)).await?;
+            let complete = issues.len() < ISSUE_PAGE_SIZE;
+            if let Some(found) = issues.into_iter().find(|issue| issue.body.contains(marker)) {
+                return Ok(Some(found));
+            }
+            if complete {
+                return Ok(None);
+            }
+        }
+        Err(anyhow!(
+            "forgejo issue pagination exceeded {} pages searching for import marker in {owner}/{repo}",
+            self.max_pages
+        ))
     }
 
     pub async fn issue_comments(
@@ -231,11 +271,22 @@ impl Forgejo {
         repo: &str,
         number: i64,
     ) -> anyhow::Result<Vec<RemoteComment>> {
-        self.json(self.req(
-            reqwest::Method::GET,
-            &format!("/repos/{owner}/{repo}/issues/{number}/comments"),
+        let base = Self::repo_base(owner, repo)?;
+        let mut out = Vec::new();
+        for page in 1..=self.max_pages {
+            let url =
+                format!("{base}/issues/{number}/comments?limit={ISSUE_PAGE_SIZE}&page={page}");
+            let batch: Vec<RemoteComment> = self.json(self.req(reqwest::Method::GET, &url)).await?;
+            let n = batch.len();
+            out.extend(batch);
+            if n < ISSUE_PAGE_SIZE {
+                return Ok(out);
+            }
+        }
+        Err(anyhow!(
+            "forgejo comment pagination exceeded {} pages for {owner}/{repo}#{number}",
+            self.max_pages
         ))
-        .await
     }
 
     /// PATCH title / body / state / assignees. `None` fields are left untouched.
@@ -262,13 +313,11 @@ impl Forgejo {
         if payload.is_empty() {
             return Ok(());
         }
+        let base = Self::repo_base(owner, repo)?;
         let _: serde_json::Value = self
             .json(
-                self.req(
-                    reqwest::Method::PATCH,
-                    &format!("/repos/{owner}/{repo}/issues/{number}"),
-                )
-                .json(&serde_json::Value::Object(payload)),
+                self.req(reqwest::Method::PATCH, &format!("{base}/issues/{number}"))
+                    .json(&serde_json::Value::Object(payload)),
             )
             .await?;
         Ok(())
@@ -282,12 +331,23 @@ impl Forgejo {
         number: i64,
         names: &[String],
     ) -> anyhow::Result<()> {
-        let existing: Vec<RemoteLabel> = self
-            .json(self.req(
-                reqwest::Method::GET,
-                &format!("/repos/{owner}/{repo}/labels?limit=100"),
-            ))
-            .await?;
+        let base = Self::repo_base(owner, repo)?;
+        let mut existing: Vec<RemoteLabel> = Vec::new();
+        for page in 1..=self.max_pages {
+            let url = format!("{base}/labels?limit={LABEL_PAGE_SIZE}&page={page}");
+            let batch: Vec<RemoteLabel> = self.json(self.req(reqwest::Method::GET, &url)).await?;
+            let n = batch.len();
+            existing.extend(batch);
+            if n < LABEL_PAGE_SIZE {
+                break;
+            }
+            if page == self.max_pages {
+                return Err(anyhow!(
+                    "forgejo label pagination exceeded {} pages for {owner}/{repo}",
+                    self.max_pages
+                ));
+            }
+        }
         let mut ids = Vec::new();
         for name in names {
             if let Some(l) = existing.iter().find(|l| l.name.eq_ignore_ascii_case(name)) {
@@ -295,11 +355,8 @@ impl Forgejo {
             } else {
                 let created: RemoteLabel = self
                     .json(
-                        self.req(
-                            reqwest::Method::POST,
-                            &format!("/repos/{owner}/{repo}/labels"),
-                        )
-                        .json(&serde_json::json!({ "name": name, "color": "#8a8a8a" })),
+                        self.req(reqwest::Method::POST, &format!("{base}/labels"))
+                            .json(&serde_json::json!({ "name": name, "color": "#8a8a8a" })),
                     )
                     .await?;
                 ids.push(created.id);
@@ -309,7 +366,7 @@ impl Forgejo {
             .json(
                 self.req(
                     reqwest::Method::PUT,
-                    &format!("/repos/{owner}/{repo}/issues/{number}/labels"),
+                    &format!("{base}/issues/{number}/labels"),
                 )
                 .json(&serde_json::json!({ "labels": ids })),
             )
@@ -327,16 +384,14 @@ impl Forgejo {
         body: &str,
         assignees: &[String],
     ) -> anyhow::Result<RemoteIssue> {
+        let base = Self::repo_base(owner, repo)?;
         let mut payload = serde_json::json!({ "title": title, "body": body });
         if !assignees.is_empty() {
             payload["assignees"] = serde_json::json!(assignees);
         }
         self.json(
-            self.req(
-                reqwest::Method::POST,
-                &format!("/repos/{owner}/{repo}/issues"),
-            )
-            .json(&payload),
+            self.req(reqwest::Method::POST, &format!("{base}/issues"))
+                .json(&payload),
         )
         .await
     }
@@ -348,10 +403,11 @@ impl Forgejo {
         number: i64,
         body: &str,
     ) -> anyhow::Result<RemoteComment> {
+        let base = Self::repo_base(owner, repo)?;
         self.json(
             self.req(
                 reqwest::Method::POST,
-                &format!("/repos/{owner}/{repo}/issues/{number}/comments"),
+                &format!("{base}/issues/{number}/comments"),
             )
             .json(&serde_json::json!({ "body": body })),
         )
@@ -359,8 +415,9 @@ impl Forgejo {
     }
 }
 
-/// Split `"owner/repo"` into its parts.
+/// Split and validate `"owner/repo"` into its parts.
 pub fn split_repo(full: &str) -> anyhow::Result<(&str, &str)> {
+    crate::git::validate_repo_ref(full)?;
     full.split_once('/')
         .ok_or_else(|| anyhow!("repo must be `owner/name`, got {full:?}"))
 }
