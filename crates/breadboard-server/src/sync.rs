@@ -35,8 +35,35 @@ pub fn map_status(fg_closed: bool, current: Status) -> Status {
     }
 }
 
+/// Remove the hidden `breadboard-import` marker writeback appends for dedup
+/// (and any whitespace before it) from the end of a body. The marker is only
+/// a transport detail; it must never enter a local body or a later update.
+fn strip_import_marker(s: &str) -> String {
+    const PREFIX: &str = "<!-- breadboard-import:";
+    const SUFFIX: &str = " -->";
+    let mut out = s.trim_end();
+    while let Some(start) = out.rfind(PREFIX) {
+        let marker = &out[start..];
+        let Some(key) = marker
+            .strip_prefix(PREFIX)
+            .and_then(|rest| rest.strip_suffix(SUFFIX))
+        else {
+            break;
+        };
+        if key.is_empty()
+            || !key
+                .chars()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '-')
+        {
+            break;
+        }
+        out = out[..start].trim_end();
+    }
+    out.to_string()
+}
+
 fn norm_body(s: &str) -> String {
-    s.replace("\r\n", "\n").trim_end().to_string()
+    strip_import_marker(&s.replace("\r\n", "\n"))
 }
 
 const CLOSE_KEYWORDS: &[&str] = &[
@@ -770,7 +797,7 @@ pub async fn writeback_new_issue_result(state: &AppState, issue: Issue) -> (Issu
         None => vec![],
     };
 
-    let remote_body = format!("{}\n\n{}", issue.body, marker);
+    let remote_body = format!("{}\n\n{}", norm_body(&issue.body), marker);
     let fg = match client
         .create_issue(owner, name, &issue.title, &remote_body, &assignees)
         .await
@@ -1085,23 +1112,36 @@ pub async fn reconcile_once(state: &AppState) -> anyhow::Result<()> {
 }
 
 /// Spawn the background reconcile loop.
-pub fn spawn_reconcile(state: AppState) {
+pub fn spawn_reconcile(state: AppState) -> tokio::task::JoinHandle<()> {
     let interval_mins = state.config.forgejo.reconcile_interval_mins.max(1);
+    let mut shutdown = state.shutdown.subscribe();
     tokio::spawn(async move {
         // Let startup traffic settle: a restart should not immediately walk
         // every repo while clients are loading the board for the first time.
-        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        tokio::select! {
+            _ = crate::shutdown::cancelled(&mut shutdown) => return,
+            _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => {}
+        }
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(interval_mins * 60));
         // A pass that overruns the interval must not fire the missed ticks back
         // to back; wait a full interval after it finishes instead.
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
-            tick.tick().await;
+            if *shutdown.borrow() {
+                break;
+            }
+            tokio::select! {
+                _ = crate::shutdown::cancelled(&mut shutdown) => break,
+                _ = tick.tick() => {}
+            }
+            if *shutdown.borrow() {
+                break;
+            }
             if let Err(e) = reconcile_once(&state).await {
                 tracing::warn!(error = %e, "reconcile loop error");
             }
         }
-    });
+    })
 }
 
 // --- helpers -------------------------------------------------------------

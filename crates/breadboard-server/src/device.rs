@@ -256,12 +256,22 @@ pub async fn sweep_expired(db: &sqlx::SqlitePool) -> AppResult<(u64, u64)> {
 }
 
 /// Hourly expiry sweep for device codes and web sessions.
-pub fn spawn_expiry_sweep(state: AppState) {
+pub fn spawn_expiry_sweep(state: AppState) -> tokio::task::JoinHandle<()> {
+    let mut shutdown = state.shutdown.subscribe();
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(SWEEP_INTERVAL_SECS));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
-            tick.tick().await;
+            if *shutdown.borrow() {
+                break;
+            }
+            tokio::select! {
+                _ = crate::shutdown::cancelled(&mut shutdown) => break,
+                _ = tick.tick() => {}
+            }
+            if *shutdown.borrow() {
+                break;
+            }
             match sweep_expired(&state.db).await {
                 Ok((codes, sessions)) if codes + sessions > 0 => {
                     tracing::info!(codes, sessions, "expired device codes and sessions swept");
@@ -270,7 +280,7 @@ pub fn spawn_expiry_sweep(state: AppState) {
                 Err(error) => tracing::warn!(%error, "expired device code/session sweep failed"),
             }
         }
-    });
+    })
 }
 
 fn html_escape(s: &str) -> String {
