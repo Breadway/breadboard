@@ -37,6 +37,15 @@ Frontend:
 cd apps/web && npm ci && npm run dev
 ```
 
+### Migrations
+
+Schema changes live in `migrations/` and must be safe to replay on a fresh
+database and on a production copy. One-off production data repairs do not
+belong in schema migrations: run them through an ops script or the runbook so
+fresh installs do not replay historical incidents. Existing repair migrations
+(0031, 0038) stay in place because sqlx checksums applied migrations and
+removing or editing them would fail startup on already-migrated databases.
+
 ### Keeping the contract honest
 
 `Documentation.md` is the source of truth for the REST routes, the SSE
