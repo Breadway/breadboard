@@ -87,14 +87,18 @@ pub struct EpicView {
     total: i64,
 }
 
-async fn epic_view(app: &AppState, epic: Epic) -> AppResult<EpicView> {
-    let counts = store::epic_progress(&app.db, epic.id).await?;
-    let total = counts.iter().map(|(_, n)| n).sum();
-    Ok(EpicView {
+fn epic_view_with_progress(epic: Epic, counts: [(String, i64); 5]) -> EpicView {
+    let total = counts.iter().map(|(_, n)| *n).sum();
+    EpicView {
         epic,
         progress: counts.into_iter().collect(),
         total,
-    })
+    }
+}
+
+async fn epic_view(app: &AppState, epic: Epic) -> AppResult<EpicView> {
+    let counts = store::epic_progress(&app.db, epic.id).await?;
+    Ok(epic_view_with_progress(epic, counts))
 }
 
 async fn require_epic_access(
@@ -121,10 +125,18 @@ pub async fn list_epics(
     user: AuthUser,
 ) -> AppResult<Json<Vec<EpicView>>> {
     let owner = auth::is_instance_owner(&app, user.0.id).await?;
-    let mut out = Vec::new();
-    for e in store::list_epics_for(&app.db, user.0.id, owner).await? {
-        out.push(epic_view(&app, e).await?);
-    }
+    let epics = store::list_epics_for(&app.db, user.0.id, owner).await?;
+    let ids: Vec<i64> = epics.iter().map(|epic| epic.id).collect();
+    let mut progress = store::epic_progress_for(&app.db, &ids).await?;
+    let out = epics
+        .into_iter()
+        .map(|epic| {
+            let counts = progress
+                .remove(&epic.id)
+                .unwrap_or_else(store::empty_epic_progress);
+            epic_view_with_progress(epic, counts)
+        })
+        .collect();
     Ok(Json(out))
 }
 
@@ -470,6 +482,7 @@ pub async fn get_session_issues(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NewComment {
     body: String,
 }
@@ -663,6 +676,7 @@ pub async fn list_repos(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AddRepo {
     /// `owner/name` on the configured host.
     repo: String,
@@ -753,6 +767,7 @@ pub async fn remove_repo(
 // --- project sharing ------------------------------------------------------
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NewShare {
     login: String,
     #[serde(default)]
@@ -760,6 +775,7 @@ pub struct NewShare {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SharePatch {
     role: String,
 }
@@ -895,11 +911,13 @@ pub async fn list_github_repos(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ConnectGithub {
     repos: Vec<GithubRepoChoice>,
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GithubRepoChoice {
     repo: String,
     #[serde(default)]
@@ -1055,8 +1073,11 @@ pub struct ReconcileResponse {
 }
 pub async fn reconcile_now(
     State(app): State<AppState>,
-    _user: AuthUser,
+    user: AuthUser,
 ) -> AppResult<(StatusCode, Json<ReconcileResponse>)> {
+    if !auth::is_instance_owner(&app, user.0.id).await? {
+        return Err(AppError::Forbidden);
+    }
     tokio::spawn(async move {
         if let Err(e) = sync::reconcile_once(&app).await {
             tracing::warn!(error = %e, "manual reconcile failed");
@@ -1109,10 +1130,10 @@ pub async fn mark_all_notifications_read(
 
 pub async fn import_markdown(
     State(app): State<AppState>,
-    _user: AuthUser,
+    user: AuthUser,
     Json(req): Json<crate::import::ImportRequest>,
 ) -> AppResult<Json<crate::import::ImportResult>> {
-    Ok(Json(crate::import::run(&app, &req).await?))
+    Ok(Json(crate::import::run(&app, user.0.id, &req).await?))
 }
 
 pub async fn get_notification_prefs(
@@ -1300,6 +1321,34 @@ async fn require_chat_room_access(
         }
     }
     Ok(())
+}
+
+/// Uploads inherit the visibility of the room their message belongs to; an
+/// unattached upload is visible only to its uploader. Missing access is a 404
+/// so sequential ids cannot be enumerated as proof an upload exists.
+async fn require_chat_upload_access(
+    app: &AppState,
+    user: &breadboard_core::User,
+    stored: &store::StoredUpload,
+) -> AppResult<()> {
+    if auth::is_instance_owner(app, user.id).await? {
+        return Ok(());
+    }
+    if let Some(message_id) = stored.message_id {
+        let message = store::get_chat_message(&app.db, message_id)
+            .await?
+            .ok_or(AppError::NotFound)?;
+        let room = store::get_chat_room(&app.db, message.room_id).await?;
+        return match require_chat_room_access(app, user, &room).await {
+            Ok(()) => Ok(()),
+            Err(AppError::Forbidden) => Err(AppError::NotFound),
+            Err(other) => Err(other),
+        };
+    }
+    if stored.uploader_user_id == Some(user.id) {
+        return Ok(());
+    }
+    Err(AppError::NotFound)
 }
 
 async fn resolve_chat_room(
@@ -1929,6 +1978,7 @@ async fn save_upload_file(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UploadBase64 {
     pub filename: String,
     #[serde(default)]
@@ -1964,10 +2014,11 @@ pub async fn upload_chat_file_base64(
 
 pub async fn get_chat_upload(
     State(app): State<AppState>,
-    _user: AuthUser,
+    user: AuthUser,
     Path(id): Path<i64>,
 ) -> AppResult<Response> {
     let stored = store::get_chat_upload(&app.db, id).await?;
+    require_chat_upload_access(&app, &user.0, &stored).await?;
     let path = app.config.uploads_dir().join(&stored.path);
     let body = crate::files::stream_file_body(&path)
         .await
