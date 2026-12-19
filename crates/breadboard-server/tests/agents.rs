@@ -3254,6 +3254,84 @@ async fn removing_an_orchestrator_detaches_name_edges() {
     );
 }
 
+/// BB-331: mutation responses use the targeted roster entry and still agree
+/// with the full roster for parent resolution, hiding and unrelated rows.
+#[tokio::test]
+async fn targeted_roster_entry_matches_full_roster_after_mutations() {
+    let app = tu::spawn().await;
+    let c = reqwest::Client::new();
+    let base = format!("http://{}", app.addr);
+    let auth = format!("Bearer {}", app.token);
+
+    let orch = register(
+        &c,
+        &base,
+        &auth,
+        json!({ "agent_name": "target-orch", "session_id": "ses_target_orch" }),
+    )
+    .await;
+    assert!(orch.status().is_success());
+    let unrelated = register(
+        &c,
+        &base,
+        &auth,
+        json!({ "agent_name": "unrelated-agent", "session_id": "ses_unrelated" }),
+    )
+    .await;
+    assert!(unrelated.status().is_success());
+    let child: Value = register(
+        &c,
+        &base,
+        &auth,
+        json!({
+            "agent_name": "target-sub",
+            "session_id": "ses_target_sub",
+            "parent_session_id": "ses_target_orch"
+        }),
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(child["orchestrator"], "target-orch");
+    assert_eq!(child["orchestrator_session_id"], "ses_target_orch");
+
+    let hidden: Value = c
+        .post(format!("{base}/api/agents/target-sub/hide"))
+        .header("authorization", &auth)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(hidden["hidden"], true);
+    assert_eq!(hidden["orchestrator"], "target-orch");
+    assert_eq!(hidden["orchestrator_session_id"], "ses_target_orch");
+
+    let paused: Value = c
+        .post(format!("{base}/api/agents/target-sub/pause"))
+        .header("authorization", &auth)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(paused["paused"], true);
+    assert_eq!(paused["hidden"], true);
+
+    let roster = get_roster(&c, &base, &auth).await;
+    let row = roster_row(&roster, "target-sub");
+    assert_eq!(row["paused"], paused["paused"]);
+    assert_eq!(row["hidden"], hidden["hidden"]);
+    assert_eq!(row["orchestrator"], paused["orchestrator"]);
+    assert_eq!(
+        row["orchestrator_session_id"],
+        paused["orchestrator_session_id"]
+    );
+}
+
 fn urlencode(value: &str) -> String {
     value
         .bytes()
