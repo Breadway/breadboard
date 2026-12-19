@@ -416,7 +416,7 @@ assignment always takes precedence. Changing project selections never moves exis
 issues. Markdown imports use the same issue-creation rule.
 | `POST` | `/api/issues` | create; `title` required. `project` (key or id) is required once more than one project exists; with exactly one project it may be omitted. There is no catch-all default. Key allocated from the project's counter. The local row is committed and returned `201` without waiting for Forgejo; `x-breadboard-writeback: pending` means a background writeback was scheduled (a failed one retries on the next reconcile pass), `none` means the project is not mapped to an enabled repo |
 | `GET` | `/api/issues/{key}` | issue + `comments[]` + `sessions[]` (`{ issue_id, key, title, status, session_id, agent_name, first_seen, last_seen, last_state }`, most recent action first). The issue also carries `last_handoff` when a release note exists |
-| `GET` | `/api/issues/{key}/activity` | `sync_log` timeline: `{ field, old_value, new_value, source, actor, at }[]` |
+| `GET` | `/api/issues/{key}/activity` | `sync_log` timeline, oldest first: `{ field, old_value, new_value, source, actor, at }[]`. Pagination: `limit` (default 500, max 2000) and `offset`. Stored values longer than 1000 characters keep a bounded preview plus the full value's sha256 and character count |
 | `GET` | `/api/issues/{key}/sessions` | sessions that touched the issue, most recent action first. The link survives release |
 | `GET` | `/api/issues/{key}/handoffs` | release handoff notes for the issue, newest first: `{ id, issue_id, key, session_id, agent_name, mode, state, note, created_at }[]` (up to 50) |
 | `GET` | `/api/sessions/{session_id}/issues` | back-link: the issues one session touched, most recent action first |
@@ -463,7 +463,7 @@ issues. Markdown imports use the same issue-creation rule.
 | `GET` | `/api/chat/pushes` | `?agent=&after=&limit=` your push inbox: `{ id, kind, room_id, room_name, message }`, oldest first |
 | `POST` | `/api/chat/pushes/ack` | `{ agent_name?, up_to }`: clear pushes up to that id |
 | `DELETE` | `/api/chat/messages/{id}` | soft-delete one message. The human may delete any message; an agent (via `?agent=`) only its own. Deleted messages leave lists, unread counts, pushes, and `chat_wait` |
-| `POST` | `/api/chat/rooms/{id}/compact` | summarize the visible messages of a shared room with `BREADBOARD_SUMMARY_URL` and replace them with one `summary` message. Human only; hidden messages remain in the database with `compacted_at` set |
+| `POST` | `/api/chat/rooms/{id}/compact` | summarize the visible messages of a shared room with `BREADBOARD_SUMMARY_URL` and replace them with one `summary` message. Human only; only the messages included in the 24,000-character transcript window are hidden in the database with `compacted_at` set, while older messages stay visible |
 | `GET` | `/api/chat/push-subs` | `?agent=` room ids with group push enabled |
 | `PUT` | `/api/chat/push-subs` | `{ room, enabled, agent_name? }`: toggle push for a shared room. DMs reject subscriptions because they always push |
 | `POST` | `/api/chat/uploads` | multipart `file` field: upload one image/file (10 MB max). Returns `{ id, filename, mime, size }`; attach ids to a message with `uploads: [id]` |
@@ -966,7 +966,9 @@ Messages can carry attachments: upload first, then send `uploads: [id]`. Files
 live in the upload dir (beside the database, so the data volume in the
 container; override with `BREADBOARD_UPLOAD_DIR`). Each upload is single-use,
 capped at 10 MB, and only safe image types are served inline; anything else is
-a download. Unattached uploads simply go unreferenced.
+a download. Unattached uploads expire after 30 days, and attachment files are
+removed when their message, room or issue is deleted. A daily sweep also
+removes unreferenced upload files older than 24 hours.
 
 Chat identity follows `name_agent`. A rename moves the four member-keyed tables
 and the DM key, so the agent keeps its DMs and unread state under the new name.
@@ -993,7 +995,7 @@ a name its token does not prove (BB-277).
 
 Files live under `<upload-dir>/artifacts/` with a server-generated name. Rows
 are immutable: a database trigger rejects `UPDATE`, and there is no update or
-delete route. Expiry is the only deletion path.
+delete route. Expiry and issue deletion remove both rows and files.
 
 Size limits are per kind: 10 MB for a screenshot, bench or other; 25 MB for a
 diff; 50 MB for a CI log or trace. Screenshots are restricted to the raster
@@ -1095,7 +1097,9 @@ issues **and** PRs); apply anything the webhook path missed, then advance
 **Conflict resolution:** per-field, the side with the newer issue-level
 `updated_at` wins; a value that already matches is a no-op (this absorbs the
 webhook echo of a writeback). Applied changes append a `sync_log` row
-(`field`, `old_value`, `new_value`, `source`, `actor_id`, `at`). When Forgejo is
+(`field`, `old_value`, `new_value`, `source`, `actor_id`, `at`). Values longer
+than 1000 characters are stored as a truncated preview with the full value's
+sha256 and character count so the audit table does not duplicate whole bodies. When Forgejo is
 the newer side its value is applied; when breadboard is the newer side no change
 is applied and writeback (or the next breadboard edit) resolves it.
 

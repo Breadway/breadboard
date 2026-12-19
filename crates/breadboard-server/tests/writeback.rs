@@ -245,6 +245,79 @@ async fn failed_writeback_is_retried_on_the_reconcile_pass() {
 }
 
 #[tokio::test]
+async fn import_marker_never_leaks_into_the_local_body() {
+    use breadboard_core::{GitProvider, SyncSource};
+    use breadboard_server::forgejo::RemoteIssue;
+
+    let (app, fake) = harness().await;
+    fake.gate.add_permits(100);
+    let c = reqwest::Client::new();
+    let base = format!("http://{}", app.addr);
+    let auth = format!("Bearer {}", app.token);
+
+    let created: Value = c
+        .post(format!("{base}/api/issues"))
+        .header("authorization", &auth)
+        .json(&json!({ "title": "marker round trip", "body": "local text", "project": "TST" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let key = created["key"].as_str().unwrap().to_string();
+    assert!(wait_linked(&app, &key).await);
+
+    let remote = fake.issues.lock().unwrap()[0].clone();
+    let number = remote["number"].as_i64().unwrap();
+    let marker = format!("<!-- breadboard-import:{key} -->");
+    assert!(remote["body"].as_str().unwrap().contains(&marker));
+
+    let remote_issue = |body: String, seconds: i64| RemoteIssue {
+        number,
+        title: "marker round trip".into(),
+        body,
+        state: "open".into(),
+        labels: vec![],
+        assignees: None,
+        milestone: None,
+        user: None,
+        pull_request: None,
+        created_at: "2026-01-01T00:00:00Z".into(),
+        updated_at: (chrono::Utc::now() + chrono::Duration::seconds(seconds)).to_rfc3339(),
+    };
+
+    // Echo of our own creation carries the marker: normalized body is
+    // unchanged, so no body update and no leak.
+    sync::apply_issue(
+        &app.state,
+        GitProvider::Forgejo,
+        "Breadway/test",
+        &remote_issue(format!("local text\n\n{marker}"), 60),
+        SyncSource::ForgejoWebhook,
+    )
+    .await
+    .unwrap();
+    let after_echo = store::get_issue_by_key(&app.db, &key).await.unwrap();
+    assert_eq!(after_echo.body, "local text");
+
+    // A later Forgejo edit keeps the marker in the remote body; the local
+    // body gets only the human text.
+    sync::apply_issue(
+        &app.state,
+        GitProvider::Forgejo,
+        "Breadway/test",
+        &remote_issue(format!("edited on the remote\n\n{marker}"), 120),
+        SyncSource::ForgejoWebhook,
+    )
+    .await
+    .unwrap();
+    let edited = store::get_issue_by_key(&app.db, &key).await.unwrap();
+    assert_eq!(edited.body, "edited on the remote");
+    assert!(!edited.body.contains("breadboard-import"));
+}
+
+#[tokio::test]
 async fn same_project_move_does_not_close_remote_issue() {
     let (app, fake) = harness().await;
     fake.gate.add_permits(10);

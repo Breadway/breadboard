@@ -310,16 +310,29 @@ pub async fn prune_agent_events(db: &SqlitePool, retain_days: i64) -> AppResult<
 }
 
 /// Apply the retention window now and then once a day.
-pub fn spawn_pruner(state: AppState) {
+pub fn spawn_pruner(state: AppState) -> tokio::task::JoinHandle<()> {
+    let mut shutdown = state.shutdown.subscribe();
     tokio::spawn(async move {
+        if *shutdown.borrow() {
+            return;
+        }
         prune_once(&state, "startup").await;
         let mut tick = tokio::time::interval(Duration::from_secs(24 * 60 * 60));
         tick.tick().await; // the first tick is immediate; startup already ran
         loop {
-            tick.tick().await;
+            if *shutdown.borrow() {
+                break;
+            }
+            tokio::select! {
+                _ = crate::shutdown::cancelled(&mut shutdown) => break,
+                _ = tick.tick() => {}
+            }
+            if *shutdown.borrow() {
+                break;
+            }
             prune_once(&state, "daily").await;
         }
-    });
+    })
 }
 
 async fn prune_once(state: &AppState, reason: &str) {
