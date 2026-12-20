@@ -1,5 +1,6 @@
-//! The Forgejo sync engine: apply inbound changes (webhook + reconcile),
-//! push breadboard changes back, and run the periodic reconcile loop.
+//! The provider sync engine (Forgejo + GitHub, BB-366): apply inbound
+//! changes (webhook + reconcile), push breadboard changes back, and run the
+//! periodic reconcile loop.
 //!
 //! Conflict model: per-field, the side with the newer issue-level `updated_at`
 //! wins, and a value that already matches is a no-op (this absorbs the webhook
@@ -7,9 +8,20 @@
 //! the store layer. Any inbound diff (webhook fast path or reconcile pass) also
 //! emits a `sync.drift` event carrying both values and the winning side, so a
 //! last-write-wins overwrite of a concurrent edit stays visible and recoverable.
+//!
+//! Multi-remote rules (BB-366): each project has one primary remote (system
+//! of record) and optional mirrors. Primary events drive fields; mirror
+//! events only attach refs and write activity — they never create duplicate
+//! cards, move board status, or win conflicts. Card status stays
+//! breadboard-native: GitHub open/close/merge events update refs/activity
+//! and the read-only PR CI snapshot but do not auto-move the card, while
+//! Forgejo-primary projects keep today's close→done mirroring and merge
+//! cascade.
 
 use anyhow::Context;
-use breadboard_core::{BoardEvent, GitProvider, Issue, IssueType, Project, Status, SyncSource};
+use breadboard_core::{
+    BoardEvent, GitProvider, Issue, IssueType, Project, RemoteRole, Status, SyncSource,
+};
 use chrono::{DateTime, Utc};
 use std::collections::HashSet;
 use std::sync::{Mutex, OnceLock};
@@ -169,6 +181,12 @@ fn parse_closes_key_refs(text: &str, project_key: &str) -> Vec<i64> {
 /// Sync a PR's "closes" relationships: link it to the issue(s) its body
 /// references, and handle status cascade for its closing targets.
 ///
+/// Provider split (BB-366 §3): the status cascade below is Forgejo-primary
+/// behavior and is unchanged there. On a GitHub remote only the links are
+/// maintained — card status is breadboard-native workflow state and a
+/// provider merge alone never auto-moves it (the merge is recorded in the
+/// PR card's activity + CI snapshot instead).
+///
 /// Rules (documented in Documentation.md):
 /// - Links are always created/ensured.
 /// - A closed PR (merged or not) appears as `done` on the board.
@@ -200,10 +218,13 @@ async fn sync_pr_closes(
     pr_closed: bool,
     pr_merged: bool,
     just_closed: bool,
+    source: SyncSource,
 ) {
+    // GitHub maintains links only (BB-366 §3); Forgejo keeps the cascade.
+    let cascade = provider == GitProvider::Forgejo;
     let mut targets = Vec::new();
     for number in parse_closes_refs(body) {
-        if let Ok(Some(t)) = store::find_issue_by_forgejo(&state.db, provider, repo, number).await {
+        if let Ok(Some(t)) = store::find_issue_for_sync(&state.db, provider, repo, number).await {
             targets.push(t);
         }
     }
@@ -234,12 +255,15 @@ async fn sync_pr_closes(
         // and cooldown, no other linked PRs still open). A hold keeps the
         // target in review instead of inferring done. Disabled (the
         // default) keeps the legacy cascade below exactly as it was.
-        let gate = if pr_merged && just_closed {
+        let gate = if pr_merged && just_closed && cascade {
             crate::automation::merge_gate(state, &target, pr_issue_id).await
         } else {
             crate::automation::MergeGate::Legacy
         };
-        let desired = if !pr_closed {
+        let desired = if !cascade {
+            // GitHub: links only, never a status cascade (BB-366 §3).
+            None
+        } else if !pr_closed {
             // Open PR: just the links; no status effect on targets.
             None
         } else if pr_merged {
@@ -284,7 +308,7 @@ async fn sync_pr_closes(
             pr_issue_id,
             target.id,
             desired,
-            SyncSource::ForgejoWebhook,
+            source,
         )
         .await
         {
@@ -304,6 +328,9 @@ async fn sync_pr_closes(
             emit_pr_merged(state, provider, repo, pr_number, &target).await;
         }
         emit_change_events(state, &target, &updated);
+        if !cascade {
+            continue;
+        }
         let Some(fref) = &updated.forgejo_ref else {
             continue;
         };
@@ -377,6 +404,128 @@ async fn emit_pr_merged(
     }
 }
 
+/// Resolve the project + role for an inbound `(provider, repo)` event
+/// (BB-366 §1). Falls back to the legacy primary mapping
+/// (`projects.provider` + `forgejo_repo`) so rows written before remotes
+/// existed keep syncing as primary.
+async fn resolve_remote_role(
+    state: &AppState,
+    provider: GitProvider,
+    repo: &str,
+) -> Option<(Project, RemoteRole)> {
+    if let Ok(Some(remote)) = store::get_remote(&state.db, provider, repo).await {
+        let project = store::get_project(&state.db, remote.project_id).await.ok()?;
+        return Some((project, remote.role));
+    }
+    if let Ok(project) = store::get_project_by_repo(&state.db, provider, repo).await {
+        return Some((project, RemoteRole::Primary));
+    }
+    None
+}
+
+/// Effective `sync_log` source for an event on a remote with this role:
+/// mirror sightings are provenance-tagged, everything else passes through.
+fn effective_source(source: SyncSource, provider: GitProvider, role: RemoteRole) -> SyncSource {
+    if role == RemoteRole::Mirror {
+        return match provider {
+            GitProvider::Forgejo => SyncSource::ForgejoMirror,
+            GitProvider::Github => SyncSource::GithubMirror,
+        };
+    }
+    source
+}
+
+/// Record a PR state transition (open → closed/merged) in the card's
+/// activity feed and CI snapshot (BB-366 §4). Returns true when the PR was
+/// newly observed closed/merged. Board status is never touched here.
+async fn record_pr_state(
+    state: &AppState,
+    provider: GitProvider,
+    issue: &Issue,
+    remote: &RemoteIssue,
+    source: SyncSource,
+) -> bool {
+    let new_word = if remote.is_merged() {
+        "merged"
+    } else if remote.is_closed() {
+        "closed"
+    } else {
+        "open"
+    };
+    let prev_word = store::get_pr_ci_state(&state.db, issue.id)
+        .await
+        .ok()
+        .flatten()
+        .map(|ci| ci.pr_state)
+        .unwrap_or_else(|| "open".to_string());
+    let just_closed = prev_word != new_word && (new_word == "closed" || new_word == "merged");
+    if prev_word != new_word {
+        if let Err(e) = store::append_sync_log(
+            &state.db,
+            issue.id,
+            "pr_state",
+            Some(&prev_word),
+            Some(new_word),
+            source,
+        )
+        .await
+        {
+            tracing::warn!(key = %issue.key, error = %e, "recording pr_state transition failed");
+        }
+    }
+    if let Err(e) = store::upsert_pr_ci_state(
+        &state.db,
+        issue.id,
+        provider,
+        Some(new_word),
+        None,
+        remote.head_sha.as_deref(),
+        None,
+    )
+    .await
+    {
+        tracing::warn!(key = %issue.key, error = %e, "updating pr_ci_state failed");
+    }
+    just_closed
+}
+
+/// Refresh a PR card's checks + review decision from the provider API
+/// (best-effort; webhook events usually beat reconcile to it). BB-366 §4.
+pub(crate) async fn refresh_pr_ci(
+    state: &AppState,
+    client: &crate::git::GitClient,
+    owner: &str,
+    name: &str,
+    issue: &Issue,
+) {
+    let Some(fref) = &issue.forgejo_ref else { return };
+    let checks = match &issue.head_sha {
+        Some(sha) => client.check_runs_for_ref(owner, name, sha).await.ok(),
+        None => None,
+    };
+    let review = client
+        .pull_review_decision(owner, name, fref.number)
+        .await
+        .ok()
+        .flatten();
+    if checks.is_none() && review.is_none() {
+        return;
+    }
+    if let Err(e) = store::upsert_pr_ci_state(
+        &state.db,
+        issue.id,
+        fref.provider,
+        None,
+        review.as_deref(),
+        issue.head_sha.as_deref(),
+        checks.as_deref(),
+    )
+    .await
+    {
+        tracing::warn!(key = %issue.key, error = %e, "refreshing pr_ci_state failed");
+    }
+}
+
 async fn resolve_user(
     state: &AppState,
     provider: GitProvider,
@@ -410,13 +559,74 @@ pub async fn apply_issue(
     fg: &RemoteIssue,
     source: SyncSource,
 ) -> anyhow::Result<()> {
-    let existing = store::find_issue_by_forgejo(&state.db, provider, repo, fg.number).await?;
     let assignee_id = resolve_user(state, provider, fg.first_assignee()).await?;
     let labels = fg.label_names();
     let fg_created_at = crate::timestamps::normalize_or_warn(&fg.created_at, "forgejo.created_at");
     let fg_updated_at = crate::timestamps::normalize_or_warn(&fg.updated_at, "forgejo.updated_at");
 
+    // BB-366: resolve project + remote role first; mirror sightings dedupe
+    // onto the primary card and never import (see below).
+    let resolved = resolve_remote_role(state, provider, repo).await;
+    let (project_opt, role) = match &resolved {
+        Some((p, r)) => (Some(p.clone()), *r),
+        None => (None, RemoteRole::Primary),
+    };
+    let source = effective_source(source, provider, role);
+    let _ = store::record_remote_event(&state.db, provider, repo).await;
+
+    // Lookup: canonical ref, then secondary (mirror) ref, then the
+    // cross-provider title heuristic for cards linked on the other host.
+    let mut existing = store::find_issue_by_forgejo(&state.db, provider, repo, fg.number).await?;
+    if existing.is_none() {
+        existing = store::find_issue_by_secondary(&state.db, provider, repo, fg.number).await?;
+    }
+    if existing.is_none() {
+        if let Some(project) = &project_opt {
+            if let Some(candidate) = store::find_issue_by_title(
+                &state.db,
+                project.id,
+                fg.title.trim(),
+                provider,
+                fg.is_pr(),
+                &norm_body(&fg.body),
+            )
+            .await?
+            {
+                let other = match provider {
+                    GitProvider::Forgejo => GitProvider::Github,
+                    GitProvider::Github => GitProvider::Forgejo,
+                };
+                if candidate.ref_for(other).is_some() && candidate.provider != provider {
+                    match store::attach_secondary_ref(
+                        &state.db,
+                        candidate.id,
+                        provider,
+                        repo,
+                        fg.number,
+                        source,
+                    )
+                    .await
+                    {
+                        Ok(merged) => {
+                            tracing::info!(key = %merged.key, %repo, number = fg.number, "merged cross-provider sighting into existing card");
+                            existing = Some(merged);
+                        }
+                        Err(e) => {
+                            tracing::warn!(key = %candidate.key, error = %e, "cross-provider merge failed; treating as new sighting below");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let Some(before) = existing else {
+        if role == RemoteRole::Mirror {
+            // BB-366 §2/§8: mirror events never create cards. The primary
+            // reconcile pass remains the safety net for first sightings.
+            tracing::debug!(%repo, provider = %provider.as_str(), number = fg.number, "mirror sighting with no primary card; not creating a phantom");
+            return Ok(());
+        }
         if store::issue_tombstoned(&state.db, provider, repo, fg.number).await? {
             tracing::info!(number = fg.number, %repo, "skipping import of locally deleted issue");
             return Ok(());
@@ -425,12 +635,15 @@ pub async fn apply_issue(
         // issue breadboard itself just created (writeback_new_issue's own
         // link_issue call can lose this race to the webhook). If so, claim
         // that pending local issue instead of importing a duplicate.
-        let project = match store::get_project_by_repo(&state.db, provider, repo).await {
-            Ok(p) => p,
-            Err(_) => {
-                tracing::warn!(%repo, "synced repo has no mapped project; skipping issue import");
-                return Ok(());
-            }
+        let project = match project_opt {
+            Some(p) => p,
+            None => match store::get_project_by_repo(&state.db, provider, repo).await {
+                Ok(p) => p,
+                Err(_) => {
+                    tracing::warn!(%repo, "synced repo has no mapped project; skipping issue import");
+                    return Ok(());
+                }
+            },
         };
         if let Some(claimed) = store::claim_unlinked_issue(
             &state.db,
@@ -465,6 +678,7 @@ pub async fn apply_issue(
         )
         .await?;
         if fg.is_pr() {
+            record_pr_state(state, provider, &issue, fg, source).await;
             sync_pr_closes(
                 state,
                 provider,
@@ -475,6 +689,7 @@ pub async fn apply_issue(
                 fg.is_closed(),
                 fg.is_merged(),
                 true,
+                source,
             )
             .await;
         }
@@ -483,6 +698,56 @@ pub async fn apply_issue(
             key: issue.key,
         });
         return Ok(());
+    };
+
+    // Attach this provider's ref as secondary when the card is canonical
+    // on the other host (dedupe merge bookkeeping, BB-366 §2).
+    let before = if before.ref_for(provider).is_none() && before.provider != provider {
+        match store::attach_secondary_ref(&state.db, before.id, provider, repo, fg.number, source).await {
+            Ok(merged) => merged,
+            Err(e) => {
+                tracing::warn!(key = %before.key, error = %e, "attaching incoming provider ref failed");
+                before
+            }
+        }
+    } else {
+        before
+    };
+
+    if role == RemoteRole::Mirror {
+        // BB-366 §2/§3: mirror events update refs/activity only — no field
+        // wins, no status moves, no closes cascade, no duplicate cards.
+        let _ = store::append_sync_log(
+            &state.db,
+            before.id,
+            "mirror_ref",
+            None,
+            Some(&format!("{}:{repo}#{}", provider.as_str(), fg.number)),
+            source,
+        )
+        .await;
+        state.bus.publish(BoardEvent::CardUpdated {
+            id: before.id,
+            key: before.key.clone(),
+        });
+        return Ok(());
+    }
+
+    // Post-flip completion (BB-366 review): a primary sighting of a card
+    // still canonical on the old provider promotes it, so field diffs and
+    // later writeback target the new primary instead of the mirror.
+    let before = if before.provider != provider {
+        match store::promote_card_to_provider(&state.db, before.id, provider, repo, fg.number, source)
+            .await
+        {
+            Ok(promoted) => promoted,
+            Err(e) => {
+                tracing::warn!(key = %before.key, error = %e, "promoting card to primary provider failed; continuing with existing refs");
+                before
+            }
+        }
+    } else {
+        before
     };
 
     let fg_newer = match (parse_ts(&fg_updated_at), Some(before.updated_at)) {
@@ -496,7 +761,10 @@ pub async fn apply_issue(
     // overwrite is visible and recoverable instead of silent. Forgejo's value
     // is still applied when Forgejo is the newer side.
     let mut patch = IssuePatch::default();
-    let is_reconcile = source == SyncSource::ForgejoReconcile;
+    let is_reconcile = matches!(
+        source,
+        SyncSource::ForgejoReconcile | SyncSource::GithubReconcile
+    );
     struct Drift {
         field: &'static str,
         breadboard_value: String,
@@ -504,7 +772,13 @@ pub async fn apply_issue(
         fg_won: bool,
     }
     let mut drift: Vec<Drift> = Vec::new();
-    let target_status = map_status(fg.is_closed(), before.status);
+    // Forgejo-primary mirrors open/closed to the board workflow as before;
+    // GitHub-primary never moves card status from provider state (BB-366 §3).
+    let target_status = if provider == GitProvider::Forgejo {
+        map_status(fg.is_closed(), before.status)
+    } else {
+        before.status
+    };
 
     macro_rules! field {
         ($name:literal, $differs:expr, $bb:expr, $fg:expr, $apply:block) => {
@@ -589,7 +863,13 @@ pub async fn apply_issue(
                 field: d.field.to_string(),
                 breadboard_value: d.breadboard_value,
                 forgejo_value: d.forgejo_value,
-                winner: (if d.fg_won { "forgejo" } else { "breadboard" }).to_string(),
+                winner: (if d.fg_won {
+                    provider.as_str()
+                } else {
+                    "breadboard"
+                })
+                .to_string(),
+                provider: provider.as_str().to_string(),
                 at: at.clone(),
             };
             crate::notify::emit_bread(state, &event);
@@ -602,19 +882,26 @@ pub async fn apply_issue(
         // after the PR, or a link write lost to a busy database, would
         // otherwise stay unlinked until some field changed. Reconcile re-runs
         // the idempotent link pass instead.
-        if is_reconcile && before.issue_type == IssueType::Pr {
-            sync_pr_closes(
-                state,
-                provider,
-                repo,
-                before.id,
-                fg.number,
-                &before.body,
-                fg.is_closed(),
-                fg.is_merged(),
-                false,
-            )
-            .await;
+        if before.issue_type == IssueType::Pr {
+            // Record any PR state transition even when no synced field
+            // moved (a merge changes no title/body/labels): BB-366 §4
+            // activity + CI snapshot, never board status on GitHub.
+            let just_closed = record_pr_state(state, provider, &before, fg, source).await;
+            if is_reconcile {
+                sync_pr_closes(
+                    state,
+                    provider,
+                    repo,
+                    before.id,
+                    fg.number,
+                    &before.body,
+                    fg.is_closed(),
+                    fg.is_merged(),
+                    just_closed,
+                    source,
+                )
+                .await;
+            }
         }
         return Ok(());
     }
@@ -627,6 +914,15 @@ pub async fn apply_issue(
         }
     }
     if after.issue_type == IssueType::Pr {
+        let just_closed = record_pr_state(state, provider, &after, fg, source).await;
+        // Forgejo keeps its status-derived just_closed semantics (the
+        // verify-before-done tests key on it); GitHub uses the recorded
+        // provider-state transition.
+        let (pr_closed_arg, just_closed_arg) = if provider == GitProvider::Forgejo {
+            (after.status == Status::Done, before.status != Status::Done)
+        } else {
+            (fg.is_closed(), just_closed)
+        };
         sync_pr_closes(
             state,
             provider,
@@ -634,16 +930,20 @@ pub async fn apply_issue(
             after.id,
             fg.number,
             &after.body,
-            after.status == Status::Done,
+            pr_closed_arg,
             fg.is_merged(),
-            before.status != Status::Done,
+            just_closed_arg,
+            source,
         )
         .await;
     }
     Ok(())
 }
 
-/// Apply one remote comment.
+/// Apply one remote comment (BB-366 §5): primary comments upsert by
+/// provider id; mirror comments dedupe by identical body against the card
+/// (echo suppression) and only attach their provider id when the text is
+/// already there. External comments appear once, attributed.
 pub async fn apply_comment(
     state: &AppState,
     provider: GitProvider,
@@ -651,19 +951,64 @@ pub async fn apply_comment(
     issue_number: i64,
     fg: &RemoteComment,
 ) -> anyhow::Result<()> {
-    let Some(issue) = store::find_issue_by_forgejo(&state.db, provider, repo, issue_number).await?
+    let Some(issue) = store::find_issue_for_sync(&state.db, provider, repo, issue_number).await?
     else {
         return Ok(());
     };
+    let role = resolve_remote_role(state, provider, repo)
+        .await
+        .map(|(_, r)| r)
+        .unwrap_or(RemoteRole::Primary);
     let author_id = resolve_user(state, provider, fg.user.as_ref()).await?;
     let created_at = crate::timestamps::normalize_or_warn(&fg.created_at, "forgejo.comment.created_at");
     let updated_at = crate::timestamps::normalize_or_warn(&fg.updated_at, "forgejo.comment.updated_at");
+    let secondary = provider != issue.provider;
+
+    if role == RemoteRole::Mirror {
+        // Echo suppression: identical body already on the card → attach
+        // this provider's id to the existing row, never a second comment.
+        if let Some(existing) = store::find_comment_by_body(&state.db, issue.id, &fg.body).await? {
+            let already = if secondary {
+                existing.secondary_external_id == Some(fg.id)
+            } else {
+                existing.external_id == Some(fg.id)
+            };
+            if !already {
+                store::attach_comment_ref(&state.db, existing.id, secondary, fg.id, None).await?;
+            }
+            return Ok(());
+        }
+        // Genuinely new text first seen on the mirror: still surface it
+        // once (it dedupes against the primary's copy by body when that
+        // arrives), attributed via the secondary slot below.
+    } else if !secondary {
+        // A primary comment whose body matches a mirror-sourced row
+        // attaches there instead of duplicating (§5).
+        if let Some(existing) = store::find_comment_by_body(&state.db, issue.id, &fg.body).await? {
+            if existing.external_id.is_none()
+                && existing.source_provider == Some(match provider {
+                    GitProvider::Forgejo => GitProvider::Github,
+                    GitProvider::Github => GitProvider::Forgejo,
+                })
+            {
+                store::attach_comment_ref(&state.db, existing.id, false, fg.id, None).await?;
+                state.bus.publish(BoardEvent::CardUpdated {
+                    id: issue.id,
+                    key: issue.key,
+                });
+                return Ok(());
+            }
+        }
+    }
+
     store::upsert_synced_comment(
         &state.db,
+        provider,
         issue.id,
         fg.id,
         author_id,
         &fg.body,
+        None,
         &created_at,
         &updated_at,
     )
@@ -701,7 +1046,7 @@ pub async fn delete_remote_comment(
     issue_number: i64,
     external_id: i64,
 ) -> anyhow::Result<()> {
-    let Some(issue) = store::find_issue_by_forgejo(&state.db, provider, repo, issue_number).await?
+    let Some(issue) = store::find_issue_for_sync(&state.db, provider, repo, issue_number).await?
     else {
         return Ok(());
     };
@@ -723,9 +1068,29 @@ pub async fn delete_remote_issue(
     repo: &str,
     number: i64,
 ) -> anyhow::Result<()> {
-    let Some(issue) = store::find_issue_by_forgejo(&state.db, provider, repo, number).await? else {
+    let Some(issue) = store::find_issue_for_sync(&state.db, provider, repo, number).await? else {
         return Ok(());
     };
+    // A deletion seen on the secondary (mirror) ref only clears that ref;
+    // the card itself is canonical and survives (BB-366 §2).
+    if issue.provider != provider {
+        if store::clear_secondary_ref(&state.db, issue.id, provider, repo, number).await? {
+            let _ = store::append_sync_log(
+                &state.db,
+                issue.id,
+                "secondary_ref",
+                Some(&format!("{}:{repo}#{number}", provider.as_str())),
+                None,
+                SyncSource::Breadboard,
+            )
+            .await;
+            state.bus.publish(BoardEvent::CardUpdated {
+                id: issue.id,
+                key: issue.key.clone(),
+            });
+        }
+        return Ok(());
+    }
     if store::delete_synced_issue(&state.db, issue.id, provider, repo, number).await? {
         state.bus.publish(BoardEvent::CardDeleted {
             id: issue.id,
@@ -736,10 +1101,79 @@ pub async fn delete_remote_issue(
     Ok(())
 }
 
-/// Push a breadboard change back to Forgejo. Called after a successful PATCH.
-/// The webhook echo this generates is absorbed by the equality check in
-/// [`apply_issue`].
+/// Push a breadboard change back to the canonical provider. Called after a
+/// successful PATCH. The webhook echo this generates is absorbed by the
+/// equality check in [`apply_issue`]. When the project opted into label
+/// mirroring (BB-366 §5), the secondary remote receives the same labels.
 pub async fn writeback(state: &AppState, before: &Issue, after: &Issue) {
+    // Post-flip completion on the write path too (BB-366 review): a card
+    // not yet seen on the new primary since the flip would otherwise keep
+    // writing to the old (now mirror) provider.
+    let promoted = promote_if_primary(state, after).await;
+    writeback_canonical(state, before, &promoted).await;
+    if !same_set(&after.labels, &before.labels) {
+        mirror_labels(state, &promoted).await;
+    }
+}
+
+/// If the issue's project primary provider differs from the card's
+/// canonical provider and the card already carries a ref on the primary,
+/// swap canonical/secondary so writes follow the flip. Returns the
+/// (possibly refreshed) issue.
+async fn promote_if_primary(state: &AppState, issue: &Issue) -> Issue {
+    let Ok(project) = store::get_project(&state.db, issue.project_id).await else {
+        return issue.clone();
+    };
+    let primary = project
+        .primary_remote()
+        .map(|r| r.provider)
+        .unwrap_or(project.provider);
+    if primary == issue.provider {
+        return issue.clone();
+    }
+    let Some(r) = issue.ref_for(primary) else {
+        return issue.clone();
+    };
+    let (repo, number) = (r.repo.clone(), r.number);
+    match store::promote_card_to_provider(&state.db, issue.id, primary, &repo, number, SyncSource::Breadboard)
+        .await
+    {
+        Ok(promoted) => promoted,
+        Err(e) => {
+            tracing::warn!(key = %issue.key, error = %e, "promoting card for writeback failed; writing to existing canonical");
+            issue.clone()
+        }
+    }
+}
+
+/// Mirror the card's labels to its secondary remote when the project opted
+/// in (`projects.mirror_labels`). Best-effort, logged on failure.
+async fn mirror_labels(state: &AppState, after: &Issue) {
+    let Ok(project) = store::get_project(&state.db, after.project_id).await else {
+        return;
+    };
+    if !project.mirror_labels {
+        return;
+    }
+    let Some(sec) = &after.secondary_ref else {
+        return;
+    };
+    let client = match state.git_for(sec.provider, &sec.repo).await {
+        Ok(client) if client.is_configured() => client,
+        _ => return,
+    };
+    if !matches!(store::repo_enabled(&state.db, sec.provider, &sec.repo).await, Ok(true)) {
+        return;
+    }
+    let Ok((owner, name)) = split_repo(&sec.repo) else {
+        return;
+    };
+    if let Err(e) = client.replace_labels(owner, name, sec.number, &after.labels).await {
+        tracing::warn!(key = %after.key, error = %e, "mirror label writeback failed");
+    }
+}
+
+async fn writeback_canonical(state: &AppState, before: &Issue, after: &Issue) {
     let Some(fref) = &after.forgejo_ref else {
         return;
     };
@@ -1067,9 +1501,10 @@ async fn close_remote_if_done(
 /// at the new key, then re-creates it fresh on the new project's repo via
 /// `writeback_new_issue` if one is mapped.
 pub async fn move_project(state: &AppState, key: &str, new_project: &Project) -> AppResult<Issue> {
-    let (issue, old_ref) = store::move_issue_project(&state.db, key, new_project).await?;
+    let (issue, old_ref, old_secondary_ref) =
+        store::move_issue_project(&state.db, key, new_project).await?;
 
-    if let Some(old) = old_ref {
+    for old in [old_secondary_ref, old_ref].into_iter().flatten() {
         if let Ok(client) = state.git_for(old.provider, &old.repo).await {
             if client.is_configured() {
                 if let Ok((owner, repo)) = split_repo(&old.repo) {
@@ -1105,7 +1540,11 @@ pub async fn move_project(state: &AppState, key: &str, new_project: &Project) ->
 
 /// Push a breadboard-authored comment to the remote host, recording the
 /// returned id so the webhook echo is deduped. Best-effort: logs on failure.
-pub async fn writeback_comment(state: &AppState, issue: &Issue, comment_id: i64, body: &str) {
+pub async fn writeback_comment(state: &AppState, issue_in: &Issue, comment_id: i64, body: &str) {
+    // Follow the flip (BB-366 review): promote first so the comment lands
+    // on the primary host, not the demoted mirror.
+    let promoted = promote_if_primary(state, issue_in).await;
+    let issue = &promoted;
     let Some(fref) = &issue.forgejo_ref else {
         return;
     };
@@ -1130,18 +1569,64 @@ pub async fn writeback_comment(state: &AppState, issue: &Issue, comment_id: i64,
         }
         Err(e) => tracing::warn!(key = %issue.key, error = %e, "comment writeback failed"),
     }
+
+    // Optional mirror (§5 per-project setting, default off): post the same
+    // comment to the secondary remote; echo suppression on apply keeps the
+    // round trip loop-free.
+    let Ok(project) = store::get_project(&state.db, issue.project_id).await else {
+        return;
+    };
+    if !project.mirror_comments {
+        return;
+    }
+    let Some(sec) = &issue.secondary_ref else {
+        return;
+    };
+    let mirror = match state.git_for(sec.provider, &sec.repo).await {
+        Ok(client) if client.is_configured() => client,
+        _ => return,
+    };
+    if !matches!(store::repo_enabled(&state.db, sec.provider, &sec.repo).await, Ok(true)) {
+        return;
+    }
+    let Ok((m_owner, m_repo)) = split_repo(&sec.repo) else {
+        return;
+    };
+    match mirror.create_comment(m_owner, m_repo, sec.number, body).await {
+        Ok(created) => {
+            store::set_comment_secondary_external_id(&state.db, comment_id, created.id)
+                .await
+                .ok();
+        }
+        Err(e) => tracing::warn!(key = %issue.key, error = %e, "mirror comment writeback failed"),
+    }
 }
 
-/// One reconcile pass over every enabled repo. Passes are single-flight: a
-/// trigger that arrives while another pass runs is skipped instead of starting
-/// a second walk over the same repos.
+/// One reconcile pass over every enabled remote (BB-366 §3/§10). Passes are
+/// single-flight: a trigger that arrives while another pass runs is skipped
+/// instead of starting a second walk over the same repos. Per-remote
+/// failures are recorded on the remote's health row (loud, never silently
+/// stale). Mirror remotes reconcile in dedupe-only mode: no comment
+/// backfill and no vanished-issue snapshot deletion.
 pub async fn reconcile_once(state: &AppState) -> anyhow::Result<()> {
     let Ok(_pass) = state.reconcile.try_lock() else {
         tracing::info!("reconcile pass already running; skipping this trigger");
         return Ok(());
     };
-    let repos = store::enabled_repos(&state.db).await?;
-    for (provider, repo, last_synced) in repos {
+    let repos = store::enabled_remotes(&state.db).await?;
+    for remote in repos {
+        let provider = remote.provider;
+        let repo = remote.repo.clone();
+        let role = remote.role;
+        let last_synced = remote.last_synced_at.as_deref();
+        let source = effective_source(
+            match provider {
+                GitProvider::Forgejo => SyncSource::ForgejoReconcile,
+                GitProvider::Github => SyncSource::GithubReconcile,
+            },
+            provider,
+            role,
+        );
         let started = crate::timestamps::now();
         let (owner, name) = match split_repo(&repo) {
             Ok(v) => v,
@@ -1154,23 +1639,45 @@ pub async fn reconcile_once(state: &AppState) -> anyhow::Result<()> {
             Ok(client) if client.is_configured() => client,
             Ok(_) => continue,
             Err(e) => {
+                // Auth/permission drift (§6/§10): surface on the health row.
                 tracing::warn!(%repo, provider = provider.as_str(), error = %e, "sync client unavailable");
+                store::set_remote_error(&state.db, provider, &repo, Some(&e.to_string()))
+                    .await
+                    .ok();
                 continue;
             }
         };
+        let _ = store::record_remote_event(&state.db, provider, &repo).await;
         match client
-            .issues_since(owner, name, last_synced.as_deref())
+            .issues_since_conditional(owner, name, last_synced, remote.etag.as_deref())
             .await
         {
-            Ok(issues) => {
+            Ok((issues, new_etag, not_modified)) => {
+                if not_modified {
+                    store::set_remote_synced_at(&state.db, provider, &repo, &started, new_etag.as_deref())
+                        .await
+                        .ok();
+                    tracing::info!(%repo, provider = provider.as_str(), "reconcile unchanged (etag)");
+                    continue;
+                }
                 let count = issues.len();
                 let mut apply_failed = false;
                 for fg in &issues {
-                    if let Err(e) =
-                        apply_issue(state, provider, &repo, fg, SyncSource::ForgejoReconcile).await
-                    {
+                    if let Err(e) = apply_issue(state, provider, &repo, fg, source).await {
                         apply_failed = true;
                         tracing::warn!(%repo, number = fg.number, error = %e, "reconcile apply failed");
+                    }
+                }
+                // Refresh read-only CI snapshots for GitHub PRs (§4).
+                if provider == GitProvider::Github && role == RemoteRole::Primary {
+                    for fg in &issues {
+                        if fg.is_pr() {
+                            if let Ok(Some(issue)) =
+                                store::find_issue_for_sync(&state.db, provider, &repo, fg.number).await
+                            {
+                                refresh_pr_ci(state, &client, owner, name, &issue).await;
+                            }
+                        }
                     }
                 }
 
@@ -1217,8 +1724,17 @@ pub async fn reconcile_once(state: &AppState) -> anyhow::Result<()> {
                     }
                     end = group_end;
                 }
+                // Mirror remotes never backfill comments (BB-366 §2):
+                // refs/activity only, so no tie-group deferral either.
+                if role == RemoteRole::Mirror {
+                    deferred_at = None;
+                    tie_group_blocked = false;
+                }
                 let mut comment_failed = false;
                 for (_, _, number) in &comment_targets[..end] {
+                    if role != RemoteRole::Primary {
+                        continue;
+                    }
                     if let Err(e) =
                         sync_issue_comments(state, &client, provider, &repo, *number).await
                     {
@@ -1226,9 +1742,15 @@ pub async fn reconcile_once(state: &AppState) -> anyhow::Result<()> {
                         tracing::warn!(%repo, number, error = %e, "reconcile comments failed");
                     }
                 }
-                // Vanished remote issues: only a complete full snapshot can
-                // prove absence, and only synced local cards need checking.
-                match store::synced_issue_refs(&state.db, provider, &repo).await {
+                // Vanished remote issues (primary remotes only, BB-366 §2):
+                // only a complete full snapshot can prove absence, and only
+                // synced local cards need checking. Absence on a mirror
+                // proves nothing about the primary card.
+                match if role == RemoteRole::Primary {
+                    store::synced_issue_refs(&state.db, provider, &repo).await
+                } else {
+                    Ok(Vec::new())
+                } {
                     Ok(local) if !local.is_empty() => {
                         match client.issues_snapshot(owner, name).await {
                             Ok((snapshot, true)) => {
@@ -1270,7 +1792,16 @@ pub async fn reconcile_once(state: &AppState) -> anyhow::Result<()> {
                 }
                 if apply_failed || comment_failed || tie_group_blocked {
                     // Keep the previous cursor on any apply or comment failure
-                    // so the next pass retries the failed work.
+                    // so the next pass retries the failed work; record the
+                    // failure on the health row instead of going stale (§10).
+                    store::set_remote_error(
+                        &state.db,
+                        provider,
+                        &repo,
+                        Some("reconcile incomplete: apply/comment failure; cursor unchanged"),
+                    )
+                    .await
+                    .ok();
                     tracing::warn!(
                         %repo,
                         provider = provider.as_str(),
@@ -1281,7 +1812,10 @@ pub async fn reconcile_once(state: &AppState) -> anyhow::Result<()> {
                         "reconcile pass incomplete; leaving cursor unchanged"
                     );
                 } else if let Some(deferred) = deferred_at {
-                    store::set_repo_synced_at(&state.db, provider, &repo, &deferred)
+                    // No ETag stored for a deferred cursor: the stored ETag
+                    // describes the full list, and a 304 next pass would
+                    // skip the deferred tie group (§3 conditional fetch).
+                    store::set_remote_synced_at(&state.db, provider, &repo, &deferred, None)
                         .await
                         .ok();
                     tracing::info!(
@@ -1293,13 +1827,18 @@ pub async fn reconcile_once(state: &AppState) -> anyhow::Result<()> {
                         "reconcile pass deferred a comment tie group"
                     );
                 } else {
-                    store::set_repo_synced_at(&state.db, provider, &repo, &started)
+                    store::set_remote_synced_at(&state.db, provider, &repo, &started, new_etag.as_deref())
                         .await
                         .ok();
                     tracing::info!(%repo, provider = provider.as_str(), count, "reconcile pass complete");
                 }
             }
-            Err(e) => tracing::warn!(%repo, error = %e, "reconcile fetch failed"),
+            Err(e) => {
+                tracing::warn!(%repo, provider = provider.as_str(), error = %e, "reconcile fetch failed");
+                store::set_remote_error(&state.db, provider, &repo, Some(&e.to_string()))
+                    .await
+                    .ok();
+            }
         }
     }
     // Retry local cards whose create writeback never completed.

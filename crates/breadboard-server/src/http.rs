@@ -39,6 +39,19 @@ pub fn router(state: AppState) -> Router {
             "/projects/{id}/shares/{user_id}",
             axum::routing::patch(api::update_share).delete(api::remove_share),
         )
+        // Project remotes + primary flip tooling (BB-366 §1/§9/§10).
+        .route(
+            "/projects/{id}/remotes",
+            get(api::list_project_remotes).post(api::add_project_remote),
+        )
+        .route(
+            "/projects/{id}/remotes/{remote_id}",
+            patch(api::update_project_remote).delete(api::remove_project_remote),
+        )
+        .route("/projects/{id}/flip-preview", post(api::flip_preview))
+        .route("/projects/{id}/flip", post(api::flip_project))
+        .route("/projects/{id}/rollback", post(api::rollback_project))
+        .route("/sync/health", get(api::sync_health))
         .route("/users", get(api::search_users))
         .route("/github/repos", get(api::list_github_repos))
         .route("/github/connect", post(api::connect_github))
@@ -63,6 +76,7 @@ pub fn router(state: AppState) -> Router {
         .route("/issues/{key}/project", put(api::move_issue_project))
         .route("/issues/{key}/comments", post(api::add_comment))
         .route("/issues/{key}/activity", get(api::issue_activity))
+        .route("/issues/{key}/pr-ci", get(api::get_issue_pr_ci))
         .route("/issues/{key}/sessions", get(api::get_issue_sessions))
         .route(
             "/issues/{key}/dispatch",

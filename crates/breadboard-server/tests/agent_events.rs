@@ -277,6 +277,8 @@ fn fg_issue(number: i64, title: &str, body: &str, state: &str, merged: bool) -> 
         milestone: None,
         user: None,
         pull_request: merged.then_some(RemotePullRequestStub { merged: true }),
+        head_sha: None,
+        html_url: None,
         created_at: "2026-09-01T00:00:00Z".into(),
         updated_at: Utc::now().to_rfc3339(),
     }

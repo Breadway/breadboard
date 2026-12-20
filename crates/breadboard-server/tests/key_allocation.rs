@@ -137,8 +137,8 @@ async fn concurrent_moves_with_stale_project_snapshot_allocate_distinct_keys() {
         store::move_issue_project(&app.db, &two.key, &second_snapshot)
     );
 
-    let (a, _) = a.expect("first move succeeds");
-    let (b, _) = b.expect("second move succeeds");
+    let (a, _, _) = a.expect("first move succeeds");
+    let (b, _, _) = b.expect("second move succeeds");
     let mut keys = [a.key, b.key];
     keys.sort();
     assert_eq!(keys, ["DST-1", "DST-2"]);

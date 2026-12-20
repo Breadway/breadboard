@@ -459,6 +459,24 @@
         </span>
       {/if}
       {#if issue?.milestone}<span class="sync" title={`${providerName(issue?.provider)} milestone`}>◆ {issue.milestone}</span>{/if}
+      {#if issue?.secondary_ref}
+        <span class="sync" title={`Mirror ref on ${providerName(issue.secondary_ref.provider)}`}>
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 6.5A5 5 0 0 1 12.2 4.5M13 9.5A5 5 0 0 1 3.8 11.5M12.5 2v2.8H9.7M3.5 14v-2.8h2.8" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" /></svg>
+          {issue.secondary_ref.repo}#{issue.secondary_ref.number}
+        </span>
+      {/if}
+      {#if issue?.provider === "github" && issue?.forgejo_ref}
+        <a
+          class="sync"
+          href="https://github.com/{issue.forgejo_ref.repo}/{issue.type === 'pr' ? 'pull' : 'issues'}/{issue.forgejo_ref.number}"
+          target="_blank"
+          rel="noreferrer"
+          title="GitHub (primary)"
+        >
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 5.3v5.4M12 10.7V6.5a2 2 0 0 0-2-2H7.5m1.5-2-2 2 2 2" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" /></svg>
+          GitHub
+        </a>
+      {/if}
       <span class="grow"></span>
       {#if issue}
         <Menu items={moreItems} triggerClass="ib" title="More actions" align="right">
@@ -711,6 +729,27 @@
           handoff={fetched?.last_handoff ?? issue.last_handoff ?? null}
         />
 
+        {#if issue.pr_state || issue.checks?.length || issue.review_decision || issue.head_sha}
+          <section class="sec pr-ci" aria-label="Pull request checks">
+            <h3>
+              Pull request
+              {#if issue.pr_state}<span class="ci-state ci-{issue.pr_state}">{issue.pr_state}</span>{/if}
+              {#if issue.review_decision}<span class="ci-review">{issue.review_decision.replace("_", " ")}</span>{/if}
+              {#if issue.head_sha}<span class="mono dim" title="Head SHA">{issue.head_sha.slice(0, 7)}</span>{/if}
+            </h3>
+            {#if issue.checks?.length}
+              <ul class="ci-list">
+                {#each issue.checks as c (c.name)}
+                  <li class:fail={c.conclusion === "failure"} class:ok={c.conclusion === "success"}>
+                    {#if c.url}<a href={c.url} target="_blank" rel="noreferrer">{c.name}</a>{:else}{c.name}{/if}
+                    <span class="dim">{c.conclusion ?? c.status}</span>
+                  </li>
+                {/each}
+              </ul>
+            {/if}
+          </section>
+        {/if}
+
         <ReviewPanel issueKey={issue.key} />
 
         <UsageStats issueKey={issue.key} compact />
@@ -790,7 +829,7 @@
             {#each timeline as e, i (i)}
               {#if e.c}
                 <div class="cm">
-                  <div class="cm-h"><b>{author(e.c)}</b>{#if e.c.external_id}<span class="via">via {providerName(issue?.provider)}</span>{/if}<time title={new Date(e.at).toLocaleString()}>{when(e.at)}</time></div>
+                  <div class="cm-h"><b>{author(e.c)}</b>{#if e.c.source_provider}<span class="via">via {providerName(e.c.source_provider)}</span>{:else if e.c.external_id}<span class="via">via {providerName(issue?.provider)}</span>{/if}<time title={new Date(e.at).toLocaleString()}>{when(e.at)}</time></div>
                   <div class="md">{@html renderMarkdown(e.c.body)}</div>
                 </div>
               {:else if e.a}
@@ -895,6 +934,30 @@
     flex: none;
     color: var(--ok);
   }
+  .pr-ci .ci-state {
+    font: 500 10px/1 var(--font-mono);
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    padding: 3px 7px;
+    border-radius: 999px;
+    border: 1px solid var(--line-2);
+    color: var(--ink-dim);
+  }
+  .pr-ci .ci-state.ci-merged { color: var(--ok); border-color: var(--ok); }
+  .pr-ci .ci-review { font: 400 11px/1 var(--font-mono); color: var(--ink-dim); }
+  .ci-list {
+    list-style: none;
+    margin: 6px 0 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    font-size: 12px;
+  }
+  .ci-list li { display: flex; justify-content: space-between; gap: 8px; }
+  .ci-list li.ok { color: var(--ok); }
+  .ci-list li.fail { color: #d64545; }
+  .ci-list a { color: inherit; }
   .grow {
     flex: 1;
   }

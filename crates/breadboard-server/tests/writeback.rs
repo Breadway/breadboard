@@ -283,6 +283,8 @@ async fn import_marker_never_leaks_into_the_local_body() {
         milestone: None,
         user: None,
         pull_request: None,
+        head_sha: None,
+        html_url: None,
         created_at: "2026-01-01T00:00:00Z".into(),
         updated_at: (chrono::Utc::now() + chrono::Duration::seconds(seconds)).to_rfc3339(),
     };

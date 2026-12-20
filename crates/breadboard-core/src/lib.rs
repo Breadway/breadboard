@@ -159,6 +159,55 @@ impl GitProvider {
     }
 }
 
+/// Whether one of a project's remotes is the system of record (primary) or
+/// a backup/visibility mirror (mirror), BB-366 §1. The primary drives new
+/// issues/PRs and defaults for writes; mirror events never create duplicate
+/// cards and never win fields. `Project::provider` mirrors the primary
+/// remote's provider for compatibility with the single-provider model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteRole {
+    #[default]
+    Primary,
+    Mirror,
+}
+
+impl RemoteRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RemoteRole::Primary => "primary",
+            RemoteRole::Mirror => "mirror",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "primary" => Some(RemoteRole::Primary),
+            "mirror" => Some(RemoteRole::Mirror),
+            _ => None,
+        }
+    }
+}
+
+/// One remote attached to a project (BB-366 §1): a `(provider, owner/repo)`
+/// pair with a role. A project normally carries at most one remote per
+/// provider: exactly one primary, the other provider (when attached) a
+/// mirror. Cutover is flipping which remote is primary (`POST
+/// /api/projects/{id}/flip`); card keys never change.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectRemote {
+    pub id: i64,
+    pub project_id: i64,
+    pub provider: GitProvider,
+    /// `owner/repo` on that provider.
+    pub repo: String,
+    pub role: RemoteRole,
+    /// Base branch on the remote this project targets, when tracked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_branch: Option<String>,
+    pub enabled: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum LinkKind {
@@ -203,8 +252,17 @@ pub enum SyncSource {
     Breadboard,
     /// An inbound Forgejo webhook.
     ForgejoWebhook,
-    /// The periodic reconcile pass.
+    /// The periodic Forgejo reconcile pass.
     ForgejoReconcile,
+    /// An inbound GitHub webhook (BB-366).
+    GithubWebhook,
+    /// The periodic GitHub reconcile pass (BB-366).
+    GithubReconcile,
+    /// An event observed on a Forgejo remote acting as a mirror (BB-366):
+    /// recorded for provenance, deduped against the primary card.
+    ForgejoMirror,
+    /// An event observed on a GitHub remote acting as a mirror (BB-366).
+    GithubMirror,
 }
 
 impl SyncSource {
@@ -213,6 +271,10 @@ impl SyncSource {
             SyncSource::Breadboard => "breadboard",
             SyncSource::ForgejoWebhook => "forgejo_webhook",
             SyncSource::ForgejoReconcile => "forgejo_reconcile",
+            SyncSource::GithubWebhook => "github_webhook",
+            SyncSource::GithubReconcile => "github_reconcile",
+            SyncSource::ForgejoMirror => "forgejo_mirror",
+            SyncSource::GithubMirror => "github_mirror",
         }
     }
 
@@ -221,6 +283,10 @@ impl SyncSource {
             "breadboard" => Some(SyncSource::Breadboard),
             "forgejo_webhook" => Some(SyncSource::ForgejoWebhook),
             "forgejo_reconcile" => Some(SyncSource::ForgejoReconcile),
+            "github_webhook" => Some(SyncSource::GithubWebhook),
+            "github_reconcile" => Some(SyncSource::GithubReconcile),
+            "forgejo_mirror" => Some(SyncSource::ForgejoMirror),
+            "github_mirror" => Some(SyncSource::GithubMirror),
             _ => None,
         }
     }
@@ -263,9 +329,34 @@ pub struct Project {
     /// Number of explicit shares. The owner is not counted.
     #[serde(default)]
     pub member_count: i64,
+    /// All remotes attached to this project (BB-366 §1). Empty when the
+    /// project predates remotes or is native; `provider`/`forgejo_repo`
+    /// remain the primary-remote cache either way.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remotes: Vec<ProjectRemote>,
+    /// Also mirror card comments to the secondary remote. Off by default
+    /// (BB-366 §5); echo suppression keeps sync loop-free when on.
+    #[serde(default)]
+    pub mirror_comments: bool,
+    /// Also mirror label changes to the secondary remote. Off by default;
+    /// the primary always wins label conflicts (BB-366 §5).
+    #[serde(default)]
+    pub mirror_labels: bool,
     /// Next issue number for this project's key counter.
     pub next_number: i64,
     pub archived: bool,
+}
+
+impl Project {
+    /// The primary remote, when this project has one attached.
+    pub fn primary_remote(&self) -> Option<&ProjectRemote> {
+        self.remotes.iter().find(|r| r.role == RemoteRole::Primary)
+    }
+
+    /// The remote for one provider, when attached.
+    pub fn remote_for(&self, provider: GitProvider) -> Option<&ProjectRemote> {
+        self.remotes.iter().find(|r| r.provider == provider)
+    }
 }
 
 fn default_visibility() -> String {
@@ -309,6 +400,40 @@ pub struct ForgejoRef {
     pub provider: GitProvider,
 }
 
+/// One check run reported for a PR head (BB-366 §4). Read-only visibility:
+/// enforcement stays in the provider's branch protection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckRun {
+    pub name: String,
+    /// `queued` | `in_progress` | `completed` (provider wording preserved).
+    pub status: String,
+    /// `success` | `failure` | `cancelled` | ... when completed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conclusion: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
+/// Read-only CI/review snapshot for a PR card (BB-366 §4). Updated by
+/// provider webhooks (`check_run`, `pull_request_review`) and reconcile;
+/// never gates breadboard state itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrCiState {
+    pub issue_id: i64,
+    pub provider: GitProvider,
+    /// `open` | `closed` | `merged` on the provider.
+    pub pr_state: String,
+    /// Latest review decision: `approved` | `changes_requested` |
+    /// `commented` | `pending`, when the provider reports reviews.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_decision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checks: Vec<CheckRun>,
+    pub updated_at: DateTime<Utc>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IssueLink {
     pub kind: LinkKind,
@@ -348,10 +473,43 @@ pub struct Issue {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_handoff: Option<HandoffNote>,
     pub forgejo_ref: Option<ForgejoRef>,
+    /// Mirror-provider counterpart of `forgejo_ref` (BB-366 §2): the same
+    /// issue/PR as known on the secondary remote, when seen there. The
+    /// canonical ref (`forgejo_ref`, whose `provider` matches `provider`
+    /// above) is the system of record; both render when present and the
+    /// card key never changes across a primary flip.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secondary_ref: Option<ForgejoRef>,
+    /// Read-only PR visibility (BB-366 §4): provider PR state, latest
+    /// review decision and head SHA. `None` for plain issues.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_decision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_sha: Option<String>,
+    /// Check conclusions for the PR head, with run links.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checks: Vec<CheckRun>,
     /// Forgejo milestone title, synced inbound only.
     pub milestone: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+impl Issue {
+    /// The stored ref (if any) on one provider: the canonical ref when
+    /// `provider` is this card's host, else the secondary (mirror) ref.
+    pub fn ref_for(&self, provider: GitProvider) -> Option<&ForgejoRef> {
+        if self.provider == provider {
+            self.forgejo_ref.as_ref()
+        } else {
+            match &self.secondary_ref {
+                Some(r) if r.provider == provider => Some(r),
+                _ => None,
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -366,8 +524,20 @@ pub struct Comment {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub author_display_name: Option<String>,
     pub body: String,
-    /// Remote comment id, when this comment is synced.
+    /// Remote comment id on the canonical provider, when synced.
     pub external_id: Option<i64>,
+    /// Remote comment id on the secondary provider (BB-366 §5), when this
+    /// comment is (also) known there. Echo suppression keys on both ids
+    /// plus an identical-body check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secondary_external_id: Option<i64>,
+    /// Provider this comment arrived from (`forgejo`/`github`); `None` for
+    /// breadboard-authored comments not yet attributed to a provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_provider: Option<GitProvider>,
+    /// Link to the comment on the source provider, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_url: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }

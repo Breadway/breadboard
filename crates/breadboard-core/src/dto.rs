@@ -122,6 +122,12 @@ pub struct ProjectPatch {
     /// Provider for the repo mapping. Ignored when `forgejo_repo` is absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<crate::GitProvider>,
+    /// Mirror card comments to the secondary remote (BB-366 §5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mirror_comments: Option<bool>,
+    /// Mirror label changes to the secondary remote (BB-366 §5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mirror_labels: Option<bool>,
 }
 
 impl ProjectPatch {
@@ -131,7 +137,116 @@ impl ProjectPatch {
             && self.visibility.is_none()
             && self.forgejo_repo.is_none()
             && self.provider.is_none()
+            && self.mirror_comments.is_none()
+            && self.mirror_labels.is_none()
     }
+}
+
+/// Attach a remote to a project (BB-366 §1): `POST
+/// /api/projects/{id}/remotes`. `role` defaults to `mirror` when the project
+/// already has a primary, else `primary`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NewProjectRemote {
+    pub provider: crate::GitProvider,
+    /// `owner/repo` on that provider.
+    pub repo: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<crate::RemoteRole>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_branch: Option<String>,
+}
+
+impl NewProjectRemote {
+    pub fn validate(&self) -> Result<(), String> {
+        let repo = self.repo.trim();
+        if repo.split('/').filter(|s| !s.is_empty()).count() != 2 {
+            return Err("repo must be `owner/name`".into());
+        }
+        Ok(())
+    }
+}
+
+/// Patch one project remote. Setting `role: primary` flips the primary (the
+/// old primary is demoted to mirror in the same transaction).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectRemotePatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<crate::RemoteRole>,
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub base_branch: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+}
+
+/// Body for `POST /api/projects/{id}/flip-preview` and `.../flip` (BB-366
+/// §9): the provider to make primary. Flip requires the target remote to
+/// already exist as a mirror; preview never writes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FlipRequest {
+    pub to_provider: crate::GitProvider,
+}
+
+/// One mapping row in a flip preview: a card, its refs on both providers,
+/// and any warning (stale ref, title collision) the flip must resolve.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FlipPreviewEntry {
+    pub key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forgejo_ref: Option<crate::ForgejoRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github_ref: Option<crate::ForgejoRef>,
+    /// `linked` (both refs present), `current_only` (only the current
+    /// primary ref), `target_only`, or `unlinked` (breadboard-native).
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+/// Dry-run report for a primary flip (BB-366 §9). `entries` covers every
+/// synced card in the project; `ready` is false while the target remote
+/// is not attached.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FlipPreview {
+    pub project_key: String,
+    pub from_provider: crate::GitProvider,
+    pub to_provider: crate::GitProvider,
+    /// Repo of the remote flip would promote (earliest attached enabled
+    /// remote for the target provider), when one exists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_repo: Option<String>,
+    pub ready: bool,
+    pub entries: Vec<FlipPreviewEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+/// Per-remote sync health (BB-366 §10): last event/reconcile times, error
+/// state and head SHA (mirror lag is primary head vs mirror head).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncHealthView {
+    pub provider: crate::GitProvider,
+    pub repo: String,
+    pub role: crate::RemoteRole,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_key: Option<String>,
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_event_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_reconcile_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_synced_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_sha: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

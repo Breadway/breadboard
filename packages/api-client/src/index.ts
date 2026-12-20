@@ -68,6 +68,18 @@ export interface User {
   principal_kind?: string;
 }
 
+export type RemoteRole = "primary" | "mirror";
+
+export interface ProjectRemote {
+  id: number;
+  project_id: number;
+  provider: GitProvider;
+  repo: string;
+  role: RemoteRole;
+  base_branch?: string | null;
+  enabled: boolean;
+}
+
 export interface Project {
   id: number;
   key: string;
@@ -77,8 +89,58 @@ export interface Project {
   owner_id: number | null;
   visibility: "public" | "private";
   member_count: number;
+  remotes?: ProjectRemote[];
+  mirror_comments?: boolean;
+  mirror_labels?: boolean;
   next_number: number;
   archived: boolean;
+}
+
+export interface CheckRun {
+  name: string;
+  status: string;
+  conclusion?: string | null;
+  url?: string | null;
+}
+
+export interface PrCiState {
+  issue_id: number;
+  provider: GitProvider;
+  pr_state: string;
+  review_decision?: string | null;
+  head_sha?: string | null;
+  checks: CheckRun[];
+  updated_at: string;
+}
+
+export interface SyncHealthView {
+  provider: GitProvider;
+  repo: string;
+  role: RemoteRole;
+  project_key?: string | null;
+  enabled: boolean;
+  last_event_at?: string | null;
+  last_reconcile_at?: string | null;
+  last_synced_at?: string | null;
+  last_error?: string | null;
+  head_sha?: string | null;
+}
+
+export interface FlipPreviewEntry {
+  key: string;
+  forgejo_ref?: ForgejoRef | null;
+  github_ref?: ForgejoRef | null;
+  state: string;
+  warnings: string[];
+}
+
+export interface FlipPreview {
+  project_key: string;
+  from_provider: GitProvider;
+  to_provider: GitProvider;
+  ready: boolean;
+  entries: FlipPreviewEntry[];
+  warnings: string[];
 }
 
 export interface Epic {
@@ -136,6 +198,13 @@ export interface Issue {
   last_handoff?: HandoffNote | null;
   forgejo_ref: ForgejoRef | null;
   provider: GitProvider;
+  /** Mirror-provider counterpart ref (BB-366), when seen on the secondary remote. */
+  secondary_ref?: ForgejoRef | null;
+  /** Read-only PR visibility (BB-366 §4). */
+  pr_state?: string | null;
+  review_decision?: string | null;
+  head_sha?: string | null;
+  checks?: CheckRun[];
   milestone: string | null;
   created_at: string;
   updated_at: string;
@@ -175,11 +244,14 @@ export interface Comment {
   author_display_name?: string;
   body: string;
   external_id: number | null;
+  secondary_external_id?: number | null;
+  source_provider?: GitProvider | null;
+  external_url?: string | null;
   created_at: string;
   updated_at: string;
 }
 
-export type IssueDetail = Issue & { comments: Comment[]; sessions: IssueSession[] };
+export type IssueDetail = Issue & { comments: Comment[]; sessions: IssueSession[]; pr_ci?: PrCiState | null };
 
 export type EpicView = Epic & {
   progress: Record<string, number>;
@@ -525,6 +597,7 @@ export interface NotificationPrefs {
 export interface RepoView {
   provider: GitProvider;
   repo: string;
+  role?: RemoteRole;
   project_key: string | null;
   enabled: boolean;
   last_synced_at: string | null;
@@ -1250,7 +1323,8 @@ export type BoardEvent =
       field: string;
       breadboard_value: string;
       forgejo_value: string;
-      winner: "breadboard" | "forgejo";
+      winner: "breadboard" | "forgejo" | "github";
+      provider?: string;
       at: string;
     }
   | { type: "notified"; user_id: number }
@@ -1375,8 +1449,33 @@ export class BreadboardClient {
       visibility?: "public" | "private";
       provider?: GitProvider;
       forgejo_repo?: string | null;
+      mirror_comments?: boolean;
+      mirror_labels?: boolean;
     },
   ) => this.req<Project>("PATCH", `/api/projects/${id}`, patch);
+
+  // Project remotes + flip tooling (BB-366).
+  listProjectRemotes = (id: number) =>
+    this.req<ProjectRemote[]>("GET", `/api/projects/${id}/remotes`);
+  addProjectRemote = (
+    id: number,
+    body: { provider: GitProvider; repo: string; role?: RemoteRole; base_branch?: string },
+  ) => this.req<ProjectRemote>("POST", `/api/projects/${id}/remotes`, body);
+  updateProjectRemote = (
+    id: number,
+    remoteId: number,
+    patch: { role?: RemoteRole; base_branch?: string | null; enabled?: boolean },
+  ) => this.req<ProjectRemote>("PATCH", `/api/projects/${id}/remotes/${remoteId}`, patch);
+  removeProjectRemote = (id: number, remoteId: number) =>
+    this.req<void>("DELETE", `/api/projects/${id}/remotes/${remoteId}`);
+  flipPreview = (id: number, toProvider: GitProvider) =>
+    this.req<FlipPreview>("POST", `/api/projects/${id}/flip-preview`, { to_provider: toProvider });
+  flipProject = (id: number, toProvider: GitProvider) =>
+    this.req<Project>("POST", `/api/projects/${id}/flip`, { to_provider: toProvider });
+  rollbackProject = (id: number, toProvider: GitProvider) =>
+    this.req<Project>("POST", `/api/projects/${id}/rollback`, { to_provider: toProvider });
+  syncHealth = () => this.req<SyncHealthView[]>("GET", "/api/sync/health");
+  getIssuePrCi = (key: string) => this.req<PrCiState>("GET", `/api/issues/${key}/pr-ci`);
 
   listShares = (id: number) => this.req<ProjectShare[]>("GET", `/api/projects/${id}/shares`);
   addShare = (id: number, login: string, role: "editor" | "viewer") =>

@@ -76,6 +76,263 @@ pub async fn update_project(
     Ok(Json(store::update_project(&app.db, id, &patch).await?))
 }
 
+// --- project remotes + flip tooling (BB-366 §1/§9/§10) ----------------------
+
+pub async fn list_project_remotes(
+    State(app): State<AppState>,
+    user: AuthUser,
+    Path(id): Path<i64>,
+) -> AppResult<Json<Vec<breadboard_core::ProjectRemote>>> {
+    access::require_read_project(&app.db, user.0.id, id).await?;
+    Ok(Json(store::list_project_remotes(&app.db, id).await?))
+}
+
+pub async fn add_project_remote(
+    State(app): State<AppState>,
+    user: AuthUser,
+    Path(id): Path<i64>,
+    Json(body): Json<crate::dto::NewProjectRemote>,
+) -> AppResult<(StatusCode, Json<breadboard_core::ProjectRemote>)> {
+    access::require_edit_project(&app.db, user.0.id, id).await?;
+    body.validate().map_err(AppError::bad_request)?;
+    let (prefix, repo) = crate::git::parse_repo_ref(body.repo.trim())
+        .map_err(|e| AppError::bad_request(e.to_string()))?;
+    let provider = prefix.unwrap_or(body.provider);
+    let project = store::get_project(&app.db, id).await?;
+    let role = body.role.unwrap_or(match project.primary_remote() {
+        None => breadboard_core::RemoteRole::Primary,
+        Some(_) => breadboard_core::RemoteRole::Mirror,
+    });
+    if role == breadboard_core::RemoteRole::Primary {
+        if let Some(existing) = project.primary_remote() {
+            if existing.provider != provider {
+                return Err(AppError::Conflict(format!(
+                    "project already has a {} primary remote; use POST /flip to switch primaries",
+                    existing.provider.label()
+                )));
+            }
+        }
+    }
+    let remote = store::upsert_remote(&app.db, id, provider, &repo, role, body.base_branch.as_deref())
+        .await?;
+    let state = app.clone();
+    tokio::spawn(async move {
+        if let Err(e) = sync::reconcile_once(&state).await {
+            tracing::warn!(error = %e, "reconcile after remote add failed");
+        }
+    });
+    Ok((StatusCode::CREATED, Json(remote)))
+}
+
+pub async fn update_project_remote(
+    State(app): State<AppState>,
+    user: AuthUser,
+    Path((id, remote_id)): Path<(i64, i64)>,
+    Json(patch): Json<crate::dto::ProjectRemotePatch>,
+) -> AppResult<Json<breadboard_core::ProjectRemote>> {
+    access::require_edit_project(&app.db, user.0.id, id).await?;
+    let remote =
+        store::update_remote(&app.db, id, remote_id, patch.role, patch.base_branch, patch.enabled)
+            .await?;
+    Ok(Json(remote))
+}
+
+pub async fn remove_project_remote(
+    State(app): State<AppState>,
+    user: AuthUser,
+    Path((id, remote_id)): Path<(i64, i64)>,
+) -> AppResult<StatusCode> {
+    access::require_edit_project(&app.db, user.0.id, id).await?;
+    store::delete_remote(&app.db, id, remote_id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Dry-run flip report (BB-366 §9): maps every synced card in the project
+/// to its refs on both providers and flags stale refs / title collisions
+/// the flip would have to resolve. Never writes.
+pub async fn flip_preview(
+    State(app): State<AppState>,
+    user: AuthUser,
+    Path(id): Path<i64>,
+    Json(body): Json<crate::dto::FlipRequest>,
+) -> AppResult<Json<crate::dto::FlipPreview>> {
+    access::require_edit_project(&app.db, user.0.id, id).await?;
+    let project = store::get_project(&app.db, id).await?;
+    let to = body.to_provider;
+    let from = project.provider;
+    let mut warnings: Vec<String> = Vec::new();
+    // Candidate selection mirrors flip_project_primary exactly: the
+    // earliest-attached ENABLED remote for the target provider (not
+    // repo-ordered, never a disabled row).
+    let target_remote = project
+        .remotes
+        .iter()
+        .filter(|r| r.provider == to && r.enabled)
+        .min_by_key(|r| r.id)
+        .cloned();
+    if target_remote.is_none() {
+        if project.remote_for(to).is_some() {
+            warnings.push(format!(
+                "only disabled {} remote(s) attached; enable one before flipping",
+                to.label()
+            ));
+        } else {
+            warnings.push(format!(
+                "no {} remote attached to this project; attach one as mirror before flipping",
+                to.label()
+            ));
+        }
+    }
+    let filter = crate::dto::IssueFilter {
+        project: Some(project.key.clone()),
+        limit: Some(2000),
+        ..Default::default()
+    };
+    let issues = store::list_issues_all(&app.db, &filter).await?;
+    let mut title_counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for issue in &issues {
+        if issue.ref_for(to).is_none() {
+            *title_counts.entry(issue.title.to_lowercase()).or_default() += 1;
+        }
+    }
+    let mut entries = Vec::with_capacity(issues.len());
+    for issue in &issues {
+        let mut entry_warnings: Vec<String> = Vec::new();
+        for provider in breadboard_core::GitProvider::ALL {
+            if let Some(r) = issue.ref_for(provider) {
+                // Stale = ref repo matches NO attached remote on that
+                // provider (several same-provider remotes are legitimate).
+                let attached: Vec<&str> = project
+                    .remotes
+                    .iter()
+                    .filter(|remote| remote.provider == provider)
+                    .map(|remote| remote.repo.as_str())
+                    .collect();
+                if attached.is_empty() {
+                    entry_warnings.push(format!(
+                        "{} ref {} has no attached remote on this project",
+                        provider.label(),
+                        r.repo
+                    ));
+                } else if !attached.iter().any(|repo| *repo == r.repo) {
+                    entry_warnings.push(format!(
+                        "stale {} ref {} does not match attached remotes {}",
+                        provider.label(),
+                        r.repo,
+                        attached.join(", ")
+                    ));
+                }
+            }
+        }
+        if issue.ref_for(to).is_none()
+            && title_counts.get(&issue.title.to_lowercase()).copied().unwrap_or(0) > 1
+        {
+            entry_warnings.push(
+                "title collision: another card shares this title without a target ref".into(),
+            );
+        }
+        let (has_fj, has_gh) = (
+            issue.ref_for(breadboard_core::GitProvider::Forgejo).is_some(),
+            issue.ref_for(breadboard_core::GitProvider::Github).is_some(),
+        );
+        let state = match (has_fj, has_gh) {
+            (true, true) => "linked",
+            (true, false) => {
+                if from == breadboard_core::GitProvider::Forgejo
+                    && to == breadboard_core::GitProvider::Github
+                {
+                    "current_only"
+                } else {
+                    "target_only"
+                }
+            }
+            (false, true) => {
+                if from == breadboard_core::GitProvider::Github
+                    && to == breadboard_core::GitProvider::Forgejo
+                {
+                    "current_only"
+                } else {
+                    "target_only"
+                }
+            }
+            (false, false) => "unlinked",
+        };
+        entries.push(crate::dto::FlipPreviewEntry {
+            key: issue.key.clone(),
+            forgejo_ref: issue.ref_for(breadboard_core::GitProvider::Forgejo).cloned(),
+            github_ref: issue.ref_for(breadboard_core::GitProvider::Github).cloned(),
+            state: state.to_string(),
+            warnings: entry_warnings,
+        });
+    }
+    let ready = target_remote.is_some();
+    Ok(Json(crate::dto::FlipPreview {
+        project_key: project.key.clone(),
+        from_provider: from,
+        to_provider: to,
+        target_repo: target_remote.as_ref().map(|r| r.repo.clone()),
+        ready,
+        entries,
+        warnings,
+    }))
+}
+
+/// Switch the project's primary provider (BB-366 §9). Card keys never
+/// change; cards known on the target swap canonical/secondary refs with an
+/// audit row. Rollback is the same operation back while the mirror is fresh.
+pub async fn flip_project(
+    State(app): State<AppState>,
+    user: AuthUser,
+    Path(id): Path<i64>,
+    Json(body): Json<crate::dto::FlipRequest>,
+) -> AppResult<Json<Project>> {
+    access::require_edit_project(&app.db, user.0.id, id).await?;
+    let (project, count) = store::flip_project_primary(&app.db, id, body.to_provider).await?;
+    tracing::info!(project = %project.key, to = %body.to_provider.as_str(), swapped = count, "primary provider flipped");
+    let state = app.clone();
+    tokio::spawn(async move {
+        if let Err(e) = sync::reconcile_once(&state).await {
+            tracing::warn!(error = %e, "reconcile after flip failed");
+        }
+    });
+    Ok(Json(project))
+}
+
+/// Rollback: flip back to the previous primary. Identical mechanics to flip.
+pub async fn rollback_project(
+    State(app): State<AppState>,
+    user: AuthUser,
+    Path(id): Path<i64>,
+    Json(body): Json<crate::dto::FlipRequest>,
+) -> AppResult<Json<Project>> {
+    flip_project(State(app), user, Path(id), Json(body)).await
+}
+
+/// Per-remote sync health (BB-366 §10), scoped to projects the caller can
+/// read (same visibility rule as `GET /api/repos`).
+pub async fn sync_health(
+    State(app): State<AppState>,
+    user: AuthUser,
+) -> AppResult<Json<Vec<crate::dto::SyncHealthView>>> {
+    let rows = store::list_repos_for(&app.db, user.0.id).await?;
+    Ok(Json(
+        rows.into_iter()
+            .map(|r| crate::dto::SyncHealthView {
+                provider: r.provider,
+                repo: r.repo,
+                role: r.role,
+                project_key: r.project_key,
+                enabled: r.enabled,
+                last_event_at: r.last_event_at,
+                last_reconcile_at: r.last_reconcile_at,
+                last_synced_at: r.last_synced_at,
+                last_error: r.last_error,
+                head_sha: r.head_sha,
+            })
+            .collect(),
+    ))
+}
+
 // --- epics ----------------------------------------------------------------
 
 #[derive(Serialize)]
@@ -316,6 +573,10 @@ pub struct IssueDetail {
     /// claim keeps its link, so this is the handoff history a fresh session
     /// reads before starting.
     sessions: Vec<breadboard_core::IssueSession>,
+    /// Read-only PR CI/review snapshot (BB-366 §4) when this card is a PR
+    /// known to a provider; `None` for plain issues.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pr_ci: Option<breadboard_core::PrCiState>,
 }
 
 pub async fn list_issues(
@@ -432,11 +693,27 @@ pub async fn get_issue(
             issue.last_handoff = None;
         }
     }
+    let pr_ci = store::get_pr_ci_state(&app.db, issue.id).await?;
     Ok(Json(IssueDetail {
         issue,
         comments,
         sessions,
+        pr_ci,
     }))
+}
+
+/// Read-only PR CI snapshot for one card (BB-366 §4). `404` when the card
+/// has no provider PR state recorded.
+pub async fn get_issue_pr_ci(
+    State(app): State<AppState>,
+    user: AuthUser,
+    Path(key): Path<String>,
+) -> AppResult<Json<breadboard_core::PrCiState>> {
+    let issue = access::require_issue_read(&app.db, user.0.id, &key).await?;
+    let ci = store::get_pr_ci_state(&app.db, issue.id)
+        .await?
+        .ok_or(AppError::NotFound)?;
+    Ok(Json(ci))
 }
 
 /// Sessions that touched one issue.
@@ -652,6 +929,8 @@ pub async fn delete_issue(
 pub struct RepoView {
     provider: breadboard_core::GitProvider,
     repo: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    role: Option<breadboard_core::RemoteRole>,
     project_key: Option<String>,
     enabled: bool,
     last_synced_at: Option<String>,
@@ -667,6 +946,7 @@ pub async fn list_repos(
             .map(|r| RepoView {
                 provider: r.provider,
                 repo: r.repo,
+                role: Some(r.role),
                 project_key: r.project_key,
                 enabled: r.enabled,
                 last_synced_at: r.last_synced_at,
@@ -738,6 +1018,7 @@ pub async fn add_repo(
         Json(RepoView {
             provider,
             repo,
+            role: Some(breadboard_core::RemoteRole::Primary),
             project_key: Some(project.key),
             enabled: true,
             last_synced_at: None,
@@ -985,6 +1266,7 @@ async fn connect_one_github(
         return Ok(RepoView {
             provider: breadboard_core::GitProvider::Github,
             repo,
+            role: Some(breadboard_core::RemoteRole::Primary),
             project_key: Some(existing.key),
             enabled: true,
             last_synced_at: None,
@@ -1030,6 +1312,7 @@ async fn connect_one_github(
     Ok(RepoView {
         provider: breadboard_core::GitProvider::Github,
         repo,
+        role: Some(breadboard_core::RemoteRole::Primary),
         project_key: Some(project.key),
         enabled: true,
         last_synced_at: None,

@@ -120,6 +120,69 @@ impl GitClient {
         }
     }
 
+    /// Conditional variant (BB-366 §3): Forgejo has no ETag listing, so it
+    /// degrades to a plain `issues_since` with no stored ETag.
+    pub async fn issues_since_conditional(
+        &self,
+        owner: &str,
+        repo: &str,
+        since: Option<&str>,
+        etag: Option<&str>,
+    ) -> anyhow::Result<(Vec<RemoteIssue>, Option<String>, bool)> {
+        match self {
+            GitClient::Forgejo(f) => {
+                let issues = f.issues_since(owner, repo, since).await?;
+                Ok((issues, None, false))
+            }
+            GitClient::GitHub {
+                app,
+                installation_id,
+            } => {
+                app.issues_since_conditional(*installation_id, owner, repo, since, etag)
+                    .await
+            }
+        }
+    }
+
+    /// Check runs for one commit SHA (BB-366 §4). Forgejo reports none on
+    /// this path (its CI surfaces through agent events instead).
+    pub async fn check_runs_for_ref(
+        &self,
+        owner: &str,
+        repo: &str,
+        sha: &str,
+    ) -> anyhow::Result<Vec<breadboard_core::CheckRun>> {
+        match self {
+            GitClient::Forgejo(_) => Ok(Vec::new()),
+            GitClient::GitHub {
+                app,
+                installation_id,
+            } => {
+                app.check_runs_for_ref(*installation_id, owner, repo, sha)
+                    .await
+            }
+        }
+    }
+
+    /// Latest review decision for a PR (BB-366 §4). Forgejo reports none.
+    pub async fn pull_review_decision(
+        &self,
+        owner: &str,
+        repo: &str,
+        number: i64,
+    ) -> anyhow::Result<Option<String>> {
+        match self {
+            GitClient::Forgejo(_) => Ok(None),
+            GitClient::GitHub {
+                app,
+                installation_id,
+            } => {
+                app.pull_review_decision(*installation_id, owner, repo, number)
+                    .await
+            }
+        }
+    }
+
     pub async fn issues_snapshot(
         &self,
         owner: &str,

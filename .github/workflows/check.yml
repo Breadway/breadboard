@@ -25,16 +25,24 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: dtolnay/rust-toolchain@1.96.0
-        with:
-          components: clippy
-
-      - uses: Swatinem/rust-cache@v2
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-          cache: npm
+      # Shell toolchain setup instead of dtolnay/rust-toolchain,
+      # Swatinem/rust-cache and actions/setup-node: the Forgejo runner
+      # rewrites actions to data.forgejo.org, which does not mirror
+      # dtolnay/rust-toolchain (deploying clone 404s kill every Forgejo
+      # check in ~2s since the INFRA-327 switch; INFRA-708). rustup and
+      # node are preinstalled on GitHub's ubuntu-latest and on the
+      # hestia host executor (rustup toolchain list / node v22 there).
+      - name: toolchain (rustup + node PATH)
+        run: |
+          set -euo pipefail
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.local/node/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$HOME/.local/node/bin:$PATH"
+          rustup toolchain install 1.96.0 --profile minimal --component clippy
+          rustup default 1.96.0
+          node --version
+          cargo --version
 
       - name: clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
