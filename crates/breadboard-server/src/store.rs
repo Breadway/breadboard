@@ -585,6 +585,24 @@ pub async fn upsert_remote(
 ) -> AppResult<ProjectRemote> {
     let ts = now_rfc3339();
     let mut tx = crate::db::begin_write(db).await?;
+    // Never steal another project's remote via the ON CONFLICT upsert below:
+    // a (provider, repo) belongs to at most one project.
+    let owner: Option<i64> = sqlx::query_scalar(
+        "SELECT project_id FROM project_remotes WHERE provider = ?1 AND repo = ?2",
+    )
+    .bind(provider.as_str())
+    .bind(repo)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some(other) = owner {
+        if other != project_id {
+            tx.rollback().await.ok();
+            return Err(AppError::Conflict(format!(
+                "{repo} is already a {} remote of project {other}",
+                provider.label()
+            )));
+        }
+    }
     if role == RemoteRole::Primary {
         sqlx::query(
             "UPDATE project_remotes SET role = 'mirror', updated_at = ?2 WHERE project_id = ?1 AND role = 'primary'",
@@ -697,53 +715,120 @@ pub async fn flip_project_primary(
     .await?;
 
     // Swap canonical/secondary on cards known on the target provider.
-    #[derive(FromRow)]
+    // The canonical UNIQUE(forgejo_repo, forgejo_number) has NO provider
+    // column, so on same-slug pilots a swapped pair can collide with an
+    // *unaffected* card's canonical pair (and likewise for the alt index).
+    // Compute every card's final pairs in memory, null all of them first
+    // (NULLs are distinct in both indexes), then assign finals.
+    #[derive(FromRow, Clone)]
     struct FlipRow {
         id: i64,
+        provider: String,
         forgejo_repo: Option<String>,
         forgejo_number: Option<i64>,
+        alt_provider: Option<String>,
         alt_repo: Option<String>,
         alt_number: Option<i64>,
     }
-    let rows: Vec<FlipRow> = sqlx::query_as(
-        "SELECT id, forgejo_repo, forgejo_number, alt_repo, alt_number FROM issues \
-         WHERE project_id = ?1 AND alt_provider = ?2 AND alt_repo IS NOT NULL AND alt_number IS NOT NULL",
+    let all: Vec<FlipRow> = sqlx::query_as(
+        "SELECT id, provider, forgejo_repo, forgejo_number, alt_provider, alt_repo, alt_number \
+         FROM issues WHERE project_id = ?1 \
+         AND (forgejo_repo IS NOT NULL OR alt_repo IS NOT NULL)",
     )
     .bind(project_id)
-    .bind(to_provider.as_str())
     .fetch_all(&mut *tx)
     .await?;
-    let from_label = match to_provider {
-        GitProvider::Forgejo => "github",
-        GitProvider::Github => "forgejo",
+    let from_provider = match to_provider {
+        GitProvider::Forgejo => GitProvider::Github,
+        GitProvider::Github => GitProvider::Forgejo,
     };
-    for row in &rows {
+    struct FlipFinal {
+        id: i64,
+        provider: String,
+        canonical: Option<(String, i64)>,
+        alt: Option<(String, String, i64)>,
+        swapped: bool,
+    }
+    let mut finals: Vec<FlipFinal> = Vec::with_capacity(all.len());
+    for row in &all {
+        let swapped = row.alt_provider.as_deref() == Some(to_provider.as_str())
+            && row.alt_repo.is_some()
+            && row.alt_number.is_some();
+        if swapped {
+            finals.push(FlipFinal {
+                id: row.id,
+                provider: to_provider.as_str().to_string(),
+                canonical: row.alt_repo.clone().zip(row.alt_number),
+                alt: row
+                    .forgejo_repo
+                    .clone()
+                    .zip(row.forgejo_number)
+                    .map(|(r, n)| (from_provider.as_str().to_string(), r, n)),
+                swapped: true,
+            });
+        } else {
+            finals.push(FlipFinal {
+                id: row.id,
+                provider: row.provider.clone(),
+                canonical: row.forgejo_repo.clone().zip(row.forgejo_number),
+                alt: row
+                    .alt_provider
+                    .clone()
+                    .zip(row.alt_repo.clone())
+                    .zip(row.alt_number)
+                    .map(|((p, r), n)| (p, r, n)),
+                swapped: false,
+            });
+        }
+    }
+    for row in &all {
+        sqlx::query(
+            "UPDATE issues SET forgejo_repo = NULL, forgejo_number = NULL, \
+                 alt_provider = NULL, alt_repo = NULL, alt_number = NULL, updated_at = ?2 WHERE id = ?1",
+        )
+        .bind(row.id)
+        .bind(&ts)
+        .execute(&mut *tx)
+        .await?;
+    }
+    let mut count: i64 = 0;
+    for fin in &finals {
+        let (canon_repo, canon_number) = match &fin.canonical {
+            Some((r, n)) => (Some(r.as_str()), Some(*n)),
+            None => (None, None),
+        };
+        let (alt_provider, alt_repo, alt_number) = match &fin.alt {
+            Some((p, r, n)) => (Some(p.as_str()), Some(r.as_str()), Some(*n)),
+            None => (None, None, None),
+        };
         sqlx::query(
             "UPDATE issues SET provider = ?2, forgejo_repo = ?3, forgejo_number = ?4, \
                  alt_provider = ?5, alt_repo = ?6, alt_number = ?7, updated_at = ?8 WHERE id = ?1",
         )
-        .bind(row.id)
-        .bind(to_provider.as_str())
-        .bind(row.alt_repo.as_deref())
-        .bind(row.alt_number)
-        .bind(from_label)
-        .bind(row.forgejo_repo.as_deref())
-        .bind(row.forgejo_number)
+        .bind(fin.id)
+        .bind(&fin.provider)
+        .bind(canon_repo)
+        .bind(canon_number)
+        .bind(alt_provider)
+        .bind(alt_repo)
+        .bind(alt_number)
         .bind(&ts)
         .execute(&mut *tx)
         .await?;
-        sqlx::query(
-            "INSERT INTO sync_log (issue_id, field, old_value, new_value, source, actor_id, at)
-             VALUES (?1, 'canonical_provider', ?2, ?3, 'breadboard', NULL, ?4)",
-        )
-        .bind(row.id)
-        .bind(from_label)
-        .bind(to_provider.as_str())
-        .bind(&ts)
-        .execute(&mut *tx)
-        .await?;
+        if fin.swapped {
+            count += 1;
+            sqlx::query(
+                "INSERT INTO sync_log (issue_id, field, old_value, new_value, source, actor_id, at)
+                 VALUES (?1, 'canonical_provider', ?2, ?3, 'breadboard', NULL, ?4)",
+            )
+            .bind(fin.id)
+            .bind(from_provider.as_str())
+            .bind(to_provider.as_str())
+            .bind(&ts)
+            .execute(&mut *tx)
+            .await?;
+        }
     }
-    let count = rows.len() as i64;
     sync_primary_columns(&mut tx, project_id).await?;
     tx.commit().await?;
     Ok((get_project(db, project_id).await?, count))
@@ -1054,6 +1139,11 @@ pub async fn update_project(
                 .bind(id)
                 .execute(db)
                 .await?;
+                // Keep legacy columns + remotes in step: a remaining mirror
+                // becomes the primary so the project stays syncable.
+                if let Some(next) = list_project_remotes(db, id).await?.into_iter().next() {
+                    flip_project_primary(db, id, next.provider).await?;
+                }
             }
         }
     }
@@ -2869,6 +2959,112 @@ pub async fn attach_secondary_ref(
     get_issue(db, issue_id).await
 }
 
+/// Promote a card's canonical provider to `to_provider` for the incoming
+/// primary ref `(repo, number)` (BB-366 §2 post-flip completion): cards
+/// that were canonical-only on the old provider (or known there via their
+/// secondary ref) become canonical on the new primary the first time the
+/// primary host reports them, so writeback follows the flip. The former
+/// canonical ref is demoted to the secondary slot. A secondary ref pointing
+/// at a *different* mirror issue is left untouched (no clobbering).
+pub async fn promote_card_to_provider(
+    db: &SqlitePool,
+    issue_id: i64,
+    to_provider: GitProvider,
+    repo: &str,
+    number: i64,
+    source: SyncSource,
+) -> AppResult<Issue> {
+    let current = get_issue(db, issue_id).await?;
+    if current.provider == to_provider {
+        return Ok(current);
+    }
+    let from = current.provider;
+    match &current.secondary_ref {
+        Some(sec) if sec.provider == to_provider && sec.repo == repo && sec.number == number => {
+            // Swap slots (two-phase per row for the provider-less unique).
+            let (old_repo, old_number) = match &current.forgejo_ref {
+                Some(r) => (Some(r.repo.clone()), Some(r.number)),
+                None => (None, None),
+            };
+            let ts = now_rfc3339();
+            let mut tx = crate::db::begin_write(db).await?;
+            sqlx::query(
+                "UPDATE issues SET forgejo_repo = NULL, forgejo_number = NULL, \
+                     alt_provider = NULL, alt_repo = NULL, alt_number = NULL, updated_at = ?2 WHERE id = ?1",
+            )
+            .bind(issue_id)
+            .bind(&ts)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "UPDATE issues SET provider = ?2, forgejo_repo = ?3, forgejo_number = ?4, \
+                     alt_provider = ?5, alt_repo = ?6, alt_number = ?7, updated_at = ?8 WHERE id = ?1",
+            )
+            .bind(issue_id)
+            .bind(to_provider.as_str())
+            .bind(repo)
+            .bind(number)
+            .bind(from.as_str())
+            .bind(old_repo.as_deref())
+            .bind(old_number)
+            .bind(&ts)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "INSERT INTO sync_log (issue_id, field, old_value, new_value, source, actor_id, at) \
+                 VALUES (?1, 'canonical_provider', ?2, ?3, ?4, NULL, ?5)",
+            )
+            .bind(issue_id)
+            .bind(from.as_str())
+            .bind(to_provider.as_str())
+            .bind(source.as_str())
+            .bind(&ts)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            get_issue(db, issue_id).await
+        }
+        None => {
+            // No mirror ref yet: demote the old canonical (if any) to the
+            // secondary slot and make the incoming ref canonical.
+            let (old_repo, old_number) = match &current.forgejo_ref {
+                Some(r) => (Some(r.repo.clone()), Some(r.number)),
+                None => (None, None),
+            };
+            let ts = now_rfc3339();
+            let mut tx = crate::db::begin_write(db).await?;
+            sqlx::query(
+                "UPDATE issues SET provider = ?2, forgejo_repo = ?3, forgejo_number = ?4, \
+                     alt_provider = ?5, alt_repo = ?6, alt_number = ?7, updated_at = ?8 WHERE id = ?1",
+            )
+            .bind(issue_id)
+            .bind(to_provider.as_str())
+            .bind(repo)
+            .bind(number)
+            .bind(if old_repo.is_some() { Some(from.as_str()) } else { None })
+            .bind(old_repo.as_deref())
+            .bind(old_number)
+            .bind(&ts)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "INSERT INTO sync_log (issue_id, field, old_value, new_value, source, actor_id, at) \
+                 VALUES (?1, 'canonical_provider', ?2, ?3, ?4, NULL, ?5)",
+            )
+            .bind(issue_id)
+            .bind(from.as_str())
+            .bind(to_provider.as_str())
+            .bind(source.as_str())
+            .bind(&ts)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            get_issue(db, issue_id).await
+        }
+        Some(_) => Ok(current),
+    }
+}
+
 /// Clear a card's secondary ref (mirror issue deleted, BB-366 §8 symmetry).
 pub async fn clear_secondary_ref(
     db: &SqlitePool,
@@ -2901,6 +3097,8 @@ pub async fn find_issue_by_title(
     project_id: i64,
     title: &str,
     incoming: GitProvider,
+    is_pr: bool,
+    body_norm: &str,
 ) -> AppResult<Option<Issue>> {
     // NULL-safe: `NOT (a OR alt)` is NULL (not true) when alt_provider IS
     // NULL, which would hide every not-yet-mirrored card.
@@ -2914,29 +3112,48 @@ pub async fn find_issue_by_title(
             "(provider = 'github' OR alt_provider = 'github')",
         ),
     };
+    // Title alone is not identity (BB-366 review): require the same issue
+    // type and a matching body (exact, or both empty), and refuse outright
+    // when more than one card matches — an ambiguous merge must never
+    // silently swallow a distinct card.
+    let type_str = if is_pr { "pr" } else { "issue" };
     let q1 = format!(
-        "SELECT {ISSUE_COLS} FROM issues WHERE project_id = ?1 AND title = ?2 AND {incoming_null} AND {other_not_null} ORDER BY updated_at DESC, id DESC LIMIT 1"
+        "SELECT {ISSUE_COLS} FROM issues WHERE project_id = ?1 AND title = ?2 AND type = ?3 \
+         AND (body = ?4 OR (trim(body) = '' AND trim(?4) = '')) \
+         AND {incoming_null} AND {other_not_null} ORDER BY updated_at DESC, id DESC LIMIT 2"
     );
-    let row: Option<IssueRow> = sqlx::query_as(&q1)
+    let rows: Vec<IssueRow> = sqlx::query_as(&q1)
         .bind(project_id)
         .bind(title)
-        .fetch_optional(db)
+        .bind(type_str)
+        .bind(body_norm)
+        .fetch_all(db)
         .await?;
-    if let Some(r) = row {
+    if rows.len() > 1 {
+        return Ok(None);
+    }
+    if let Some(r) = rows.into_iter().next() {
         return Ok(Some(hydrate(db, r).await?));
     }
     let q2 = format!(
-        "SELECT {ISSUE_COLS} FROM issues WHERE project_id = ?1 AND title = ?2 AND {incoming_null} AND forgejo_repo IS NULL AND alt_repo IS NULL ORDER BY created_at DESC, id DESC LIMIT 1"
+        "SELECT {ISSUE_COLS} FROM issues WHERE project_id = ?1 AND title = ?2 AND type = ?3 \
+         AND (body = ?4 OR (trim(body) = '' AND trim(?4) = '')) \
+         AND {incoming_null} AND forgejo_repo IS NULL AND alt_repo IS NULL ORDER BY created_at DESC, id DESC LIMIT 2"
     );
-    let row: Option<IssueRow> = sqlx::query_as(&q2)
+    let rows: Vec<IssueRow> = sqlx::query_as(&q2)
         .bind(project_id)
         .bind(title)
-        .fetch_optional(db)
+        .bind(type_str)
+        .bind(body_norm)
+        .fetch_all(db)
         .await?;
-    match row {
-        Some(r) => Ok(Some(hydrate(db, r).await?)),
-        None => Ok(None),
+    if rows.len() > 1 {
+        return Ok(None);
     }
+    Ok(match rows.into_iter().next() {
+        Some(r) => Some(hydrate(db, r).await?),
+        None => None,
+    })
 }
 
 /// Import a remote issue/PR as a new breadboard issue: allocate a key from the
@@ -3606,6 +3823,24 @@ pub async fn set_remote_head_sha(
     .execute(db)
     .await?;
     Ok(())
+}
+
+/// Whether a webhook delivery was already applied (§3). Handlers check
+/// first, apply, and only then record — a failed apply stays retryable by
+/// host redelivery instead of being burned by a premature record.
+pub async fn has_webhook_delivery(
+    db: &SqlitePool,
+    provider: GitProvider,
+    delivery_id: &str,
+) -> AppResult<bool> {
+    let seen: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM webhook_deliveries WHERE provider = ?1 AND delivery_id = ?2",
+    )
+    .bind(provider.as_str())
+    .bind(delivery_id)
+    .fetch_one(db)
+    .await?;
+    Ok(seen > 0)
 }
 
 /// Record a webhook delivery for idempotency (§3). Returns `true` when the

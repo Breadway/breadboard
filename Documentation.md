@@ -1244,7 +1244,9 @@ fleet):
 - **Refs:** a card stores its canonical ref (`forgejo_ref`, whose `provider`
   matches the issue `provider`) plus a `secondary_ref` when the same
   issue/PR is known on the mirror host. Both render when present; card keys
-  never change across a flip.
+  never change across a flip. Canonical uniqueness is provider-scoped
+  (`UNIQUE(provider, forgejo_repo, forgejo_number)`, migration 0047), so the
+  same slug+number can exist independently on both hosts.
 - **Mirror dedupe:** events on a mirror-role remote never create cards and
   never win fields. A mirror sighting of a known issue attaches the mirror
   ref and writes a `mirror_ref` activity row (sources `forgejo_mirror` /

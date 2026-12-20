@@ -151,20 +151,23 @@ pub async fn handle_forgejo(
 
     // Delivery idempotency (BB-366 §3) when the sender provides an id: a
     // redelivery of an already-applied event is acknowledged and dropped.
-    if let Some(delivery) = headers
+    // The delivery is recorded only after a successful apply (below), so a
+    // failed apply stays retryable by host redelivery.
+    let forgejo_delivery = headers
         .get("x-forgejo-delivery")
         .or_else(|| headers.get("x-gitea-delivery"))
         .and_then(|v| v.to_str().ok())
-    {
-        match store::record_webhook_delivery(&state.db, GitProvider::Forgejo, delivery).await {
-            Ok(false) => {
+        .map(str::to_string);
+    if let Some(delivery) = &forgejo_delivery {
+        match store::has_webhook_delivery(&state.db, GitProvider::Forgejo, delivery).await {
+            Ok(true) => {
                 tracing::debug!(delivery, "duplicate forgejo delivery; skipping");
                 return StatusCode::OK;
             }
             Err(e) => {
-                tracing::warn!(error = %e, "recording forgejo delivery failed; applying anyway")
+                tracing::warn!(error = %e, "checking forgejo delivery failed; applying anyway")
             }
-            Ok(true) => {}
+            Ok(false) => {}
         }
     }
 
@@ -192,13 +195,43 @@ pub async fn handle_forgejo(
             Ok(p) => apply_ci_failure(&state, GitProvider::Forgejo, p).await,
             Err(e) => Err(e.into()),
         },
+        "push" => match serde_json::from_slice::<PushPayload>(&body) {
+            Ok(p) => apply_push(&state, GitProvider::Forgejo, &p).await,
+            Err(e) => Err(e.into()),
+        },
         other => {
             tracing::debug!(event = other, "ignoring unhandled webhook event");
             Ok(())
         }
     };
 
+    if result.is_ok() {
+        if let Some(delivery) = &forgejo_delivery {
+            let _ = store::record_webhook_delivery(&state.db, GitProvider::Forgejo, delivery).await;
+        }
+    }
     finish(event, result)
+}
+
+/// Record a push head SHA for mirror-lag health (BB-366 §10). Zero-SHA
+/// branch deletions carry no head and are ignored.
+async fn apply_push(state: &AppState, provider: GitProvider, p: &PushPayload) -> anyhow::Result<()> {
+    if let Some(sha) = p
+        .after
+        .as_deref()
+        .filter(|s| !s.is_empty() && *s != "0000000000000000000000000000000000000000")
+    {
+        store::set_remote_head_sha(&state.db, provider, &p.repository.full_name, sha).await?;
+        store::record_remote_event(&state.db, provider, &p.repository.full_name).await?;
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct PushPayload {
+    #[serde(default)]
+    after: Option<String>,
+    repository: Repository,
 }
 
 pub async fn handle_github(
@@ -222,20 +255,22 @@ pub async fn handle_github(
     }
 
     // Delivery idempotency (BB-366 §3): redeliveries of an applied event
-    // are acknowledged and dropped.
-    if let Some(delivery) = headers
+    // are acknowledged and dropped. Recorded only after a successful
+    // apply (below) so failures stay retryable by redelivery.
+    let github_delivery = headers
         .get("x-github-delivery")
         .and_then(|v| v.to_str().ok())
-    {
-        match store::record_webhook_delivery(&state.db, GitProvider::Github, delivery).await {
-            Ok(false) => {
+        .map(str::to_string);
+    if let Some(delivery) = &github_delivery {
+        match store::has_webhook_delivery(&state.db, GitProvider::Github, delivery).await {
+            Ok(true) => {
                 tracing::debug!(delivery, "duplicate github delivery; skipping");
                 return StatusCode::OK;
             }
             Err(e) => {
-                tracing::warn!(error = %e, "recording github delivery failed; applying anyway")
+                tracing::warn!(error = %e, "checking github delivery failed; applying anyway")
             }
-            Ok(true) => {}
+            Ok(false) => {}
         }
     }
 
@@ -281,6 +316,10 @@ pub async fn handle_github(
             Ok(p) => apply_gh_installation(&state, p).await,
             Err(e) => Err(e.into()),
         },
+        "push" => match serde_json::from_slice::<PushPayload>(&body) {
+            Ok(p) => apply_push(&state, GitProvider::Github, &p).await,
+            Err(e) => Err(e.into()),
+        },
         "ping" | "installation_repositories" => Ok(()),
         other => {
             tracing::debug!(event = other, "ignoring unhandled GitHub webhook event");
@@ -288,6 +327,11 @@ pub async fn handle_github(
         }
     };
 
+    if result.is_ok() {
+        if let Some(delivery) = &github_delivery {
+            let _ = store::record_webhook_delivery(&state.db, GitProvider::Github, delivery).await;
+        }
+    }
     finish(event, result)
 }
 

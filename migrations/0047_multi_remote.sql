@@ -38,14 +38,6 @@ SELECT id, provider, forgejo_repo, 'primary', 1,
 FROM projects
 WHERE forgejo_repo IS NOT NULL;
 
--- Secondary (mirror) refs per card (BB-366 section 2). The canonical ref
--- stays in forgejo_repo/forgejo_number/provider; NULL alt = only canonical.
-ALTER TABLE issues ADD COLUMN alt_provider TEXT;
-ALTER TABLE issues ADD COLUMN alt_repo TEXT;
-ALTER TABLE issues ADD COLUMN alt_number INTEGER;
-
-CREATE UNIQUE INDEX idx_issues_alt_ref ON issues(alt_provider, alt_repo, alt_number);
-
 -- Comment sync attribution + secondary id (BB-366 section 5).
 ALTER TABLE comments ADD COLUMN secondary_external_id INTEGER;
 ALTER TABLE comments ADD COLUMN source_provider TEXT;
@@ -98,3 +90,87 @@ CREATE TABLE pr_ci_state (
 );
 
 CREATE INDEX idx_pr_ci_head ON pr_ci_state(head_sha);
+
+-- Secondary (mirror) refs per card (BB-366 section 2), plus a
+-- provider-scoped canonical uniqueness. The 0001 constraint
+-- UNIQUE(forgejo_repo, forgejo_number) has no provider column, so on a
+-- same-slug dual-host pilot a GitHub #7 and a Forgejo #7 (different
+-- issues) cannot coexist as canonical refs — and a flip swap aborts.
+-- Rebuild issues with UNIQUE(provider, forgejo_repo, forgejo_number)
+-- via rename-swap: children reference the table by name, so they land
+-- on the new table; the old table (and its indexes/triggers) drops
+-- before the names are recreated. Column set mirrors the schema as of
+-- 0046, plus the alt_* secondary-ref columns (NULL on existing rows).
+CREATE TABLE issues_new (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    key            TEXT    NOT NULL UNIQUE,
+    project_id     INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    title          TEXT    NOT NULL,
+    body           TEXT    NOT NULL DEFAULT '',
+    status         TEXT    NOT NULL DEFAULT 'backlog',
+    priority       TEXT    NOT NULL DEFAULT 'none',
+    type           TEXT    NOT NULL DEFAULT 'issue',
+    estimate       INTEGER,
+    assignee_id    INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    reporter_id    INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    epic_id        INTEGER REFERENCES epics(id) ON DELETE SET NULL,
+    cycle_id       INTEGER REFERENCES cycles(id) ON DELETE SET NULL,
+    forgejo_repo   TEXT,
+    forgejo_number INTEGER,
+    created_at     TEXT    NOT NULL,
+    updated_at     TEXT    NOT NULL,
+    milestone      TEXT,
+    provider       TEXT    NOT NULL DEFAULT 'forgejo',
+    alt_provider   TEXT,
+    alt_repo       TEXT,
+    alt_number     INTEGER,
+    UNIQUE (provider, forgejo_repo, forgejo_number)
+);
+
+INSERT INTO issues_new (id, key, project_id, title, body, status, priority, type,
+                        estimate, assignee_id, reporter_id, epic_id, cycle_id,
+                        forgejo_repo, forgejo_number, created_at, updated_at,
+                        milestone, provider, alt_provider, alt_repo, alt_number)
+SELECT id, key, project_id, title, body, status, priority, type,
+       estimate, assignee_id, reporter_id, epic_id, cycle_id,
+       forgejo_repo, forgejo_number, created_at, updated_at,
+       milestone, provider, NULL, NULL, NULL
+FROM issues;
+
+-- Rename-swap. Modern SQLite rewrites child FK references to the new
+-- name (issues_old) on rename, and sqlx always runs migrations in a
+-- transaction (FK toggles are no-ops there), so repair the child
+-- definitions in sqlite_master directly (writable_schema), then drop.
+ALTER TABLE issues RENAME TO issues_old;
+ALTER TABLE issues_new RENAME TO issues;
+PRAGMA writable_schema = ON;
+UPDATE sqlite_master
+SET sql = replace(sql, '"issues_old"', '"issues"')
+WHERE sql LIKE '%issues_old%';
+PRAGMA writable_schema = OFF;
+DROP TABLE issues_old;
+-- The writable_schema repair above does not refresh this connection's
+-- in-memory schema (child FKs still point at the dropped issues_old
+-- there); bumping schema_version forces a reload on next prepare.
+PRAGMA schema_version = 987654321;
+
+CREATE UNIQUE INDEX idx_issues_alt_ref ON issues(alt_provider, alt_repo, alt_number);
+CREATE INDEX idx_issues_project ON issues(project_id);
+CREATE INDEX idx_issues_status ON issues(status);
+CREATE INDEX idx_issues_cycle ON issues(cycle_id);
+CREATE INDEX idx_issues_epic ON issues(epic_id);
+CREATE INDEX idx_issues_status_updated_at ON issues(status, updated_at DESC, id DESC);
+CREATE INDEX idx_issues_updated_at ON issues(updated_at DESC, id DESC);
+
+CREATE TRIGGER issues_enum_insert BEFORE INSERT ON issues
+WHEN NEW.status NOT IN ('backlog', 'todo', 'doing', 'review', 'done') OR NEW.priority NOT IN ('none', 'low', 'medium', 'high', 'urgent') OR NEW.type NOT IN ('issue', 'pr') OR NEW.provider NOT IN ('forgejo', 'github')
+BEGIN
+    SELECT RAISE(ABORT, 'invalid enum value in issues');
+END;
+
+CREATE TRIGGER issues_enum_update BEFORE UPDATE OF status, priority, type, provider ON issues
+WHEN NEW.status NOT IN ('backlog', 'todo', 'doing', 'review', 'done') OR NEW.priority NOT IN ('none', 'low', 'medium', 'high', 'urgent') OR NEW.type NOT IN ('issue', 'pr') OR NEW.provider NOT IN ('forgejo', 'github')
+BEGIN
+    SELECT RAISE(ABORT, 'invalid enum value in issues');
+END;
+

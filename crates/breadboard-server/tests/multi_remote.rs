@@ -101,14 +101,15 @@ fn remote_comment(id: i64, body: &str) -> RemoteComment {
 #[derive(Clone, Default)]
 struct FakeGithub {
     comments: Arc<Mutex<Vec<Value>>>,
+    issues: Arc<Mutex<Vec<Value>>>,
 }
 
 async fn access_token() -> axum::Json<Value> {
     axum::Json(json!({ "token": "install-token", "expires_in": 3600 }))
 }
 
-async fn list_issues() -> axum::Json<Value> {
-    axum::Json(json!([]))
+async fn list_issues(State(fake): State<FakeGithub>) -> axum::Json<Value> {
+    axum::Json(json!(fake.issues.lock().unwrap().clone()))
 }
 
 async fn list_labels() -> axum::Json<Value> {
@@ -521,7 +522,7 @@ async fn mirror_events_create_zero_duplicates() {
 
 #[tokio::test]
 async fn flip_preview_flip_and_rollback() {
-    let (app, _fake) = harness().await;
+    let (app, fake) = harness().await;
     // Start Forgejo-primary with a GitHub mirror attached.
     let project = store::upsert_project_for_repo(
         &app.db,
@@ -586,6 +587,14 @@ async fn flip_preview_flip_and_rollback() {
     .await
     .unwrap();
     assert_eq!(project_issue_count(&app, project.id).await, 1, "cross-provider sighting duplicated");
+
+    // Seed the fake's GitHub list so the flip-spawned reconcile sees the
+    // issue on the remote (an empty snapshot would read as vanished).
+    fake.issues.lock().unwrap().push(json!({
+        "number": 31, "title": "Flippable", "body": "", "state": "open",
+        "labels": [], "assignees": [], "user": { "id": 77, "login": "octocat" },
+        "created_at": "2026-12-01T00:00:00Z", "updated_at": "2026-12-01T00:00:00Z"
+    }));
 
     let resp = client
         .post(format!("{base}/api/projects/{}/flip", project.id))
@@ -708,4 +717,222 @@ async fn mixed_fleet_and_approval_ask_on_github_card() {
         .await
         .unwrap();
     assert!(resp.status().is_success(), "approve: {}", resp.status());
+}
+
+#[tokio::test]
+async fn flip_swap_survives_canonical_number_collision() {
+    let (app, fake) = harness().await;
+    // Forgejo-primary project, GitHub mirror. Card A: canonical forgejo#6,
+    // secondary github#7. Card B: canonical forgejo#7. A one-phase swap
+    // would move A onto (repo, 7) while B still holds it — the two-phase
+    // swap must land cleanly (BB-366 review HIGH).
+    let project = store::upsert_project_for_repo(
+        &app.db,
+        "COLL",
+        "coll",
+        GH_REPO,
+        GitProvider::Forgejo,
+        Some(1),
+    )
+    .await
+    .unwrap();
+    store::upsert_github_installation(&app.db, 99, 42, "acme", "Organization", Some(1))
+        .await
+        .unwrap();
+    store::upsert_repo(&app.db, GitProvider::Forgejo, GH_REPO, true)
+        .await
+        .unwrap();
+    store::upsert_remote(&app.db, project.id, GitProvider::Github, GH_REPO, RemoteRole::Mirror, None)
+        .await
+        .unwrap();
+    fake.issues.lock().unwrap().push(json!({
+        "number": 7, "title": "Alpha", "body": "", "state": "open",
+        "labels": [], "assignees": [], "user": { "id": 77, "login": "octocat" },
+        "created_at": "2026-12-01T00:00:00Z", "updated_at": "2026-12-01T00:00:00Z"
+    }));
+
+    sync::apply_issue(
+        &app.state,
+        GitProvider::Forgejo,
+        GH_REPO,
+        &remote_issue(6, "Alpha", "", "open", false, false, None, "2026-12-01T00:00:00Z"),
+        SyncSource::ForgejoWebhook,
+    )
+    .await
+    .unwrap();
+    sync::apply_issue(
+        &app.state,
+        GitProvider::Github,
+        GH_REPO,
+        &remote_issue(7, "Alpha", "", "open", false, false, None, "2026-12-01T00:00:00Z"),
+        SyncSource::GithubWebhook,
+    )
+    .await
+    .unwrap();
+    sync::apply_issue(
+        &app.state,
+        GitProvider::Forgejo,
+        GH_REPO,
+        &remote_issue(7, "Beta", "", "open", false, false, None, "2026-12-01T00:00:00Z"),
+        SyncSource::ForgejoWebhook,
+    )
+    .await
+    .unwrap();
+    assert_eq!(project_issue_count(&app, project.id).await, 2);
+
+    let base = format!("http://{}", app.addr);
+    let resp = reqwest::Client::new()
+        .post(format!("{base}/api/projects/{}/flip", project.id))
+        .header("authorization", format!("Bearer {}", app.token))
+        .json(&json!({ "to_provider": "github" }))
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success(), "flip across collision: {}", resp.status());
+
+    let a = store::find_issue_by_forgejo(&app.db, GitProvider::Github, GH_REPO, 7)
+        .await
+        .unwrap()
+        .expect("card A canonical on github#7 after swap");
+    assert_eq!(a.title, "Alpha");
+    assert_eq!(a.secondary_ref.as_ref().unwrap().number, 6);
+    assert_eq!(a.secondary_ref.as_ref().unwrap().provider, GitProvider::Forgejo);
+    // B had no GitHub ref at flip time: it stays Forgejo-canonical
+    // (current_only) until a GitHub sighting promotes it lazily. The
+    // provider-scoped unique lets (forgejo,R,7) and (github,R,7) coexist.
+    let b = store::find_issue_by_forgejo(&app.db, GitProvider::Forgejo, GH_REPO, 7)
+        .await
+        .unwrap()
+        .expect("card B still canonical forgejo#7 after swap");
+    assert_eq!(b.title, "Beta");
+    assert_eq!(b.provider, GitProvider::Forgejo);
+    assert!(b.secondary_ref.is_none());
+}
+
+#[tokio::test]
+async fn post_flip_primary_sighting_promotes_and_writeback_follows() {
+    let (app, fake) = harness().await;
+    // Forgejo-only card flips with NO GitHub counterpart (current_only);
+    // the first post-flip GitHub sighting must promote it so comment
+    // writeback lands on GitHub, not the demoted Forgejo mirror.
+    let project = store::upsert_project_for_repo(
+        &app.db,
+        "PROMO",
+        "promo",
+        GH_REPO,
+        GitProvider::Forgejo,
+        Some(1),
+    )
+    .await
+    .unwrap();
+    store::upsert_github_installation(&app.db, 99, 42, "acme", "Organization", Some(1))
+        .await
+        .unwrap();
+    store::upsert_repo(&app.db, GitProvider::Forgejo, GH_REPO, true)
+        .await
+        .unwrap();
+    store::upsert_remote(&app.db, project.id, GitProvider::Github, GH_REPO, RemoteRole::Mirror, None)
+        .await
+        .unwrap();
+
+    sync::apply_issue(
+        &app.state,
+        GitProvider::Forgejo,
+        GH_REPO,
+        &remote_issue(30, "OnlyForge", "", "open", false, false, None, "2026-12-01T00:00:00Z"),
+        SyncSource::ForgejoWebhook,
+    )
+    .await
+    .unwrap();
+
+    let base = format!("http://{}", app.addr);
+    let resp = reqwest::Client::new()
+        .post(format!("{base}/api/projects/{}/flip", project.id))
+        .header("authorization", format!("Bearer {}", app.token))
+        .json(&json!({ "to_provider": "github" }))
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success(), "flip: {}", resp.status());
+
+    // First GitHub sighting after the flip (new number on the new host).
+    sync::apply_issue(
+        &app.state,
+        GitProvider::Github,
+        GH_REPO,
+        &remote_issue(99, "OnlyForge", "", "open", false, false, None, "2026-12-02T00:00:00Z"),
+        SyncSource::GithubWebhook,
+    )
+    .await
+    .unwrap();
+    let card = store::get_issue_by_key(&app.db, "PROMO-1").await.unwrap();
+    assert_eq!(card.provider, GitProvider::Github, "sighting promotes canonical provider");
+    assert_eq!(card.forgejo_ref.as_ref().unwrap().number, 99);
+    assert_eq!(card.secondary_ref.as_ref().unwrap().number, 30);
+    assert_eq!(project_issue_count(&app, project.id).await, 1);
+
+    // Breadboard comment now writes to GitHub (the new primary).
+    let resp = reqwest::Client::new()
+        .post(format!("{base}/api/issues/{}/comments", card.key))
+        .header("authorization", format!("Bearer {}", app.token))
+        .json(&json!({ "body": "post-flip comment" }))
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success(), "comment post: {}", resp.status());
+    for _ in 0..50 {
+        if !fake.comments.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(fake.comments.lock().unwrap().len(), 1, "comment written to new primary (GitHub)");
+}
+
+#[tokio::test]
+async fn ambiguous_title_dedupe_refuses_to_merge() {
+    let (app, _fake) = harness().await;
+    let project = pilot_project(&app).await;
+    // Two distinct Forgejo-primary cards share a title and empty body;
+    // a GitHub mirror sighting with that title must NOT merge into either
+    // (BB-366 review HIGH) — ambiguity refuses.
+    for n in [1i64, 2] {
+        store::import_issue(
+            &app.db,
+            &project,
+            GitProvider::Forgejo,
+            GH_REPO,
+            n,
+            "Dup",
+            "",
+            Status::Backlog,
+            false,
+            &[],
+            None,
+            None,
+            "2026-12-01T00:00:00Z",
+            "2026-12-01T00:00:00Z",
+            SyncSource::ForgejoWebhook,
+        )
+        .await
+        .unwrap();
+    }
+    sync::apply_issue(
+        &app.state,
+        GitProvider::Github,
+        GH_REPO,
+        &remote_issue(3, "Dup", "", "open", false, false, None, "2026-12-01T00:00:00Z"),
+        SyncSource::GithubWebhook,
+    )
+    .await
+    .unwrap();
+    // Ambiguous title: no merge into either Dup card. The sighting is a
+    // primary-host issue unknown locally, so it imports as its own card.
+    assert_eq!(project_issue_count(&app, project.id).await, 3, "ambiguous sighting merged into a Dup card");
+    let with_secondary: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM issues WHERE alt_repo IS NOT NULL")
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+    assert_eq!(with_secondary, 0, "ambiguous title must not attach a secondary ref");
 }

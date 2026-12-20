@@ -582,8 +582,15 @@ pub async fn apply_issue(
     }
     if existing.is_none() {
         if let Some(project) = &project_opt {
-            if let Some(candidate) =
-                store::find_issue_by_title(&state.db, project.id, fg.title.trim(), provider).await?
+            if let Some(candidate) = store::find_issue_by_title(
+                &state.db,
+                project.id,
+                fg.title.trim(),
+                provider,
+                fg.is_pr(),
+                &norm_body(&fg.body),
+            )
+            .await?
             {
                 let other = match provider {
                     GitProvider::Forgejo => GitProvider::Github,
@@ -725,6 +732,23 @@ pub async fn apply_issue(
         });
         return Ok(());
     }
+
+    // Post-flip completion (BB-366 review): a primary sighting of a card
+    // still canonical on the old provider promotes it, so field diffs and
+    // later writeback target the new primary instead of the mirror.
+    let before = if before.provider != provider {
+        match store::promote_card_to_provider(&state.db, before.id, provider, repo, fg.number, source)
+            .await
+        {
+            Ok(promoted) => promoted,
+            Err(e) => {
+                tracing::warn!(key = %before.key, error = %e, "promoting card to primary provider failed; continuing with existing refs");
+                before
+            }
+        }
+    } else {
+        before
+    };
 
     let fg_newer = match (parse_ts(&fg_updated_at), Some(before.updated_at)) {
         (Some(fg_t), Some(bb_t)) => fg_t >= bb_t,
@@ -1082,9 +1106,43 @@ pub async fn delete_remote_issue(
 /// equality check in [`apply_issue`]. When the project opted into label
 /// mirroring (BB-366 §5), the secondary remote receives the same labels.
 pub async fn writeback(state: &AppState, before: &Issue, after: &Issue) {
-    writeback_canonical(state, before, after).await;
+    // Post-flip completion on the write path too (BB-366 review): a card
+    // not yet seen on the new primary since the flip would otherwise keep
+    // writing to the old (now mirror) provider.
+    let promoted = promote_if_primary(state, after).await;
+    writeback_canonical(state, before, &promoted).await;
     if !same_set(&after.labels, &before.labels) {
-        mirror_labels(state, after).await;
+        mirror_labels(state, &promoted).await;
+    }
+}
+
+/// If the issue's project primary provider differs from the card's
+/// canonical provider and the card already carries a ref on the primary,
+/// swap canonical/secondary so writes follow the flip. Returns the
+/// (possibly refreshed) issue.
+async fn promote_if_primary(state: &AppState, issue: &Issue) -> Issue {
+    let Ok(project) = store::get_project(&state.db, issue.project_id).await else {
+        return issue.clone();
+    };
+    let primary = project
+        .primary_remote()
+        .map(|r| r.provider)
+        .unwrap_or(project.provider);
+    if primary == issue.provider {
+        return issue.clone();
+    }
+    let Some(r) = issue.ref_for(primary) else {
+        return issue.clone();
+    };
+    let (repo, number) = (r.repo.clone(), r.number);
+    match store::promote_card_to_provider(&state.db, issue.id, primary, &repo, number, SyncSource::Breadboard)
+        .await
+    {
+        Ok(promoted) => promoted,
+        Err(e) => {
+            tracing::warn!(key = %issue.key, error = %e, "promoting card for writeback failed; writing to existing canonical");
+            issue.clone()
+        }
     }
 }
 
@@ -1482,7 +1540,11 @@ pub async fn move_project(state: &AppState, key: &str, new_project: &Project) ->
 
 /// Push a breadboard-authored comment to the remote host, recording the
 /// returned id so the webhook echo is deduped. Best-effort: logs on failure.
-pub async fn writeback_comment(state: &AppState, issue: &Issue, comment_id: i64, body: &str) {
+pub async fn writeback_comment(state: &AppState, issue_in: &Issue, comment_id: i64, body: &str) {
+    // Follow the flip (BB-366 review): promote first so the comment lands
+    // on the primary host, not the demoted mirror.
+    let promoted = promote_if_primary(state, issue_in).await;
+    let issue = &promoted;
     let Some(fref) = &issue.forgejo_ref else {
         return;
     };

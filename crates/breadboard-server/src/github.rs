@@ -465,9 +465,8 @@ impl GitHubApp {
                 let (merged, head_sha) = if issue.pull_request.is_some() {
                     // PR detail carries merged + head SHA (BB-366 §4); the
                     // issues list alone has neither for open PRs.
-                    self.pull_detail(installation_id, owner, repo, issue.number)
+                    self.pr_detail_or_stub(installation_id, owner, repo, issue.number, issue.pull_request.as_ref().is_some_and(|pr| pr.merged_at.is_some()))
                         .await
-                        .unwrap_or((false, None))
                 } else {
                     (false, None)
                 };
@@ -505,9 +504,8 @@ impl GitHubApp {
                 let (merged, head_sha) = if issue.pull_request.is_some() {
                     // PR detail carries merged + head SHA (BB-366 §4); the
                     // issues list alone has neither for open PRs.
-                    self.pull_detail(installation_id, owner, repo, issue.number)
+                    self.pr_detail_or_stub(installation_id, owner, repo, issue.number, issue.pull_request.as_ref().is_some_and(|pr| pr.merged_at.is_some()))
                         .await
-                        .unwrap_or((false, None))
                 } else {
                     (false, None)
                 };
@@ -518,6 +516,26 @@ impl GitHubApp {
             }
         }
         Ok((out, false))
+    }
+
+    /// Pull detail with list-stub fallback: a failed detail fetch keeps the
+    /// list payload's `merged_at` verdict (never silently unmerged) and
+    /// only loses the head SHA (BB-366 review).
+    async fn pr_detail_or_stub(
+        &self,
+        installation_id: i64,
+        owner: &str,
+        repo: &str,
+        number: i64,
+        stub_merged: bool,
+    ) -> (bool, Option<String>) {
+        match self.pull_detail(installation_id, owner, repo, number).await {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!(%owner, %repo, number, error = %e, "pull detail fetch failed; falling back to list stub");
+                (stub_merged, None)
+            }
+        }
     }
 
     /// `(merged, head_sha)` for one PR (BB-366 §4): the issues list carries
@@ -597,9 +615,8 @@ impl GitHubApp {
             let n = batch.len();
             for issue in batch {
                 let (merged, head_sha) = if issue.pull_request.is_some() {
-                    self.pull_detail(installation_id, owner, repo, issue.number)
+                    self.pr_detail_or_stub(installation_id, owner, repo, issue.number, issue.pull_request.as_ref().is_some_and(|pr| pr.merged_at.is_some()))
                         .await
-                        .unwrap_or((false, None))
                 } else {
                     (false, None)
                 };
@@ -687,9 +704,8 @@ impl GitHubApp {
             ))
             .await?;
         let (merged, head_sha) = if issue.pull_request.is_some() {
-            self.pull_detail(installation_id, owner, repo, number)
+            self.pr_detail_or_stub(installation_id, owner, repo, number, issue.pull_request.as_ref().is_some_and(|pr| pr.merged_at.is_some()))
                 .await
-                .unwrap_or((false, None))
         } else {
             (false, None)
         };
