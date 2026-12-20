@@ -6,6 +6,8 @@ name: check
 # replaces the manual branch clone; steps run at the repo root
 # instead of src/.
 on:
+  pull_request:
+    branches: ['main']
   push:
     branches: ['feature/**', 'fix/**', 'main']
   workflow_dispatch:
