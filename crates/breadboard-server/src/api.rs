@@ -161,12 +161,27 @@ pub async fn flip_preview(
     let to = body.to_provider;
     let from = project.provider;
     let mut warnings: Vec<String> = Vec::new();
-    let target_remote = project.remote_for(to).cloned();
+    // Candidate selection mirrors flip_project_primary exactly: the
+    // earliest-attached ENABLED remote for the target provider (not
+    // repo-ordered, never a disabled row).
+    let target_remote = project
+        .remotes
+        .iter()
+        .filter(|r| r.provider == to && r.enabled)
+        .min_by_key(|r| r.id)
+        .cloned();
     if target_remote.is_none() {
-        warnings.push(format!(
-            "no {} remote attached to this project; attach one as mirror before flipping",
-            to.label()
-        ));
+        if project.remote_for(to).is_some() {
+            warnings.push(format!(
+                "only disabled {} remote(s) attached; enable one before flipping",
+                to.label()
+            ));
+        } else {
+            warnings.push(format!(
+                "no {} remote attached to this project; attach one as mirror before flipping",
+                to.label()
+            ));
+        }
     }
     let filter = crate::dto::IssueFilter {
         project: Some(project.key.clone()),
@@ -185,19 +200,27 @@ pub async fn flip_preview(
         let mut entry_warnings: Vec<String> = Vec::new();
         for provider in breadboard_core::GitProvider::ALL {
             if let Some(r) = issue.ref_for(provider) {
-                match project.remote_for(provider) {
-                    Some(remote) if remote.repo != r.repo => entry_warnings.push(format!(
-                        "stale {} ref {} does not match attached remote {}",
-                        provider.label(),
-                        r.repo,
-                        remote.repo
-                    )),
-                    None => entry_warnings.push(format!(
+                // Stale = ref repo matches NO attached remote on that
+                // provider (several same-provider remotes are legitimate).
+                let attached: Vec<&str> = project
+                    .remotes
+                    .iter()
+                    .filter(|remote| remote.provider == provider)
+                    .map(|remote| remote.repo.as_str())
+                    .collect();
+                if attached.is_empty() {
+                    entry_warnings.push(format!(
                         "{} ref {} has no attached remote on this project",
                         provider.label(),
                         r.repo
-                    )),
-                    _ => {}
+                    ));
+                } else if !attached.iter().any(|repo| *repo == r.repo) {
+                    entry_warnings.push(format!(
+                        "stale {} ref {} does not match attached remotes {}",
+                        provider.label(),
+                        r.repo,
+                        attached.join(", ")
+                    ));
                 }
             }
         }
@@ -247,6 +270,7 @@ pub async fn flip_preview(
         project_key: project.key.clone(),
         from_provider: from,
         to_provider: to,
+        target_repo: target_remote.as_ref().map(|r| r.repo.clone()),
         ready,
         entries,
         warnings,

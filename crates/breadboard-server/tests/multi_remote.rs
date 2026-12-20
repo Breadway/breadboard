@@ -1279,3 +1279,85 @@ async fn detach_promotes_first_enabled_mirror_not_disabled() {
     assert!(after2.remotes.iter().all(|r| r.role != RemoteRole::Primary));
     assert_eq!(after2.forgejo_repo, None);
 }
+
+#[tokio::test]
+async fn flip_preview_candidate_matches_flip_target() {
+    let (app, _fake) = harness().await;
+    // Two GitHub mirrors: acme/zzz attached FIRST (lowest id), acme/aaa
+    // second (repo-ordered first). Preview must name acme/zzz — the exact
+    // remote flip promotes (BB-366 round-5 LOW).
+    let project = store::upsert_project_for_repo(
+        &app.db,
+        "PREV",
+        "prev",
+        "acme/prev",
+        GitProvider::Forgejo,
+        Some(1),
+    )
+    .await
+    .unwrap();
+    store::upsert_github_installation(&app.db, 99, 42, "acme", "Organization", Some(1))
+        .await
+        .unwrap();
+    store::upsert_remote(&app.db, project.id, GitProvider::Github, "acme/zzz", RemoteRole::Mirror, None)
+        .await
+        .unwrap();
+    store::upsert_remote(&app.db, project.id, GitProvider::Github, "acme/aaa", RemoteRole::Mirror, None)
+        .await
+        .unwrap();
+
+    let base = format!("http://{}", app.addr);
+    let client = reqwest::Client::new();
+    let auth = format!("Bearer {}", app.token);
+    let resp = client
+        .post(format!("{base}/api/projects/{}/flip-preview", project.id))
+        .header("authorization", &auth)
+        .json(&json!({ "to_provider": "github" }))
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success(), "preview: {}", resp.status());
+    let preview: Value = resp.json().await.unwrap();
+    assert_eq!(preview["ready"], true);
+    assert_eq!(preview["target_repo"], "acme/zzz", "preview candidate must be earliest-attached enabled");
+
+    let resp = client
+        .post(format!("{base}/api/projects/{}/flip", project.id))
+        .header("authorization", &auth)
+        .json(&json!({ "to_provider": "github" }))
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success(), "flip: {}", resp.status());
+    let flipped = store::get_project(&app.db, project.id).await.unwrap();
+    assert_eq!(flipped.forgejo_repo.as_deref(), Some("acme/zzz"), "flip promoted preview candidate");
+    assert_eq!(flipped.primary_remote().unwrap().repo, "acme/zzz");
+
+    // Disabled-only candidate: preview not ready, flip refuses.
+    let p2 = store::upsert_project_for_repo(
+        &app.db,
+        "PREV2",
+        "prev2",
+        "acme/prev2",
+        GitProvider::Forgejo,
+        Some(1),
+    )
+    .await
+    .unwrap();
+    let dis = store::upsert_remote(&app.db, p2.id, GitProvider::Github, "acme/dis", RemoteRole::Mirror, None)
+        .await
+        .unwrap();
+    store::update_remote(&app.db, p2.id, dis.id, None, None, Some(false))
+        .await
+        .unwrap();
+    let resp = client
+        .post(format!("{base}/api/projects/{}/flip-preview", p2.id))
+        .header("authorization", &auth)
+        .json(&json!({ "to_provider": "github" }))
+        .send()
+        .await
+        .unwrap();
+    let preview2: Value = resp.json().await.unwrap();
+    assert_eq!(preview2["ready"], false, "disabled-only candidate is not flippable");
+    assert!(preview2["target_repo"].is_null());
+}

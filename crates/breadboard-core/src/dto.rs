@@ -217,6 +217,10 @@ pub struct FlipPreview {
     pub project_key: String,
     pub from_provider: crate::GitProvider,
     pub to_provider: crate::GitProvider,
+    /// Repo of the remote flip would promote (earliest attached enabled
+    /// remote for the target provider), when one exists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_repo: Option<String>,
     pub ready: bool,
     pub entries: Vec<FlipPreviewEntry>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
