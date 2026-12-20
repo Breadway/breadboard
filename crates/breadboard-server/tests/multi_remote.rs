@@ -936,3 +936,108 @@ async fn ambiguous_title_dedupe_refuses_to_merge() {
             .unwrap();
     assert_eq!(with_secondary, 0, "ambiguous title must not attach a secondary ref");
 }
+
+/// Populated-DB regression for the 0047 issues rebuild (BB-366 review
+/// round 2): migrating a 0046 database that already has issues + child
+/// rows must preserve every child row and leave FKs valid. Fresh-DB
+/// suites cannot see the rename-swap cascade this guards.
+#[tokio::test]
+async fn migration_0047_preserves_populated_children() {
+    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+    use std::str::FromStr;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../migrations");
+    let staged = tmp.path().join("m0046");
+    std::fs::create_dir(&staged).unwrap();
+    for entry in std::fs::read_dir(&src_dir).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name().to_string_lossy().to_string();
+        let version: i64 = name.split('_').next().and_then(|v| v.parse().ok()).unwrap_or(0);
+        if version <= 46 && name.ends_with(".sql") {
+            std::fs::copy(entry.path(), staged.join(&name)).unwrap();
+        }
+    }
+    let db_path = tmp.path().join("populated.db");
+    let url = format!("sqlite://{}?mode=rwc", db_path.display());
+    let pool = SqlitePoolOptions::new()
+        .connect_with(
+            SqliteConnectOptions::from_str(&url)
+                .unwrap()
+                .foreign_keys(true)
+                .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal),
+        )
+        .await
+        .unwrap();
+
+    sqlx::migrate::Migrator::new(staged).await.unwrap().run(&pool).await.unwrap();
+    sqlx::query("INSERT INTO users (forgejo_id, login, display_name) VALUES (1, 't', 'T')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO projects (key, name, forgejo_repo, provider, owner_id) \
+         VALUES ('TST', 't', 'acme/r', 'forgejo', 1)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO issues (key, project_id, title, forgejo_repo, forgejo_number, provider, created_at, updated_at) \
+         VALUES ('TST-1', 1, 'x', 'acme/r', 7, 'forgejo', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO comments (issue_id, body, created_at, updated_at) \
+         VALUES (1, 'hi', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO issue_labels VALUES (1, 'bug')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO sync_log (issue_id, field, source, at) VALUES (1, 'created', 'breadboard', '2026-01-01T00:00:00Z')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Migrate the populated DB through 0047 via the real sqlx path.
+    sqlx::migrate!("../../migrations").run(&pool).await.unwrap();
+
+    let counts: (i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM issues), (SELECT COUNT(*) FROM comments), \
+                (SELECT COUNT(*) FROM issue_labels), (SELECT COUNT(*) FROM sync_log)",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(counts, (1, 1, 1, 1), "0047 must preserve every child row on a populated DB");
+    let fk_violations = sqlx::query("PRAGMA foreign_key_check")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert!(fk_violations.is_empty(), "foreign_key_check must be clean after 0047");
+    // Provider-scoped uniqueness: same slug+number coexists across hosts.
+    sqlx::query(
+        "INSERT INTO issues (key, project_id, title, forgejo_repo, forgejo_number, provider, created_at, updated_at) \
+         VALUES ('TST-2', 1, 'y', 'acme/r', 7, 'github', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("DELETE FROM issues WHERE key = 'TST-1'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let comments_left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM comments")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(comments_left, 0, "cascade still works after 0047");
+}

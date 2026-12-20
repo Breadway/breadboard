@@ -698,6 +698,15 @@ pub async fn flip_project_primary(
             project_id
         )));
     };
+    // Same-provider repoint (e.g. detach promotes the remaining mirror on
+    // the same host): remote roles move, but canonical refs do not swap
+    // and no audit rows are written (from == to would mislabel them).
+    let current_primary: Option<String> =
+        sqlx::query_scalar("SELECT provider FROM projects WHERE id = ?1")
+            .bind(project_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let do_swap = current_primary.as_deref() != Some(to_provider.as_str());
     sqlx::query(
         "UPDATE project_remotes SET role = 'mirror', updated_at = ?2 WHERE project_id = ?1 AND role = 'primary'",
     )
@@ -751,7 +760,8 @@ pub async fn flip_project_primary(
     }
     let mut finals: Vec<FlipFinal> = Vec::with_capacity(all.len());
     for row in &all {
-        let swapped = row.alt_provider.as_deref() == Some(to_provider.as_str())
+        let swapped = do_swap
+            && row.alt_provider.as_deref() == Some(to_provider.as_str())
             && row.alt_repo.is_some()
             && row.alt_number.is_some();
         if swapped {
@@ -968,8 +978,10 @@ pub async fn upsert_project_for_repo(
                 .execute(db)
                 .await?;
         }
-        // Keep the remotes table in step with the legacy columns (BB-366).
-        let _ = ensure_primary_remote(db, p.id, provider, repo).await;
+        // Keep the remotes table in step with the legacy columns (BB-366):
+        // the mapped repo becomes the primary remote (demoting any prior
+        // primary to mirror) so cols and remotes never desync.
+        let _ = upsert_remote(db, p.id, provider, repo, RemoteRole::Primary, None).await;
         if p.owner_id.is_none() {
             sqlx::query("UPDATE projects SET owner_id = ?2 WHERE id = ?1")
                 .bind(p.id)
@@ -1130,7 +1142,10 @@ pub async fn update_project(
         let project = get_project(db, id).await?;
         match &project.forgejo_repo {
             Some(repo) => {
-                ensure_primary_remote(db, id, project.provider, repo).await?;
+                // Legacy repo switch: the newly mapped repo becomes the
+                // primary remote (prior primary demotes to mirror), so
+                // projects.provider/forgejo_repo and remotes agree.
+                upsert_remote(db, id, project.provider, repo, RemoteRole::Primary, None).await?;
             }
             None => {
                 sqlx::query(
@@ -3119,7 +3134,7 @@ pub async fn find_issue_by_title(
     let type_str = if is_pr { "pr" } else { "issue" };
     let q1 = format!(
         "SELECT {ISSUE_COLS} FROM issues WHERE project_id = ?1 AND title = ?2 AND type = ?3 \
-         AND (body = ?4 OR (trim(body) = '' AND trim(?4) = '')) \
+         AND (trim(replace(body, char(13), ''), char(10) || ' ') = trim(?4, char(10) || ' ')) \
          AND {incoming_null} AND {other_not_null} ORDER BY updated_at DESC, id DESC LIMIT 2"
     );
     let rows: Vec<IssueRow> = sqlx::query_as(&q1)
@@ -3137,7 +3152,7 @@ pub async fn find_issue_by_title(
     }
     let q2 = format!(
         "SELECT {ISSUE_COLS} FROM issues WHERE project_id = ?1 AND title = ?2 AND type = ?3 \
-         AND (body = ?4 OR (trim(body) = '' AND trim(?4) = '')) \
+         AND (trim(replace(body, char(13), ''), char(10) || ' ') = trim(?4, char(10) || ' ')) \
          AND {incoming_null} AND forgejo_repo IS NULL AND alt_repo IS NULL ORDER BY created_at DESC, id DESC LIMIT 2"
     );
     let rows: Vec<IssueRow> = sqlx::query_as(&q2)
@@ -3841,6 +3856,42 @@ pub async fn has_webhook_delivery(
     .fetch_one(db)
     .await?;
     Ok(seen > 0)
+}
+
+/// Atomically claim a webhook delivery for idempotency (§3): inserts the
+/// delivery row and returns `true` to exactly one concurrent caller.
+/// Handlers claim first, apply, and release the claim on failure
+/// ([`delete_webhook_delivery`]) so redelivery can retry.
+pub async fn claim_webhook_delivery(
+    db: &SqlitePool,
+    provider: GitProvider,
+    delivery_id: &str,
+) -> AppResult<bool> {
+    let inserted = sqlx::query(
+        "INSERT OR IGNORE INTO webhook_deliveries (provider, delivery_id, received_at) VALUES (?1, ?2, ?3)",
+    )
+    .bind(provider.as_str())
+    .bind(delivery_id)
+    .bind(now_rfc3339())
+    .execute(db)
+    .await?
+    .rows_affected();
+    Ok(inserted > 0)
+}
+
+/// Release a delivery claim after a failed apply (see
+/// [`claim_webhook_delivery`]).
+pub async fn delete_webhook_delivery(
+    db: &SqlitePool,
+    provider: GitProvider,
+    delivery_id: &str,
+) -> AppResult<()> {
+    sqlx::query("DELETE FROM webhook_deliveries WHERE provider = ?1 AND delivery_id = ?2")
+        .bind(provider.as_str())
+        .bind(delivery_id)
+        .execute(db)
+        .await?;
+    Ok(())
 }
 
 /// Record a webhook delivery for idempotency (§3). Returns `true` when the

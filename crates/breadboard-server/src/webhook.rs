@@ -158,16 +158,17 @@ pub async fn handle_forgejo(
         .or_else(|| headers.get("x-gitea-delivery"))
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
+    let mut forgejo_claimed = false;
     if let Some(delivery) = &forgejo_delivery {
-        match store::has_webhook_delivery(&state.db, GitProvider::Forgejo, delivery).await {
-            Ok(true) => {
+        match store::claim_webhook_delivery(&state.db, GitProvider::Forgejo, delivery).await {
+            Ok(true) => forgejo_claimed = true,
+            Ok(false) => {
                 tracing::debug!(delivery, "duplicate forgejo delivery; skipping");
                 return StatusCode::OK;
             }
             Err(e) => {
-                tracing::warn!(error = %e, "checking forgejo delivery failed; applying anyway")
+                tracing::warn!(error = %e, "claiming forgejo delivery failed; applying anyway")
             }
-            Ok(false) => {}
         }
     }
 
@@ -205,9 +206,9 @@ pub async fn handle_forgejo(
         }
     };
 
-    if result.is_ok() {
+    if forgejo_claimed && result.is_err() {
         if let Some(delivery) = &forgejo_delivery {
-            let _ = store::record_webhook_delivery(&state.db, GitProvider::Forgejo, delivery).await;
+            let _ = store::delete_webhook_delivery(&state.db, GitProvider::Forgejo, delivery).await;
         }
     }
     finish(event, result)
@@ -216,6 +217,19 @@ pub async fn handle_forgejo(
 /// Record a push head SHA for mirror-lag health (BB-366 §10). Zero-SHA
 /// branch deletions carry no head and are ignored.
 async fn apply_push(state: &AppState, provider: GitProvider, p: &PushPayload) -> anyhow::Result<()> {
+    // Mirror-lag head is the tracked base branch's head only (BB-366 §10);
+    // feature-branch pushes say nothing about mirror freshness.
+    if let Some(refname) = p.ref_.as_deref() {
+        let base = store::get_remote(&state.db, provider, &p.repository.full_name)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|r| r.base_branch)
+            .unwrap_or_else(|| "main".to_string());
+        if refname != format!("refs/heads/{base}") {
+            return Ok(());
+        }
+    }
     if let Some(sha) = p
         .after
         .as_deref()
@@ -231,6 +245,8 @@ async fn apply_push(state: &AppState, provider: GitProvider, p: &PushPayload) ->
 struct PushPayload {
     #[serde(default)]
     after: Option<String>,
+    #[serde(default, rename = "ref")]
+    ref_: Option<String>,
     repository: Repository,
 }
 
@@ -261,16 +277,17 @@ pub async fn handle_github(
         .get("x-github-delivery")
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
+    let mut github_claimed = false;
     if let Some(delivery) = &github_delivery {
-        match store::has_webhook_delivery(&state.db, GitProvider::Github, delivery).await {
-            Ok(true) => {
+        match store::claim_webhook_delivery(&state.db, GitProvider::Github, delivery).await {
+            Ok(true) => github_claimed = true,
+            Ok(false) => {
                 tracing::debug!(delivery, "duplicate github delivery; skipping");
                 return StatusCode::OK;
             }
             Err(e) => {
-                tracing::warn!(error = %e, "checking github delivery failed; applying anyway")
+                tracing::warn!(error = %e, "claiming github delivery failed; applying anyway")
             }
-            Ok(false) => {}
         }
     }
 
@@ -327,9 +344,9 @@ pub async fn handle_github(
         }
     };
 
-    if result.is_ok() {
+    if github_claimed && result.is_err() {
         if let Some(delivery) = &github_delivery {
-            let _ = store::record_webhook_delivery(&state.db, GitProvider::Github, delivery).await;
+            let _ = store::delete_webhook_delivery(&state.db, GitProvider::Github, delivery).await;
         }
     }
     finish(event, result)

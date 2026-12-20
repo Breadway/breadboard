@@ -146,13 +146,15 @@ ALTER TABLE issues_new RENAME TO issues;
 PRAGMA writable_schema = ON;
 UPDATE sqlite_master
 SET sql = replace(sql, '"issues_old"', '"issues"')
-WHERE sql LIKE '%issues_old%';
+WHERE type = 'table' AND name != 'issues_old' AND sql LIKE '%issues_old%';
 PRAGMA writable_schema = OFF;
-DROP TABLE issues_old;
--- The writable_schema repair above does not refresh this connection's
--- in-memory schema (child FKs still point at the dropped issues_old
--- there); bumping schema_version forces a reload on next prepare.
+-- The writable_schema repair does not refresh this connection's in-memory
+-- schema (child FKs still point at the dropped issues_old there, and the
+-- DROP's implicit DELETE would cascade through them on a populated DB).
+-- Bumping schema_version forces a reload on next prepare, so the DROP
+-- below sees the repaired FKs and deletes nothing else.
 PRAGMA schema_version = 987654321;
+DROP TABLE issues_old;
 
 CREATE UNIQUE INDEX idx_issues_alt_ref ON issues(alt_provider, alt_repo, alt_number);
 CREATE INDEX idx_issues_project ON issues(project_id);
