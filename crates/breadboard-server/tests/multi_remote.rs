@@ -1164,3 +1164,118 @@ async fn legacy_upsert_preserves_base_branch() {
         .unwrap();
     assert_eq!(remote.base_branch.as_deref(), Some("develop"));
 }
+
+#[tokio::test]
+async fn create_project_remote_conflict_leaves_no_orphan() {
+    let (app, _fake) = harness().await;
+    // A owns the GitHub remote for acme/rocket as a mirror.
+    let a = store::upsert_project_for_repo(
+        &app.db,
+        "AAA",
+        "a",
+        "acme/other",
+        GitProvider::Forgejo,
+        Some(1),
+    )
+    .await
+    .unwrap();
+    store::upsert_remote(&app.db, a.id, GitProvider::Github, GH_REPO, RemoteRole::Mirror, None)
+        .await
+        .unwrap();
+
+    // Creating CCC claiming the same GitHub repo must fail BEFORE insert:
+    // no orphan project row with legacy columns but zero remotes.
+    let err = store::create_project(
+        &app.db,
+        &breadboard_core::dto::NewProject {
+            key: "CCC".into(),
+            name: "c".into(),
+            forgejo_repo: Some(GH_REPO.into()),
+            provider: GitProvider::Github,
+            visibility: None,
+        },
+        Some(1),
+    )
+    .await;
+    assert!(err.is_err(), "cross-project remote claim must be refused: {err:?}");
+    assert!(
+        store::get_project_by_key(&app.db, "CCC").await.is_err(),
+        "no orphan CCC project row may remain"
+    );
+}
+
+#[tokio::test]
+async fn detach_promotes_first_enabled_mirror_not_disabled() {
+    let (app, _fake) = harness().await;
+    // GitHub primary + Forgejo mirrors: acme/bee DISABLED (attached first),
+    // acme/cee enabled. Detach must promote acme/cee, never the disabled
+    // row, and must not error into a zero-primary state.
+    let project = store::upsert_project_for_repo(
+        &app.db,
+        "DET2",
+        "det2",
+        GH_REPO,
+        GitProvider::Github,
+        Some(1),
+    )
+    .await
+    .unwrap();
+    let bee = store::upsert_remote(&app.db, project.id, GitProvider::Forgejo, "acme/bee", RemoteRole::Mirror, None)
+        .await
+        .unwrap();
+    store::upsert_remote(&app.db, project.id, GitProvider::Forgejo, "acme/cee", RemoteRole::Mirror, None)
+        .await
+        .unwrap();
+    store::update_remote(&app.db, project.id, bee.id, None, None, Some(false))
+        .await
+        .unwrap();
+
+    store::update_project(
+        &app.db,
+        project.id,
+        &breadboard_core::dto::ProjectPatch {
+            forgejo_repo: Some(None),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let after = store::get_project(&app.db, project.id).await.unwrap();
+    let primaries: Vec<_> = after.remotes.iter().filter(|r| r.role == RemoteRole::Primary).collect();
+    assert_eq!(primaries.len(), 1, "exactly one primary after detach: {:?}", after.remotes);
+    assert_eq!(primaries[0].repo, "acme/cee", "first ENABLED mirror promoted, disabled skipped");
+    assert_eq!(after.forgejo_repo.as_deref(), Some("acme/cee"));
+
+    // All mirrors disabled: detach still succeeds with zero primaries
+    // (native project), instead of erroring mid-mutation.
+    let p2 = store::upsert_project_for_repo(
+        &app.db,
+        "DET3",
+        "det3",
+        "acme/det3",
+        GitProvider::Forgejo,
+        Some(1),
+    )
+    .await
+    .unwrap();
+    let m = store::upsert_remote(&app.db, p2.id, GitProvider::Github, "acme/det3gh", RemoteRole::Mirror, None)
+        .await
+        .unwrap();
+    store::update_remote(&app.db, p2.id, m.id, None, None, Some(false))
+        .await
+        .unwrap();
+    store::update_project(
+        &app.db,
+        p2.id,
+        &breadboard_core::dto::ProjectPatch {
+            forgejo_repo: Some(None),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let after2 = store::get_project(&app.db, p2.id).await.unwrap();
+    assert!(after2.remotes.iter().all(|r| r.role != RemoteRole::Primary));
+    assert_eq!(after2.forgejo_repo, None);
+}

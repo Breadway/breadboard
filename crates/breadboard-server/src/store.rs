@@ -1080,6 +1080,12 @@ pub async fn create_project(
         None => (None, None),
     };
     let provider = prefix.unwrap_or(new.provider);
+    // Validate remote ownership BEFORE the insert so a conflict cannot
+    // leave an orphan project row with legacy columns but zero remotes
+    // (BB-366 round-4 finding; project_id -1 matches no owner).
+    if let Some(repo) = &repo {
+        validate_remote_owner(db, -1, provider, repo).await?;
+    }
     let row: ProjectRow = sqlx::query_as(&format!(
         "INSERT INTO projects (key, name, forgejo_repo, provider, owner_id, visibility) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6) RETURNING {PROJECT_COLS}"
@@ -1112,6 +1118,30 @@ pub async fn update_project(
 ) -> AppResult<Project> {
     if patch.is_empty() {
         return get_project(db, id).await;
+    }
+    // Validate any repo-mapping change BEFORE the field writes below, so
+    // a combined patch (name + repo switch) cannot partially apply when
+    // the remote-upsert later conflicts (BB-366 round-4 finding).
+    if patch.forgejo_repo.is_some() || patch.provider.is_some() {
+        let current = get_project(db, id).await?;
+        let (target_repo, effective) = match &patch.forgejo_repo {
+            Some(Some(raw)) => {
+                let (prefix, bare) = crate::git::parse_repo_ref(raw)
+                    .map_err(|e| AppError::bad_request(e.to_string()))?;
+                (
+                    Some(bare),
+                    prefix.or(patch.provider).unwrap_or(current.provider),
+                )
+            }
+            Some(None) => (None, current.provider),
+            None => (
+                current.forgejo_repo.clone(),
+                patch.provider.unwrap_or(current.provider),
+            ),
+        };
+        if let Some(repo) = &target_repo {
+            validate_remote_owner(db, id, effective, repo).await?;
+        }
     }
     if let Some(name) = &patch.name {
         if name.trim().is_empty() {
@@ -1226,10 +1256,17 @@ pub async fn update_project(
                 .bind(id)
                 .execute(db)
                 .await?;
-                // Keep legacy columns + remotes in step: a remaining mirror
-                // becomes the primary so the project stays syncable.
-                if let Some(next) = list_project_remotes(db, id).await?.into_iter().next() {
-                    flip_project_primary(db, id, next.provider).await?;
+                // Keep legacy columns + remotes in step: the first ENABLED
+                // remaining remote (by row) becomes primary so the project
+                // stays syncable. Disabled rows are never promoted; with
+                // none enabled the project simply has no primary (native).
+                let next = list_project_remotes(db, id)
+                    .await?
+                    .into_iter()
+                    .filter(|r| r.enabled)
+                    .min_by_key(|r| r.id);
+                if let Some(next) = next {
+                    flip_to_remote(db, id, next.id, next.provider).await?;
                 }
             }
         }
