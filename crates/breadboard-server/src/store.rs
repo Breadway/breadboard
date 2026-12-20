@@ -617,7 +617,8 @@ pub async fn upsert_remote(
          VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?6)
          ON CONFLICT(provider, repo) DO UPDATE SET
              project_id = excluded.project_id, role = excluded.role,
-             base_branch = excluded.base_branch, enabled = 1, updated_at = excluded.updated_at",
+             base_branch = COALESCE(excluded.base_branch, project_remotes.base_branch),
+             enabled = 1, updated_at = excluded.updated_at",
     )
     .bind(project_id)
     .bind(provider.as_str())
@@ -648,6 +649,27 @@ pub async fn upsert_remote(
         .ok_or(AppError::Db(sqlx::Error::RowNotFound))
 }
 
+/// Refuse when `(provider, repo)` already belongs to another project.
+/// Legacy repo-mapping writes validate with this BEFORE touching the
+/// legacy columns, so a conflict can never leave columns/remotes desynced.
+pub async fn validate_remote_owner(
+    db: &SqlitePool,
+    project_id: i64,
+    provider: GitProvider,
+    repo: &str,
+) -> AppResult<()> {
+    if let Some(existing) = get_remote(db, provider, repo).await? {
+        if existing.project_id != project_id {
+            return Err(AppError::Conflict(format!(
+                "{repo} is already a {} remote of project {}",
+                provider.label(),
+                existing.project_id
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Ensure a primary remote row exists for `(project, provider, repo)`,
 /// creating it as primary when the project has no primary yet, mirror
 /// otherwise. Used by every legacy repo-mapping write path so the remotes
@@ -675,28 +697,53 @@ pub async fn ensure_primary_remote(
 /// legacy primary columns, and swap canonical/secondary refs on cards
 /// that already carry a target-provider ref. Card keys never change;
 /// each swapped card gets a `canonical_provider` audit row. Returns the
-/// updated project and how many cards were swapped.
+/// updated project and how many cards were swapped. When several remotes
+/// exist for the target provider, the earliest attached one is promoted.
 pub async fn flip_project_primary(
     db: &SqlitePool,
     project_id: i64,
     to_provider: GitProvider,
 ) -> AppResult<(Project, i64)> {
+    let target_id: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM project_remotes WHERE project_id = ?1 AND provider = ?2 AND enabled = 1 ORDER BY id LIMIT 1",
+    )
+    .bind(project_id)
+    .bind(to_provider.as_str())
+    .fetch_optional(db)
+    .await?;
+    let Some(remote_id) = target_id else {
+        return Err(AppError::Conflict(format!(
+            "project has no enabled {} remote to flip to; attach one first (POST /api/projects/{}/remotes)",
+            to_provider.label(),
+            project_id
+        )));
+    };
+    flip_to_remote(db, project_id, remote_id, to_provider).await
+}
+
+/// Promote one specific remote row to primary (see
+/// [`flip_project_primary`]). Exactly that row becomes primary — never
+/// every remote of the provider, so same-provider multi-mirror projects
+/// keep the one-primary invariant.
+pub async fn flip_to_remote(
+    db: &SqlitePool,
+    project_id: i64,
+    remote_id: i64,
+    to_provider: GitProvider,
+) -> AppResult<(Project, i64)> {
     let ts = now_rfc3339();
     let mut tx = crate::db::begin_write(db).await?;
     let target: Option<(i64, String)> = sqlx::query_as(
-        "SELECT id, role FROM project_remotes WHERE project_id = ?1 AND provider = ?2 AND enabled = 1 LIMIT 1",
+        "SELECT id, role FROM project_remotes WHERE id = ?1 AND project_id = ?2 AND provider = ?3 AND enabled = 1 LIMIT 1",
     )
+    .bind(remote_id)
     .bind(project_id)
     .bind(to_provider.as_str())
     .fetch_optional(&mut *tx)
     .await?;
     let Some((_id, _role)) = target else {
         tx.rollback().await.ok();
-        return Err(AppError::Conflict(format!(
-            "project has no enabled {} remote to flip to; attach one first (POST /api/projects/{}/remotes)",
-            to_provider.label(),
-            project_id
-        )));
+        return Err(AppError::NotFound);
     };
     // Same-provider repoint (e.g. detach promotes the remaining mirror on
     // the same host): remote roles move, but canonical refs do not swap
@@ -715,11 +762,10 @@ pub async fn flip_project_primary(
     .execute(&mut *tx)
     .await?;
     sqlx::query(
-        "UPDATE project_remotes SET role = 'primary', updated_at = ?2 WHERE project_id = ?1 AND provider = ?3",
+        "UPDATE project_remotes SET role = 'primary', updated_at = ?2 WHERE id = ?1",
     )
-    .bind(project_id)
+    .bind(remote_id)
     .bind(&ts)
-    .bind(to_provider.as_str())
     .execute(&mut *tx)
     .await?;
 
@@ -890,7 +936,7 @@ pub async fn update_remote(
             .await?;
     }
     if role == Some(RemoteRole::Primary) {
-        let (project, _) = flip_project_primary(db, project_id, remote.provider).await?;
+        let (project, _) = flip_to_remote(db, project_id, remote_id, remote.provider).await?;
         return project
             .remotes
             .into_iter()
@@ -970,6 +1016,9 @@ pub async fn upsert_project_for_repo(
     let provider = prefix.unwrap_or(provider);
     let repo = repo.as_str();
     if let Ok(p) = get_project_by_key(db, key).await {
+        // Validate remote ownership BEFORE the legacy column writes so a
+        // conflict cannot leave columns/remotes desynced (BB-366 review).
+        validate_remote_owner(db, p.id, provider, repo).await?;
         if p.forgejo_repo.as_deref() != Some(repo) || p.provider != provider {
             sqlx::query("UPDATE projects SET forgejo_repo = ?2, provider = ?3 WHERE id = ?1")
                 .bind(p.id)
@@ -981,7 +1030,7 @@ pub async fn upsert_project_for_repo(
         // Keep the remotes table in step with the legacy columns (BB-366):
         // the mapped repo becomes the primary remote (demoting any prior
         // primary to mirror) so cols and remotes never desync.
-        let _ = upsert_remote(db, p.id, provider, repo, RemoteRole::Primary, None).await;
+        upsert_remote(db, p.id, provider, repo, RemoteRole::Primary, None).await?;
         if p.owner_id.is_none() {
             sqlx::query("UPDATE projects SET owner_id = ?2 WHERE id = ?1")
                 .bind(p.id)
@@ -1102,6 +1151,16 @@ pub async fn update_project(
         if prefix.is_some() {
             resolved_provider = prefix;
         }
+        // Validate remote ownership BEFORE the legacy column writes below
+        // (and before the later remote upsert can fail), so a conflict
+        // leaves columns and remotes unchanged (BB-366 review).
+        if let Some(bare_repo) = &bare {
+            let effective = match resolved_provider {
+                Some(p) => p,
+                None => get_project(db, id).await?.provider,
+            };
+            validate_remote_owner(db, id, effective, bare_repo).await?;
+        }
         sqlx::query("UPDATE projects SET forgejo_repo = ?2 WHERE id = ?1")
             .bind(id)
             .bind(bare.as_deref())
@@ -1115,6 +1174,19 @@ pub async fn update_project(
             })?;
     }
     if let Some(provider) = resolved_provider {
+        // Provider-only switch: validate the (new provider, current repo)
+        // remote ownership before the column write (see forgejo_repo arm).
+        if patch.forgejo_repo.is_none() {
+            if let Some(current_repo) =
+                sqlx::query_scalar::<_, Option<String>>("SELECT forgejo_repo FROM projects WHERE id = ?1")
+                    .bind(id)
+                    .fetch_optional(db)
+                    .await?
+                    .flatten()
+            {
+                validate_remote_owner(db, id, provider, &current_repo).await?;
+            }
+        }
         sqlx::query("UPDATE projects SET provider = ?2 WHERE id = ?1")
             .bind(id)
             .bind(provider.as_str())

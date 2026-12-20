@@ -1041,3 +1041,126 @@ async fn migration_0047_preserves_populated_children() {
         .unwrap();
     assert_eq!(comments_left, 0, "cascade still works after 0047");
 }
+
+#[tokio::test]
+async fn detach_with_two_same_provider_mirrors_leaves_exactly_one_primary() {
+    let (app, _fake) = harness().await;
+    // GitHub primary + TWO Forgejo mirrors (different repos, same host).
+    // Detaching the primary must promote exactly one mirror (earliest
+    // attached), never both (BB-366 round-3 finding 1).
+    let project = store::upsert_project_for_repo(
+        &app.db,
+        "DET",
+        "det",
+        GH_REPO,
+        GitProvider::Github,
+        Some(1),
+    )
+    .await
+    .unwrap();
+    store::upsert_remote(&app.db, project.id, GitProvider::Forgejo, "acme/bee", RemoteRole::Mirror, None)
+        .await
+        .unwrap();
+    store::upsert_remote(&app.db, project.id, GitProvider::Forgejo, "acme/cee", RemoteRole::Mirror, None)
+        .await
+        .unwrap();
+
+    store::update_project(
+        &app.db,
+        project.id,
+        &breadboard_core::dto::ProjectPatch {
+            forgejo_repo: Some(None),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let after = store::get_project(&app.db, project.id).await.unwrap();
+    let primaries: Vec<_> = after.remotes.iter().filter(|r| r.role == RemoteRole::Primary).collect();
+    assert_eq!(primaries.len(), 1, "exactly one primary must remain: {:?}", after.remotes);
+    assert_eq!(primaries[0].repo, "acme/bee", "earliest attached mirror wins");
+    assert_eq!(after.provider, GitProvider::Forgejo);
+    assert_eq!(after.forgejo_repo.as_deref(), Some("acme/bee"));
+}
+
+#[tokio::test]
+async fn legacy_repo_conflict_leaves_columns_and_remotes_unchanged() {
+    let (app, _fake) = harness().await;
+    // Project A owns the GitHub remote for acme/rocket (as mirror).
+    let a = store::upsert_project_for_repo(
+        &app.db,
+        "AAA",
+        "a",
+        "acme/other",
+        GitProvider::Forgejo,
+        Some(1),
+    )
+    .await
+    .unwrap();
+    store::upsert_remote(&app.db, a.id, GitProvider::Github, GH_REPO, RemoteRole::Mirror, None)
+        .await
+        .unwrap();
+
+    // Project B (native) tries to claim github:acme/rocket via the legacy
+    // upsert path — must fail BEFORE writing B's legacy columns.
+    let b = store::create_project(
+        &app.db,
+        &breadboard_core::dto::NewProject {
+            key: "BBB".into(),
+            name: "b".into(),
+            forgejo_repo: None,
+            provider: Default::default(),
+            visibility: None,
+        },
+        Some(1),
+    )
+    .await
+    .unwrap();
+    let err = store::upsert_project_for_repo(
+        &app.db,
+        "BBB",
+        "b",
+        GH_REPO,
+        GitProvider::Github,
+        Some(1),
+    )
+    .await;
+    assert!(err.is_err(), "cross-project remote claim must be refused");
+    let b_after = store::get_project(&app.db, b.id).await.unwrap();
+    assert_eq!(b_after.forgejo_repo, None, "legacy columns must be unchanged on conflict");
+    assert_eq!(b_after.provider, GitProvider::Forgejo);
+    assert!(b_after.remotes.is_empty());
+}
+
+#[tokio::test]
+async fn legacy_upsert_preserves_base_branch() {
+    let (app, _fake) = harness().await;
+    let project = pilot_project(&app).await;
+    store::upsert_remote(
+        &app.db,
+        project.id,
+        GitProvider::Github,
+        GH_REPO,
+        RemoteRole::Primary,
+        Some("develop"),
+    )
+    .await
+    .unwrap();
+    // Legacy path re-upserts with base_branch=None; existing value wins.
+    store::upsert_project_for_repo(
+        &app.db,
+        "PILOT",
+        "pilot",
+        GH_REPO,
+        GitProvider::Github,
+        Some(1),
+    )
+    .await
+    .unwrap();
+    let remote = store::get_remote(&app.db, GitProvider::Github, GH_REPO)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(remote.base_branch.as_deref(), Some("develop"));
+}
