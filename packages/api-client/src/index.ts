@@ -956,6 +956,12 @@ export interface UsageModelAllowance {
 }
 
 export interface UsageSummary extends UsageTotals {
+  api_equivalent?: {
+    usd: number;
+    unrated_tokens: number;
+    shared: boolean;
+    models: { provider: string | null; model: string; usd: number; total_tokens: number; unrated_tokens: number }[];
+  };
   subject: string;
   kind: "agent" | "issue";
   range: string;

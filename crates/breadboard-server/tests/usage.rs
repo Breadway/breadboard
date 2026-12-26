@@ -192,6 +192,111 @@ async fn insert_message_at(
 }
 
 #[tokio::test]
+async fn issue_prices_requests_at_api_rates_only_during_exclusive_work() {
+    let app = tu::spawn().await;
+    let c = reqwest::Client::new();
+    let base = format!("http://{}", app.addr);
+    let auth = format!("Bearer {}", app.token);
+    ensure_project(&c, &base, &auth).await;
+    let session = "ses_shared";
+    let mut keys = vec![];
+    for (name, mode) in [
+        ("first", "exclusive"),
+        ("second", "exclusive"),
+        ("later", "intent"),
+    ] {
+        let key = create_issue(&c, &base, &auth, name).await;
+        c.post(format!("{base}/api/issues/{key}/claim"))
+            .header("authorization", &auth)
+            .json(&json!({"agent_name":"shared baker","session_id":session,"mode":mode}))
+            .send()
+            .await
+            .unwrap()
+            .assert_status_success();
+        keys.push(key);
+    }
+    for (key, start, end) in [(&keys[0], "10", "30"), (&keys[1], "20", "40")] {
+        sqlx::query("UPDATE usage_claim_windows SET started=?, ended=? WHERE issue_id=(SELECT id FROM issues WHERE key=?)")
+            .bind(format!("2025-01-01T00:00:{start}.000Z")).bind(format!("2025-01-01T00:00:{end}.000Z")).bind(key).execute(&app.db).await.unwrap();
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("opencode.db");
+    let db = fake_opencode_db(&path).await;
+    for (sec, model, input) in [
+        (9, "before", 20),
+        (10, "gpt-6.3-astra", 1000),
+        (20, "claude-haiku-5-5", 100001),
+        (30, "unknown", 13),
+        (40, "after", 50),
+    ] {
+        insert_message_at(
+            &db,
+            &sec.to_string(),
+            session,
+            "cliproxy",
+            model,
+            1735689600000 + sec * 1000,
+            0.,
+            input,
+            100,
+            5,
+            20,
+            10,
+        )
+        .await;
+    }
+    db.close().await;
+    c.post(format!("{base}/api/usage/import"))
+        .header("authorization", &auth)
+        .json(&json!({"path":path}))
+        .send()
+        .await
+        .unwrap()
+        .assert_status_success();
+    let mut results = vec![];
+    for key in keys {
+        let data: Value = c
+            .get(format!("{base}/api/usage/issues/{key}?range=all"))
+            .header("authorization", &auth)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        results.push(data);
+    }
+    let shared = (100001. * 0.5 + 105. * 2.5 + 20. * 0.05 + 10. * 0.625) / 2e6;
+    let first = (1000. * 8. + 105. * 40. + 20. * 0.4 + 10. * 10.) / 1e6;
+    approx(
+        results[0]["api_equivalent"]["usd"].as_f64().unwrap(),
+        first + shared,
+    );
+    approx(
+        results[1]["api_equivalent"]["usd"].as_f64().unwrap(),
+        shared,
+    );
+    assert_eq!(results[1]["api_equivalent"]["unrated_tokens"], 148);
+    assert_eq!(results[0]["api_equivalent"]["shared"], true);
+    assert_eq!(
+        results[0]["api_equivalent"]["models"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        results[1]["sessions"][0]["models"],
+        json!(["cliproxy/claude-haiku-5-5", "unknown"])
+    );
+    assert_eq!(
+        results[0]["total_tokens"].as_i64().unwrap() + results[1]["total_tokens"].as_i64().unwrap(),
+        1135 + 100136 + 148
+    );
+    assert_eq!(results[2]["session_count"], 0);
+}
+
+#[tokio::test]
 async fn imports_per_agent_and_per_issue_and_warns_over_threshold() {
     let app = tu::spawn().await;
     let c = reqwest::Client::new();
@@ -1558,6 +1663,14 @@ async fn allowance_range_extends_past_thirty_days() {
     let dir = tempfile::tempdir().unwrap();
     let source_path = dir.path().join("opencode.db");
     let source = fake_opencode_db(&source_path).await;
+    // These requests were made during a long-lived claim.
+    sqlx::query(
+        "UPDATE usage_claim_windows SET started='2000-01-01T00:00:00.000Z' WHERE session_id=?",
+    )
+    .bind(session)
+    .execute(&app.db)
+    .await
+    .unwrap();
     for (id, days_ago, tokens) in [
         ("m_old", 45_i64, 1_000_000_i64),
         ("m_month", 10, 2_000_000),

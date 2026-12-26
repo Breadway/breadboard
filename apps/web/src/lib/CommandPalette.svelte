@@ -113,9 +113,9 @@
     return [
       v("Board", "board"),
       v("Reviews", "reviews"),
-      v("Approvals", "approvals"),
-      v("Chat", "chat"),
+      ...(store.isOwner ? [v("Approvals", "approvals")] : []),
       v("Agents", "agents"),
+      v("Chat", "chat"),
       v("Inbox", "inbox"),
       v("Settings", "settings"),
       { kind: "view", label: store.me && store.isFiltered("assignees", store.me.id) ? "Show everyone's issues" : "Show only issues assigned to me", go: () => store.toggleMine() },

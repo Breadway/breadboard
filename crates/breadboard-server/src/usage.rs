@@ -36,6 +36,9 @@ use crate::config::{BillingMode, ProviderBillingConfig, TokenRates, UsageConfig}
 use crate::error::{AppError, AppResult};
 use crate::{access, auth, store, AppState};
 
+mod issue;
+use issue::issue_summary;
+
 // ---------------------------------------------------------------------------
 // API types
 // ---------------------------------------------------------------------------
@@ -176,6 +179,8 @@ pub struct ModelAllowance {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct UsageSummary {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_equivalent: Option<issue::ApiEquivalent>,
     /// Agent name or issue key, depending on `kind`.
     pub subject: String,
     /// `agent`, `issue` or `all`.
@@ -526,13 +531,40 @@ async fn apply_changed_batch(
     let mut tx = crate::db::begin_write(db).await?;
     let mut inserted = 0_i64;
     for session in batch {
+        sqlx::query("DELETE FROM usage_requests WHERE session_id = ?1")
+            .bind(&session.session_id)
+            .execute(&mut *tx)
+            .await?;
         sqlx::query("DELETE FROM usage_sessions WHERE session_id = ?1 AND source = 'opencode'")
             .bind(&session.session_id)
             .execute(&mut *tx)
             .await?;
         if let Some(rows) = by_session.get(&session.session_id) {
+            let mut buckets = HashSet::new();
             for row in rows {
                 let tokens = row.totals();
+                if let Some(at) = row.at_ms {
+                    sqlx::query(
+                        "INSERT INTO usage_requests
+                        (session_id,agent_name,provider,model,day,at_ms,input_tokens,output_tokens,
+                         reasoning_tokens,cache_read_tokens,cache_write_tokens,cost)
+                        VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                    )
+                    .bind(&row.session_id)
+                    .bind(&row.agent_name)
+                    .bind(&row.provider)
+                    .bind(&row.model)
+                    .bind(&row.day)
+                    .bind(at)
+                    .bind(tokens.input)
+                    .bind(tokens.output)
+                    .bind(tokens.reasoning)
+                    .bind(tokens.cache_read)
+                    .bind(tokens.cache_write)
+                    .bind(row.cost)
+                    .execute(&mut *tx)
+                    .await?;
+                }
                 sqlx::query(
                     "INSERT INTO usage_sessions
                         (session_id, agent_name, provider, model, day, input_tokens,
@@ -542,12 +574,12 @@ async fn apply_changed_batch(
                      ON CONFLICT(session_id, model, day, source) DO UPDATE SET
                         agent_name = excluded.agent_name,
                         provider = excluded.provider,
-                        input_tokens = excluded.input_tokens,
-                        output_tokens = excluded.output_tokens,
-                        reasoning_tokens = excluded.reasoning_tokens,
-                        cache_read_tokens = excluded.cache_read_tokens,
-                        cache_write_tokens = excluded.cache_write_tokens,
-                        cost = excluded.cost,
+                        input_tokens = input_tokens + excluded.input_tokens,
+                        output_tokens = output_tokens + excluded.output_tokens,
+                        reasoning_tokens = reasoning_tokens + excluded.reasoning_tokens,
+                        cache_read_tokens = cache_read_tokens + excluded.cache_read_tokens,
+                        cache_write_tokens = cache_write_tokens + excluded.cache_write_tokens,
+                        cost = cost + excluded.cost,
                         imported_at = excluded.imported_at",
                 )
                 .bind(&row.session_id)
@@ -564,8 +596,9 @@ async fn apply_changed_batch(
                 .bind(imported_at)
                 .execute(&mut *tx)
                 .await?;
-                inserted += 1;
+                buckets.insert((&row.model, &row.day));
             }
+            inserted += buckets.len() as i64;
         }
         sqlx::query(
             "INSERT INTO usage_import_watermarks
@@ -688,7 +721,10 @@ async fn read_source_watermarks(source: &sqlx::SqlitePool) -> AppResult<SourceWa
                 )
             })
             .unwrap_or_else(|| "s:0".to_string());
-        out.insert(session_id, format!("m:{max_ts}:{count}|{session_sig}"));
+        out.insert(
+            session_id,
+            format!("requests:m:{max_ts}:{count}|{session_sig}"),
+        );
     }
     Ok(SourceWatermarks {
         can_skip,
@@ -698,6 +734,7 @@ async fn read_source_watermarks(source: &sqlx::SqlitePool) -> AppResult<SourceWa
 
 #[derive(Debug, Clone, FromRow)]
 struct UsageRow {
+    at_ms: Option<i64>,
     session_id: String,
     agent_name: Option<String>,
     provider: Option<String>,
@@ -744,7 +781,7 @@ impl UsageRow {
     }
 }
 
-/// Aggregate assistant messages per session, model and 30-minute UTC bucket.
+/// Keep request timestamps for issue attribution alongside 30-minute buckets.
 /// The fallback covers sessions whose messages have already been pruned but
 /// whose aggregate row in `session_v2` still holds the totals.
 ///
@@ -766,21 +803,18 @@ async fn read_usage_rows(
             NULLIF(json_extract(data, '$.model.providerID'), '') AS provider,
             json_extract(data, '$.model.id') AS model,
             {created} AS day,
-            CAST(COALESCE(SUM(json_extract(data, '$.tokens.input')), 0) AS INTEGER) AS input_tokens,
-            CAST(COALESCE(SUM(json_extract(data, '$.tokens.output')), 0) AS INTEGER) AS output_tokens,
-            CAST(COALESCE(SUM(json_extract(data, '$.tokens.reasoning')), 0) AS INTEGER) AS reasoning_tokens,
-            CAST(COALESCE(SUM(json_extract(data, '$.tokens.cache.read')), 0) AS INTEGER) AS cache_read_tokens,
-            CAST(COALESCE(SUM(json_extract(data, '$.tokens.cache.write')), 0) AS INTEGER) AS cache_write_tokens,
-            CAST(COALESCE(SUM(json_extract(data, '$.cost')), 0.0) AS REAL) AS cost
+            time_created AS at_ms,
+            CAST(COALESCE(json_extract(data, '$.tokens.input'), 0) AS INTEGER) AS input_tokens,
+            CAST(COALESCE(json_extract(data, '$.tokens.output'), 0) AS INTEGER) AS output_tokens,
+            CAST(COALESCE(json_extract(data, '$.tokens.reasoning'), 0) AS INTEGER) AS reasoning_tokens,
+            CAST(COALESCE(json_extract(data, '$.tokens.cache.read'), 0) AS INTEGER) AS cache_read_tokens,
+            CAST(COALESCE(json_extract(data, '$.tokens.cache.write'), 0) AS INTEGER) AS cache_write_tokens,
+            CAST(COALESCE(json_extract(data, '$.cost'), 0.0) AS REAL) AS cost
         FROM session_message
         WHERE "type" = 'assistant'
           AND json_extract(data, '$.tokens') IS NOT NULL
           AND json_extract(data, '$.tokens') != 'null'
           AND session_id IN (SELECT value FROM json_each(?1))
-        GROUP BY session_id,
-                 json_extract(data, '$.model.providerID'),
-                 json_extract(data, '$.model.id'),
-                 {created}
         "#
     ))
     .bind(&ids_json)
@@ -801,6 +835,7 @@ async fn read_usage_rows(
             NULLIF(json_extract(model, '$.providerID'), '') AS provider,
             COALESCE(json_extract(model, '$.id'), model, 'unknown') AS model,
             {updated} AS day,
+            NULL AS at_ms,
             tokens_input AS input_tokens,
             tokens_output AS output_tokens,
             tokens_reasoning AS reasoning_tokens,
@@ -842,7 +877,18 @@ fn bucket_sql(column: &str) -> String {
 
 /// Session id to breadboard agent name. Roster rows win over stale claims.
 async fn session_agent_map(db: &sqlx::SqlitePool) -> AppResult<HashMap<String, String>> {
-    let mut map = HashMap::new();
+    // A short claim can start and finish between imports. Preserve its session
+    // mapping even after roster cleanup, but prefer a live identity below.
+    let mut map: HashMap<String, String> = sqlx::query_as::<_, (String, String)>(
+        "SELECT s.session_id, lower(s.agent_name) FROM issue_sessions s
+         WHERE EXISTS (SELECT 1 FROM usage_claim_windows w
+                       WHERE w.session_id=s.session_id AND w.issue_id=s.issue_id)
+         ORDER BY s.last_seen, s.issue_id",
+    )
+    .fetch_all(db)
+    .await?
+    .into_iter()
+    .collect();
     let claims: Vec<(String, String)> = sqlx::query_as(
         "SELECT session_id, lower(agent_name) FROM agent_claims
           WHERE session_id IS NOT NULL AND session_id != ''
@@ -1063,7 +1109,7 @@ impl ProviderTotalsRow {
     }
 }
 
-#[derive(Debug, Clone, FromRow)]
+#[derive(Debug, Clone, Default, FromRow)]
 struct ModelRow {
     model: String,
     provider: Option<String>,
@@ -1329,13 +1375,7 @@ async fn agent_summary(
     let now = Utc::now();
     let month_from = bucket_start(now - chrono::Duration::days(30));
     let allowance_from = allowance_range_start(window.from.as_deref(), &month_from);
-    let allowance_rows = allowance_buckets(
-        db,
-        UsageScope::Agent(&name),
-        billing,
-        allowance_from.as_deref(),
-    )
-    .await?;
+    let allowance_rows = allowance_buckets(db, &name, billing, allowance_from.as_deref()).await?;
     let rollup = rollup_allowance(allowance_rows, billing, window, now, &month_from);
 
     let totals = totals_from_rows(
@@ -1356,12 +1396,13 @@ async fn agent_summary(
     );
 
     let sessions = if detailed {
-        session_rows(db, Some(&name), None, window, billing).await?
+        session_rows(db, &name, window, billing).await?
     } else {
         Vec::new()
     };
 
     Ok(UsageSummary {
+        api_equivalent: None,
         subject: name,
         kind: "agent".into(),
         range: window.label.clone(),
@@ -1377,171 +1418,6 @@ async fn agent_summary(
         over_allowance: rollup.over_allowance,
         agents: Vec::new(),
     })
-}
-
-async fn issue_summary(
-    db: &sqlx::SqlitePool,
-    key: &str,
-    window: &Window,
-    threshold: f64,
-    billing: &UsageConfig,
-) -> AppResult<UsageSummary> {
-    let exists: Option<i64> = sqlx::query_scalar("SELECT id FROM issues WHERE key = ?1")
-        .bind(key)
-        .fetch_optional(db)
-        .await?;
-    if exists.is_none() {
-        return Err(AppError::NotFound);
-    }
-
-    let totals_rows: Vec<ProviderTotalsRow> = sqlx::query_as(&format!(
-        "SELECT u.provider,
-            CAST(COALESCE(SUM(u.input_tokens), 0) AS INTEGER) AS input_tokens,
-            CAST(COALESCE(SUM(u.output_tokens), 0) AS INTEGER) AS output_tokens,
-            CAST(COALESCE(SUM(u.reasoning_tokens), 0) AS INTEGER) AS reasoning_tokens,
-            CAST(COALESCE(SUM(u.cache_read_tokens), 0) AS INTEGER) AS cache_read_tokens,
-            CAST(COALESCE(SUM(u.cache_write_tokens), 0) AS INTEGER) AS cache_write_tokens,
-            CAST(COALESCE(SUM(u.cost), 0.0) AS REAL) AS cost,
-            CAST(COALESCE(SUM({ZERO_COST_TOKENS_SQL}), 0) AS INTEGER) AS zero_cost_tokens
-         FROM usage_sessions u
-         JOIN usage_issue_links c ON c.session_id = u.session_id
-         JOIN issues i ON i.id = c.issue_id
-         WHERE i.key = ?1
-           AND (?2 IS NULL OR u.day >= ?2)
-           AND u.day < date(?3, '+1 day')
-         GROUP BY u.provider"
-    ))
-    .bind(key)
-    .bind(&window.from)
-    .bind(&window.to)
-    .fetch_all(db)
-    .await?;
-
-    let session_count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(DISTINCT u.session_id)
-           FROM usage_sessions u
-           JOIN usage_issue_links c ON c.session_id = u.session_id
-           JOIN issues i ON i.id = c.issue_id
-          WHERE i.key = ?1
-            AND (?2 IS NULL OR u.day >= ?2)
-            AND u.day < date(?3, '+1 day')",
-    )
-    .bind(key)
-    .bind(&window.from)
-    .bind(&window.to)
-    .fetch_one(db)
-    .await?;
-
-    let model_rows: Vec<ModelRow> = sqlx::query_as(&format!(
-        "SELECT u.model, u.provider,
-                CAST(COALESCE(SUM(u.input_tokens), 0) AS INTEGER) AS input_tokens,
-                CAST(COALESCE(SUM(u.output_tokens), 0) AS INTEGER) AS output_tokens,
-                CAST(COALESCE(SUM(u.reasoning_tokens), 0) AS INTEGER) AS reasoning_tokens,
-                CAST(COALESCE(SUM(u.cache_read_tokens), 0) AS INTEGER) AS cache_read_tokens,
-                CAST(COALESCE(SUM(u.cache_write_tokens), 0) AS INTEGER) AS cache_write_tokens,
-                CAST(COALESCE(SUM(u.cost), 0.0) AS REAL) AS cost,
-                CAST(COALESCE(SUM({ZERO_COST_TOKENS_SQL}), 0) AS INTEGER) AS zero_cost_tokens
-         FROM usage_sessions u
-         JOIN usage_issue_links c ON c.session_id = u.session_id
-         JOIN issues i ON i.id = c.issue_id
-         WHERE i.key = ?1
-           AND (?2 IS NULL OR u.day >= ?2)
-           AND u.day < date(?3, '+1 day')
-         GROUP BY u.model, u.provider"
-    ))
-    .bind(key)
-    .bind(&window.from)
-    .bind(&window.to)
-    .fetch_all(db)
-    .await?;
-
-    let agent_rows: Vec<AgentRow> = sqlx::query_as(&format!(
-        "{RESOLVED_CTE}
-         SELECT r.agent_name AS agent_name, u.provider,
-                CAST(COALESCE(SUM(u.input_tokens), 0) AS INTEGER) AS input_tokens,
-                CAST(COALESCE(SUM(u.output_tokens), 0) AS INTEGER) AS output_tokens,
-                CAST(COALESCE(SUM(u.reasoning_tokens), 0) AS INTEGER) AS reasoning_tokens,
-                CAST(COALESCE(SUM(u.cache_read_tokens), 0) AS INTEGER) AS cache_read_tokens,
-                CAST(COALESCE(SUM(u.cache_write_tokens), 0) AS INTEGER) AS cache_write_tokens,
-                CAST(COALESCE(SUM(u.cost), 0.0) AS REAL) AS cost,
-                CAST(COALESCE(SUM({ZERO_COST_TOKENS_SQL}), 0) AS INTEGER) AS zero_cost_tokens
-         FROM resolved_usage r
-         JOIN usage_sessions u ON u.session_id = r.session_id
-                              AND u.agent_name IS r.stored_agent_name
-         JOIN usage_issue_links c ON c.session_id = u.session_id
-         JOIN issues i ON i.id = c.issue_id
-         WHERE i.key = ?1
-           AND (?2 IS NULL OR u.day >= ?2)
-           AND u.day < date(?3, '+1 day')
-         GROUP BY r.agent_name, u.provider"
-    ))
-    .bind(key)
-    .bind(&window.from)
-    .bind(&window.to)
-    .fetch_all(db)
-    .await?;
-
-    let now = Utc::now();
-    let month_from = bucket_start(now - chrono::Duration::days(30));
-    let allowance_from = allowance_range_start(window.from.as_deref(), &month_from);
-    let allowance_rows = allowance_buckets(
-        db,
-        UsageScope::Issue(key),
-        billing,
-        allowance_from.as_deref(),
-    )
-    .await?;
-    let rollup = rollup_allowance(allowance_rows, billing, window, now, &month_from);
-
-    let totals = totals_from_rows(
-        &totals_rows,
-        billing,
-        session_count,
-        rollup.range_usd,
-        rollup.range_unrated,
-    );
-    let basis = share_basis(totals.cost, totals.allowance_usd);
-    let total_dollars = totals.cost + totals.allowance_usd;
-    let models = model_shares(
-        model_rows,
-        &rollup,
-        billing,
-        basis,
-        total_dollars,
-        totals.total_tokens,
-    );
-    let agents = agent_shares(
-        agent_rows,
-        &rollup,
-        billing,
-        basis,
-        total_dollars,
-        totals.total_tokens,
-    );
-    let sessions = session_rows(db, None, Some(key), window, billing).await?;
-
-    Ok(UsageSummary {
-        subject: key.to_string(),
-        kind: "issue".into(),
-        range: window.label.clone(),
-        from: window.from.clone(),
-        to: window.to.clone(),
-        over_threshold: threshold > 0.0 && totals.cost > threshold,
-        spend_warn_usd: threshold,
-        totals,
-        share_basis: basis,
-        models,
-        sessions,
-        allowances: rollup.allowances,
-        over_allowance: rollup.over_allowance,
-        agents,
-    })
-}
-
-#[derive(Debug, Clone, Copy)]
-enum UsageScope<'a> {
-    Agent(&'a str),
-    Issue(&'a str),
 }
 
 /// Fetch allowance rows from the earlier of the selected window start and the
@@ -1574,7 +1450,7 @@ fn allowance_provider_keys(billing: &UsageConfig) -> Vec<String> {
 /// computed in Rust so a config change re-interprets history with no re-import.
 async fn allowance_buckets(
     db: &sqlx::SqlitePool,
-    scope: UsageScope<'_>,
+    name: &str,
     billing: &UsageConfig,
     from: Option<&str>,
 ) -> AppResult<Vec<AllowanceBucketRow>> {
@@ -1591,10 +1467,8 @@ async fn allowance_buckets(
             CAST(COALESCE(SUM(u.reasoning_tokens), 0) AS INTEGER) AS reasoning_tokens,
             CAST(COALESCE(SUM(u.cache_read_tokens), 0) AS INTEGER) AS cache_read_tokens,
             CAST(COALESCE(SUM(u.cache_write_tokens), 0) AS INTEGER) AS cache_write_tokens";
-    let (sql, subject) = match scope {
-        UsageScope::Agent(name) => (
-            format!(
-                "{RESOLVED_CTE}
+    let sql = format!(
+        "{RESOLVED_CTE}
                  SELECT r.agent_name AS agent_name, u.provider, u.model, u.day, {sums}
                    FROM resolved_usage r
                    JOIN usage_sessions u ON u.session_id = r.session_id
@@ -1603,28 +1477,9 @@ async fn allowance_buckets(
                     AND u.day >= COALESCE(?2, '')
                     AND lower(u.provider) IN ({list})
                   GROUP BY r.agent_name, u.provider, u.model, u.day"
-            ),
-            name.to_string(),
-        ),
-        UsageScope::Issue(key) => (
-            format!(
-                "{RESOLVED_CTE}
-                 SELECT r.agent_name AS agent_name, u.provider, u.model, u.day, {sums}
-                   FROM resolved_usage r
-                   JOIN usage_sessions u ON u.session_id = r.session_id
-                                        AND u.agent_name IS r.stored_agent_name
-                   JOIN usage_issue_links c ON c.session_id = u.session_id
-                   JOIN issues i ON i.id = c.issue_id
-                  WHERE i.key = ?1
-                    AND u.day >= COALESCE(?2, '')
-                    AND lower(u.provider) IN ({list})
-                  GROUP BY r.agent_name, u.provider, u.model, u.day"
-            ),
-            key.to_string(),
-        ),
-    };
+    );
     let mut query = sqlx::query_as::<_, AllowanceBucketRow>(&sql)
-        .bind(subject)
+        .bind(name)
         .bind(from);
     for provider in &providers {
         query = query.bind(provider);
@@ -1905,8 +1760,7 @@ fn bucket_in_range(bucket: &str, from: Option<&str>, to_exclusive: &str) -> bool
 
 async fn session_rows(
     db: &sqlx::SqlitePool,
-    agent: Option<&str>,
-    issue_key: Option<&str>,
+    agent: &str,
     window: &Window,
     billing: &UsageConfig,
 ) -> AppResult<Vec<SessionUsage>> {
@@ -1927,22 +1781,21 @@ async fn session_rows(
          FROM resolved_usage r
          JOIN usage_sessions u ON u.session_id = r.session_id
                               AND u.agent_name IS r.stored_agent_name
-         WHERE (?1 IS NULL OR lower(r.agent_name) = lower(?1))
-           AND (?2 IS NULL OR u.session_id IN (
-                SELECT DISTINCT l.session_id FROM usage_issue_links l
-                JOIN issues i ON i.id = l.issue_id
-                WHERE i.key = ?2))
-           AND (?3 IS NULL OR u.day >= ?3)
-           AND u.day < date(?4, '+1 day')
+         WHERE lower(r.agent_name) = lower(?1)
+           AND (?2 IS NULL OR u.day >= ?2)
+           AND u.day < date(?3, '+1 day')
          GROUP BY u.session_id, u.provider, u.model, u.day"
     ))
     .bind(agent)
-    .bind(issue_key)
     .bind(&window.from)
     .bind(&window.to)
     .fetch_all(db)
     .await?;
 
+    Ok(merge_sessions(rows, billing))
+}
+
+fn merge_sessions(rows: Vec<SessionBucketRow>, billing: &UsageConfig) -> Vec<SessionUsage> {
     let mut order: Vec<String> = Vec::new();
     let mut merged: HashMap<String, SessionAcc> = HashMap::new();
     for row in rows {
@@ -1980,7 +1833,7 @@ async fn session_rows(
             .then(a.session_id.cmp(&b.session_id))
     });
     out.truncate(50);
-    Ok(out)
+    out
 }
 
 #[derive(Debug, Default)]
