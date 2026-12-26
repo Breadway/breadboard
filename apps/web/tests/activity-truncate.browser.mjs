@@ -77,6 +77,7 @@ try {
   await page.goto(`${base}/#${fixture.key}`);
   await page.reload();
   await page.waitForSelector(".drawer .tl");
+  await page.locator(".drawer").getByRole("button", { name: /Show history/ }).click();
   await page.waitForFunction(() => document.querySelectorAll(".drawer .tl .ev").length >= 1);
 
   const entry = page.locator(".drawer .tl .ev").filter({ hasText: "updated the description" });

@@ -1,7 +1,6 @@
 <script lang="ts">
   import type { Notification } from "@breadboard/api-client";
   import { store } from "./store.svelte";
-  import StatusGlyph from "./ui/StatusGlyph.svelte";
 
   const unread = $derived(store.notifications.filter((n) => !n.read));
   const read = $derived(store.notifications.filter((n) => n.read).slice(0, 50));
@@ -9,8 +8,8 @@
   const KIND: Record<string, string> = {
     assigned: "Assigned",
     mention: "Mention",
-    cycle_started: "Cycle",
-    cycle_ended: "Cycle",
+    cycle_started: "Cycle started",
+    cycle_ended: "Cycle ended",
     review: "Review",
     digest: "Digest",
   };
@@ -32,106 +31,33 @@
 </script>
 
 {#snippet row(n: Notification)}
-  {@const issue = n.issue_id != null ? store.findIssue(n.issue_id) : undefined}
-  <button class="row" class:unread={!n.read} onclick={() => open(n)}>
-    <span class="dot"></span>
-    {#if issue}<StatusGlyph status={issue.status} />{:else}<span class="sp"></span>{/if}
-    <span class="kind">{KIND[n.kind] ?? n.kind}</span>
-    <span class="body">{n.body}</span>
-    <time datetime={n.created_at} title={new Date(n.created_at).toLocaleString()}>{ago(n.created_at)}</time>
+  <button class="item" class:unread={!n.read} onclick={() => open(n)}>
+    <span class="row">
+      {#if !n.read}<span class="dot" style="--c:var(--accent)"></span>{/if}
+      <span class="tag">{(KIND[n.kind] ?? n.kind).toLowerCase()}</span>
+      <span class="grow body">{n.body}</span>
+      <time class="faint" datetime={n.created_at} title={new Date(n.created_at).toLocaleString()}>{ago(n.created_at)}</time>
+    </span>
   </button>
 {/snippet}
 
-<div class="wrap">
-  <div class="gh">
-    Unread <span class="ct">{unread.length}</span>
-    {#if unread.length}<button class="btn ghost" onclick={() => store.markAllRead()}>Mark all read</button>{/if}
+<div class="pad narrow inbox-view">
+  <div class="row">
+    <b>Unread <span class="ct">{unread.length}</span></b>
+    <span class="grow"></span>
+    {#if unread.length}<button onclick={() => store.markAllRead()}>Mark all read</button>{/if}
   </div>
-  {#each unread as n (n.id)}{@render row(n)}{:else}<p class="none">You're all caught up.</p>{/each}
+  {#each unread as n (n.id)}{@render row(n)}{:else}<div class="empty">You're all caught up.</div>{/each}
 
   {#if read.length}
-    <div class="gh">Earlier</div>
+    <h4>Earlier</h4>
     {#each read as n (n.id)}{@render row(n)}{/each}
   {/if}
 
-  <p class="hint">Choose what notifies you in Settings.</p>
+  <p class="faint">Choose what notifies you in <button class="tiny ghost" onclick={() => (store.view = "settings")}>Settings</button></p>
 </div>
 
 <style>
-  .wrap {
-    height: 100%;
-    overflow-y: auto;
-    padding: 4px 20px 32px;
-    max-width: 900px;
-  }
-  .gh {
-    display: flex;
-    align-items: center;
-    gap: 9px;
-    padding: 18px 8px 8px;
-    font-size: 13px;
-    font-weight: 600;
-  }
-  .gh .btn {
-    margin-left: auto;
-    height: 26px;
-  }
-  .ct {
-    font: 500 11px/1 var(--font-mono);
-    color: var(--ink-3);
-  }
-  .row {
-    display: grid;
-    grid-template-columns: 6px 14px 74px minmax(0, 1fr) auto;
-    gap: 12px;
-    align-items: center;
-    width: 100%;
-    padding: 9px 10px;
-    border: 0;
-    border-radius: 8px;
-    background: none;
-    text-align: left;
-    font-size: 13px;
-    color: var(--ink-dim);
-  }
-  .row:hover {
-    background: var(--surface);
-  }
-  .row.unread {
-    color: var(--ink);
-  }
-  .dot {
-    width: 6px;
-    height: 6px;
-    border-radius: 50%;
-  }
-  .unread .dot {
-    background: var(--accent);
-  }
-  .kind {
-    font: 500 10px/1 var(--font-mono);
-    letter-spacing: 0.08em;
-    text-transform: uppercase;
-    color: var(--ink-3);
-  }
-  .body {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  time {
-    font: 400 11px/1 var(--font-mono);
-    color: var(--ink-3);
-  }
-  .none,
-  .hint {
-    margin: 0;
-    padding: 12px 10px;
-    color: var(--ink-3);
-    font-size: 13px;
-  }
-  .hint {
-    padding-top: 24px;
-    font-size: 12px;
-  }
+  .inbox-view { gap: 8px; }
+  .body { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 </style>

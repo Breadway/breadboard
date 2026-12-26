@@ -58,11 +58,12 @@ try {
 
   const goSettings = async () => {
     await page.getByRole("button", { name: "Settings" }).click();
-    await page.locator("tbody tr", { hasText: fixture.cycleName }).waitFor();
+    await page.locator(".stabs button", { hasText: "Cycles" }).click();
+    await page.locator(".cycle-row", { hasText: fixture.cycleName }).waitFor();
   };
-  const row = () => page.locator("tbody tr", { hasText: fixture.cycleName });
-  const selector = () => row().locator("select[multiple]");
-  const selected = async () => selector().locator("option:checked").allTextContents();
+  const row = () => page.locator(".cycle-row", { hasText: fixture.cycleName });
+  const toggle = (project) => row().locator(".toggles button", { hasText: new RegExp(`^${project.key}$`) });
+  const selected = async () => row().locator(".toggles button.on").allTextContents();
   const waitPatch = () =>
     page.waitForResponse(
       (r) => r.url().includes("/api/cycles/") && r.request().method() === "PATCH",
@@ -75,14 +76,11 @@ try {
   assert.deepEqual(await persistedIds(), [fixture.alpha.id]);
 
   // 2. Additive edit keeps the existing default.
-  await Promise.all([waitPatch(), selector().selectOption([String(fixture.alpha.id), String(fixture.beta.id)])]);
+  await Promise.all([waitPatch(), toggle(fixture.beta).click()]);
   await page.waitForFunction(
     ([name, want]) => {
-      const rows = [...document.querySelectorAll("tbody tr")];
-      const target = rows.find((tr) => tr.textContent.includes(name));
-      if (!target) return false;
-      const checked = [...target.querySelectorAll("option:checked")].map((o) => o.textContent);
-      return checked.length === want;
+      const target = [...document.querySelectorAll(".cycle-row")].find((r) => r.textContent.includes(name));
+      return !!target && target.querySelectorAll(".toggles button.on").length === want;
     },
     [fixture.cycleName, 2],
   );
@@ -100,14 +98,12 @@ try {
       ? route.fulfill({ status: 400, contentType: "application/json", body: '{"error":"rejected"}' })
       : route.continue(),
   );
-  await selector().selectOption([String(fixture.beta.id)]);
+  await toggle(fixture.alpha).click();
   await page.waitForResponse((r) => r.url().includes("/api/cycles") && r.request().method() === "GET");
   await page.waitForFunction(
     ([name, want]) => {
-      const rows = [...document.querySelectorAll("tbody tr")];
-      const target = rows.find((tr) => tr.textContent.includes(name));
-      if (!target) return false;
-      return target.querySelectorAll("option:checked").length === want;
+      const target = [...document.querySelectorAll(".cycle-row")].find((r) => r.textContent.includes(name));
+      return !!target && target.querySelectorAll(".toggles button.on").length === want;
     },
     [fixture.cycleName, 2],
   );
@@ -116,15 +112,15 @@ try {
 
   // 5. Defaults can be cleared.
   await page.unrouteAll();
-  await Promise.all([waitPatch(), selector().selectOption([])]);
+  await Promise.all([waitPatch(), toggle(fixture.alpha).click()]);
+  await page.waitForFunction(() => !document.querySelector(".toggles button:disabled"));
+  await Promise.all([waitPatch(), toggle(fixture.beta).click()]);
   await page.waitForFunction(
-    ([name]) => {
-      const rows = [...document.querySelectorAll("tbody tr")];
-      const target = rows.find((tr) => tr.textContent.includes(name));
-      if (!target) return false;
-      return target.querySelectorAll("option:checked").length === 0;
+    ([name, want]) => {
+      const target = [...document.querySelectorAll(".cycle-row")].find((r) => r.textContent.includes(name));
+      return !!target && target.querySelectorAll(".toggles button.on").length === want;
     },
-    [fixture.cycleName],
+    [fixture.cycleName, 0],
   );
   assert.deepEqual(await selected(), [], "defaults can be cleared");
   assert.deepEqual(await persistedIds(), []);

@@ -108,7 +108,7 @@
   });
 </script>
 
-<div class="wrap" bind:this={root}>
+<span class="menuw" bind:this={root}>
   <button class={triggerClass} {title} aria-haspopup="menu" aria-expanded={open} onclick={toggle}>
     {@render trigger()}
   </button>
@@ -143,92 +143,13 @@
       {/each}
     </div>
   {/if}
-</div>
+</span>
 
 <style>
-  .wrap {
-    position: relative;
-    min-width: 0;
-  }
-  .wrap > button {
-    max-width: 100%;
-  }
-  .menu {
-    position: absolute;
-    top: calc(100% + 4px);
-    z-index: 35;
-    min-width: 190px;
-    max-width: 320px;
-    max-height: 320px;
-    overflow-y: auto;
-    padding: 5px;
-    border-radius: 10px;
-    background: var(--raise);
-    border: 1px solid var(--line-2);
-    box-shadow: var(--shadow-pop);
-    outline: none;
-  }
-  .menu.left {
-    left: 0;
-  }
-  .menu.right {
-    right: 0;
-  }
-  .mf {
-    width: 100%;
-    margin-bottom: 4px;
-    padding: 6px 8px;
-    border-radius: 6px;
-    border: 1px solid var(--line);
-    background: var(--bg);
-    font-size: 12.5px;
-    outline: none;
-  }
-  .mi {
-    display: flex;
-    align-items: center;
-    gap: 9px;
-    width: 100%;
-    padding: 7px 9px;
-    border: 0;
-    border-radius: 6px;
-    background: none;
-    font-size: 13px;
-    text-align: left;
-    outline: none;
-  }
-  .mi.cur {
-    background: color-mix(in srgb, var(--ink) 7%, transparent);
-  }
-  .mi.danger {
-    color: var(--danger);
-  }
-  .ml {
-    flex: 1;
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .dot {
-    width: 9px;
-    height: 9px;
-    border-radius: 3px;
-    flex: none;
-  }
-  .gt {
-    font: 500 10px/1 var(--font-mono);
-    color: var(--accent);
-    min-width: 14px;
-  }
-  .check {
-    color: var(--accent);
-    font-size: 12px;
-  }
-  .none {
-    margin: 0;
-    padding: 8px 9px;
-    font-size: 12px;
-    color: var(--ink-3);
-  }
+  .dot { width: 9px; height: 9px; border-radius: 3px; flex: none; }
+  .ml { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .gt { font: 500 10px/1 var(--mono); color: var(--accent); min-width: 14px; }
+  .check { color: var(--accent); }
+  .mi.cur { background: var(--hover); }
+  .none { margin: 0; padding: 8px 9px; font-size: 12px; color: var(--faint); }
 </style>

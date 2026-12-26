@@ -6,6 +6,7 @@
   import Card from "./Card.svelte";
   import CycleStrip from "./CycleStrip.svelte";
   import StatusGlyph from "./ui/StatusGlyph.svelte";
+  import Icon from "./ui/Icon.svelte";
 
   const DONE_LIMIT = 20;
 
@@ -42,6 +43,10 @@
   }
 
   const selected = $derived(columns[col]?.[row]);
+
+  function jump(status: Status) {
+    document.getElementById(`lane-${status}`)?.scrollIntoView({ behavior: "smooth", block: "nearest", inline: "start" });
+  }
 
   function drop(e: DragEvent, status: Status) {
     e.preventDefault();
@@ -103,13 +108,17 @@
   });
 </script>
 
-<div class="wrap">
+<div class="boardwrap">
   {#if stripCycle}<CycleStrip cycle={stripCycle} />{/if}
+  <div class="jump" aria-label="Jump to stage">
+    {#each STATUSES as s (s)}<button class="tiny" onclick={() => jump(s)}>{statusName(s)}</button>{/each}
+  </div>
 
   <div class="board" bind:this={board}>
     {#each STATUSES as status, ci (status)}
       {@const issues = columns[ci]}
       <section
+        id="lane-{status}"
         style="--c:var(--status-{status})"
         class="lane"
         role="list"
@@ -125,7 +134,7 @@
           <span class="ct">{all[ci].length}</span>
           {#if points[ci]}<span class="ct" style="opacity:.7">{points[ci]} pts</span>{/if}
           <span class="grow"></span>
-          <button class="add" title="New issue in {statusName(status)}" aria-label="New issue in {statusName(status)}" onclick={() => store.openPalette(status)}>+</button>
+          <button class="ghost add" title="New issue in {statusName(status)}" aria-label="New issue in {statusName(status)}" onclick={() => store.openPalette(status)}><Icon name="plus" /></button>
         </div>
         <div class="cards">
           {#each issues as issue, ri (issue.id)}
@@ -133,10 +142,10 @@
               <Card {issue} keyboardSelected={kbActive && ci === col && ri === row} />
             </div>
           {:else}
-            <p class="empty">{dragOver === status ? "Drop to move here" : "Nothing here"}</p>
+            <div class="empty">{dragOver === status ? "Drop to move here" : "Nothing here"}</div>
           {/each}
           {#if status === "done" && all[ci].length > DONE_LIMIT}
-            <button class="more" onclick={() => (allDone = !allDone)}>
+            <button class="tiny more" onclick={() => (allDone = !allDone)}>
               {allDone ? "Show fewer" : `Show ${all[ci].length - DONE_LIMIT} more`}
             </button>
           {/if}
@@ -145,115 +154,3 @@
     {/each}
   </div>
 </div>
-
-<style>
-  .wrap {
-    height: 100%;
-    display: flex;
-    flex-direction: column;
-    min-height: 0;
-  }
-  .board {
-    flex: 1;
-    min-height: 0;
-    display: grid;
-    grid-template-columns: repeat(5, minmax(220px, 1fr));
-    gap: 12px;
-    padding: 14px 20px 0;
-    overflow-x: auto;
-  }
-  .col {
-    display: flex;
-    flex-direction: column;
-    min-width: 0;
-    min-height: 0;
-    border-radius: 12px;
-    transition: background-color 0.15s, box-shadow 0.15s;
-  }
-  .col.over {
-    background: color-mix(in srgb, var(--accent) 7%, transparent);
-    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 45%, transparent);
-  }
-  h2 {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    margin: 0;
-    padding: 6px 6px 8px;
-    font: 600 13px/1.2 var(--font-ui);
-  }
-  .ct {
-    font: 500 11px/1 var(--font-mono);
-    color: var(--ink-dim);
-    background: var(--raise);
-    border-radius: 5px;
-    padding: 3px 6px;
-    font-variant-numeric: tabular-nums;
-  }
-  .pts {
-    font: 400 11px/1 var(--font-mono);
-    color: var(--ink-3);
-  }
-  .add {
-    margin-left: auto;
-    width: 22px;
-    height: 22px;
-    border: 0;
-    border-radius: 6px;
-    background: none;
-    color: var(--ink-3);
-    display: grid;
-    place-items: center;
-    font-size: 16px;
-    line-height: 1;
-  }
-  .add:hover {
-    background: var(--raise);
-    color: var(--ink);
-  }
-  .cards {
-    flex: 1;
-    min-height: 0;
-    overflow-y: auto;
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-    /* room so the hover lift and focus rings aren't clipped by overflow */
-    padding: 3px 4px 20px;
-    margin: -3px -4px 0;
-  }
-  .empty {
-    margin: 0;
-    padding: 18px 8px;
-    text-align: center;
-    font-size: 12px;
-    color: var(--ink-3);
-    border: 1px dashed var(--line);
-    border-radius: 10px;
-  }
-  .more {
-    padding: 10px;
-    border-radius: 9px;
-    border: 1px dashed var(--line-2);
-    background: none;
-    font: 500 11px/1 var(--font-mono);
-    color: var(--ink-3);
-  }
-  .more:hover {
-    color: var(--accent);
-    border-color: var(--accent);
-  }
-
-  @media (max-width: 860px) {
-    .board {
-      display: flex;
-      gap: 10px;
-      padding: 12px 14px 0;
-      scroll-snap-type: x mandatory;
-    }
-    .col {
-      flex: 0 0 85%;
-      scroll-snap-align: start;
-    }
-  }
-</style>

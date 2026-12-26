@@ -56,13 +56,13 @@ try {
 
   // Exclude project A.
   await openFilter();
-  await page.locator(".mode button", { hasText: "Exclude" }).click();
-  await page.locator(".panel .opt", { hasText: fixture.a.key }).click();
+  await page.locator(".panel .option", { hasText: fixture.a.key }).getByRole("button", { name: /^Exclude / }).click();
   await page.waitForTimeout(200);
   assert.equal(await card(fixture.ai.title).count(), 0, "excluded project's issue leaves the board");
   assert.equal(await card(fixture.bi.title).count(), 1, "other project's issue stays");
   assert.equal(await backlogCount(), countBefore - 1, "the column count drops with the exclusion");
   assert.equal(await page.locator(".chip", { hasText: `not Filter A ${stamp}` }).count(), 1, "an exclusion chip is shown");
+  await page.locator(".panel .primary", { hasText: "Show" }).click();
 
   // Remove the exclusion chip.
   await page.locator(".chip", { hasText: `not Filter A ${stamp}` }).click();
@@ -70,14 +70,14 @@ try {
   assert.equal(await card(fixture.ai.title).count(), 1, "removing the chip restores the issue");
   assert.equal(await backlogCount(), countBefore, "the count is restored");
 
-  // Include mode still narrows, and clear all resets both sides.
+  // Including still narrows, and clear all resets both sides.
   await openFilter();
-  await page.locator(".mode button", { hasText: "Include" }).click();
-  await page.locator(".panel .opt", { hasText: fixture.b.key }).click();
+  await page.locator(".panel .option", { hasText: fixture.b.key }).getByRole("button", { name: /^Include / }).click();
   await page.waitForTimeout(200);
   assert.equal(await card(fixture.bi.title).count(), 1, "include keeps the picked project");
   assert.equal(await card(fixture.ai.title).count(), 0, "include still narrows to the pick");
-  await page.locator(".active .clear-all").click();
+  await page.locator(".panel .primary", { hasText: "Show" }).click();
+  await page.locator(".filterrow .clear-all").click();
   await page.waitForTimeout(200);
   assert.equal(await card(fixture.ai.title).count(), 1, "clear all restores A");
   assert.equal(await card(fixture.bi.title).count(), 1, "clear all restores B");

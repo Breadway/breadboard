@@ -336,8 +336,16 @@ class Store {
     return this.#matches(issue, opts.ignoreCycles ? this.#cycleFilterCtx : this.#filterCtx);
   }
 
-  #prepareFilters(ignoreCycles: boolean): MatchCtx {
-    const f = this.filters;
+  /** Issues passing every filter except the ones `relax` removes, for the
+   *  per-option counts in the filter dialog. */
+  pool(relax: (f: Filters) => void): Issue[] {
+    const f = $state.snapshot(this.filters) as Filters;
+    relax(f);
+    const ctx = this.#prepareFilters(false, f);
+    return this.issues.filter((i) => this.#matches(i, ctx));
+  }
+
+  #prepareFilters(ignoreCycles: boolean, f: Filters = this.filters): MatchCtx {
     // Only track claims when a claim facet can actually exclude an issue, so
     // heartbeat updates do not invalidate issue filtering.
     const wantsClaims =

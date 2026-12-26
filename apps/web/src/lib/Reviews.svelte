@@ -2,8 +2,8 @@
   import { onMount } from "svelte";
   import type { Issue, ReviewRequest } from "@breadboard/api-client";
   import { ago, api, errMsg, store } from "./store.svelte";
-  import StatusGlyph from "./ui/StatusGlyph.svelte";
-  import PriorityGlyph from "./ui/PriorityGlyph.svelte";
+  import Icon from "./ui/Icon.svelte";
+  import { linkedPrs } from "./prLinks";
 
   let requests = $state<ReviewRequest[]>([]);
   let loading = $state(false);
@@ -41,91 +41,44 @@
   };
 </script>
 
-<div class="reviews-wrap">
+<div class="pad narrow reviews-wrap">
   {#if error}
-    <div class="notice" role="alert">{error} <button class="btn sm" onclick={() => void load()}>Retry</button></div>
+    <div class="note row" role="alert"><span class="grow">{error}</span><button onclick={() => void load()}>Retry</button></div>
   {/if}
 
-  <section aria-labelledby="review-requests-title">
-    <div class="section-head">
-      <h2 id="review-requests-title">Open review requests <span class="pill">{open.length}</span></h2>
-      <button class="btn ghost sm" onclick={() => void load()} disabled={loading}>{loading ? "Refreshing…" : "Refresh"}</button>
+  <h4>Open review requests</h4>
+  {#each open as r (r.id)}
+    {@const direct = r.pr_url && /^https?:\/\//i.test(r.pr_url) ? r.pr_url : null}
+    <div class="item review-item">
+      <button class="review-open" onclick={() => (store.selectedKey = r.issue_key)}>
+        <span class="row"><span class="mono">{r.issue_key}</span><b class="grow">{r.issue_title}</b></span>
+        <span class="faint">{r.reviewer} · {(stateLabel[r.state] ?? r.state).toLowerCase()}{r.escalated_at ? " · escalated" : ""}{r.note ? ` · ${r.note}` : ""} · {ago(r.requested_at)}</span>
+      </button>
+      {#if direct}<a class="pull" href={direct} target="_blank" rel="noopener noreferrer"><Icon name="pr" size={13} />PR {r.pr_number ? `#${r.pr_number}` : "↗"}</a>{/if}
     </div>
-    {#if open.length}
-      <div class="review-list">
-        {#each open as r (r.id)}
-          <button class="review-item" onclick={() => (store.selectedKey = r.issue_key)}>
-            <span class="row">
-              <span class="chip state-{r.state}">{stateLabel[r.state] ?? r.state.replace("_", " ")}</span>
-              <b>{r.issue_key}</b>
-              <span class="clip title">{r.issue_title}</span>
-              <span class="grow"></span>
-              <span class="muted">{r.reviewer}{r.reviewer_kind === "agent" ? " · agent" : ""}</span>
-            </span>
-            <span class="row sub">
-              <span>{r.note || "No note attached to this request."}</span>
-              <span class="grow"></span>
-              {#if r.escalated_at}<span class="chip bad">Escalated</span>{/if}
-              {#if r.pr_url}<span class="chip">PR #{r.pr_number ?? "link"}</span>{/if}
-              <span class="muted">{ago(r.requested_at)}</span>
-            </span>
-          </button>
-        {/each}
-      </div>
-    {:else}
-      <div class="empty">No open review requests.</div>
-    {/if}
-  </section>
+  {:else}
+    <div class="empty">{loading ? "Loading…" : "No open review requests."}</div>
+  {/each}
 
-  <section aria-labelledby="in-review-title">
-    <div class="section-head">
-      <h2 id="in-review-title">Cards in review <span class="pill">{inReview.length}</span></h2>
+  <h4>Cards in review</h4>
+  {#each inReview as issue (issue.id)}
+    {@const claim = store.claimForIssue(issue.id)}
+    {@const prs = linkedPrs(issue, claim ? [{ url: claim.pr_url, number: claim.pr_number, provider: issue.provider, repo: claim.repo ?? issue.forgejo_ref?.repo ?? null }] : [], (id) => store.findIssue(id))}
+    <div class="item review-item">
+      <button class="review-open" onclick={() => (store.selectedKey = issue.key)}>
+        <span class="row"><span class="mono">{issue.key}</span><b class="grow">{issue.title}</b></span>
+        <span class="faint">{claim?.agent_name ?? "unclaimed"}</span>
+      </button>
+      {#each prs as pr (pr.url)}<a class="pull" href={pr.url} target="_blank" rel="noopener noreferrer" title="Open {pr.label} in a new tab"><Icon name="pr" size={13} />{pr.label}</a>{/each}
     </div>
-    {#if inReview.length}
-      <div class="review-list">
-        {#each inReview as issue (issue.id)}
-          <button class="review-item" onclick={() => (store.selectedKey = issue.key)}>
-            <span class="row">
-              <StatusGlyph status={issue.status} size={14} />
-              <b class="mono">{issue.key}</b>
-              <span class="clip title">{issue.title}</span>
-              <span class="grow"></span>
-              <PriorityGlyph priority={issue.priority} />
-              <span class="muted">{store.claimForIssue(issue.id)?.agent_name ?? "Unclaimed"}</span>
-            </span>
-            <span class="row sub">
-              <span>{issue.labels.length ? issue.labels.join(" · ") : "No labels"}</span>
-              <span class="grow"></span>
-              <span class="muted">Updated {ago(issue.updated_at)}</span>
-            </span>
-          </button>
-        {/each}
-      </div>
-    {:else}
-      <div class="empty">Nothing is waiting in Review.</div>
-    {/if}
-  </section>
+  {:else}
+    <div class="empty">Nothing in review.</div>
+  {/each}
 </div>
 
 <style>
-  .reviews-wrap { padding: 8px 22px 28px; max-width: 960px; display: flex; flex-direction: column; gap: 24px; }
-  .section-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }
-  .section-head h2 { font: 650 17px/1.3 var(--font-display); letter-spacing: -.02em; display: flex; align-items: center; gap: 8px; margin: 0; }
-  .pill { font: 600 10px/16px var(--font-mono); min-width: 18px; padding: 0 5px; border-radius: 9px; text-align: center; background: color-mix(in srgb, var(--accent) 15%, transparent); color: var(--accent); }
-  .review-list { display: flex; flex-direction: column; gap: 8px; }
-  .review-item { display: flex; flex-direction: column; align-items: stretch; gap: 6px; width: 100%; text-align: left; background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 12px 15px; font-weight: 400; transition: transform .18s var(--ease), border-color .18s, background .18s; }
-  .review-item:hover { background: var(--raise); border-color: var(--line-2); transform: translateY(-1px); }
-  .review-item .row { display: flex; gap: 8px; align-items: center; flex-wrap: nowrap; min-width: 0; }
-  .review-item .title { min-width: 0; font-weight: 550; color: var(--ink); }
-  .review-item .sub { font-size: 12px; color: var(--ink-dim); }
-  .review-item .sub > span:first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .chip { display: inline-flex; align-items: center; padding: 3px 8px; border-radius: 20px; font-size: 11px; line-height: 1.2; white-space: nowrap; background: color-mix(in srgb, var(--ink) 7%, transparent); color: var(--ink-dim); }
-  .chip.state-requested { color: var(--status-doing); background: color-mix(in srgb, var(--status-doing) 14%, transparent); }
-  .chip.state-changes_requested, .chip.bad { color: var(--danger); background: color-mix(in srgb, var(--danger) 13%, transparent); }
-  .chip.state-accepted { color: var(--status-review); background: color-mix(in srgb, var(--status-review) 14%, transparent); }
-  .chip.state-approved { color: var(--ok); background: color-mix(in srgb, var(--ok) 14%, transparent); }
-  .muted { color: var(--ink-dim); font-size: 12px; white-space: nowrap; }
-  .empty { border: 1px dashed var(--line-2); border-radius: 14px; padding: 24px; color: var(--ink-dim); text-align: center; }
-  .notice { color: var(--danger); }
-  @media (max-width: 860px) { .reviews-wrap { padding: 8px 12px 22px; } .review-item .row { flex-wrap: wrap; } }
+  .reviews-wrap { gap: 8px; }
+  .review-item { display: flex; align-items: center; gap: 10px; }
+  .review-open { flex: 1; width: 100%; min-width: 0; display: flex; flex-direction: column; align-items: flex-start; justify-content: flex-start; gap: 6px; padding: 0; border: 0; background: transparent; text-align: left; font-weight: 400; }
+  .review-open:hover { background: transparent; }
 </style>

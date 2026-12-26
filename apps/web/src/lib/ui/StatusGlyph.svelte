@@ -1,32 +1,18 @@
 <script lang="ts">
   import type { Status } from "@breadboard/api-client";
 
-  // Backlog is a dashed ring, todo an empty ring, doing half full, review
-  // three quarters, done a filled check: the progress reads without colour.
   let { status, size = 14 }: { status: Status; size?: number } = $props();
-
-  function wedge(f: number) {
-    const a = f * 2 * Math.PI - Math.PI / 2;
-    const x = 7 + 4 * Math.cos(a);
-    const y = 7 + 4 * Math.sin(a);
-    return `M7 7V3A4 4 0 ${f > 0.5 ? 1 : 0} 1 ${x.toFixed(2)} ${y.toFixed(2)}Z`;
-  }
+  const c = $derived(`var(--${status})`);
 </script>
 
-<svg class="sg" viewBox="0 0 14 14" width={size} height={size} role="img" aria-label={status} style="--c: var(--status-{status})">
-  {#if status === "done"}
-    <circle cx="7" cy="7" r="6.6" fill="var(--c)" />
-    <path d="m4.2 7.2 1.9 1.9 3.7-3.9" fill="none" stroke="var(--bg)" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
-  {:else}
-    <circle cx="7" cy="7" r="5.8" fill="none" stroke="var(--c)" stroke-width="1.5" stroke-dasharray={status === "backlog" ? "2 2.2" : undefined} />
-    {#if status === "doing"}<path d={wedge(0.5)} fill="var(--c)" />{/if}
-    {#if status === "review"}<path d={wedge(0.75)} fill="var(--c)" />{/if}
+<svg width={size} height={size} viewBox="0 0 16 16" role="img" aria-label={status}>
+  <circle cx="8" cy="8" r="6" fill="none" stroke={c} stroke-width="1.7" stroke-dasharray={status === "backlog" ? "2.2 2.3" : undefined} />
+  {#if status === "doing"}
+    <path d="M8 4.6a3.4 3.4 0 0 1 0 6.8Z" fill={c} />
+  {:else if status === "review"}
+    <path d="M8 4.6a3.4 3.4 0 1 1-3.4 3.4H8Z" fill={c} />
+  {:else if status === "done"}
+    <circle cx="8" cy="8" r="6.8" fill={c} />
+    <path d="m5 8.2 2 2 4-4.2" fill="none" stroke="#14110e" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" />
   {/if}
 </svg>
-
-<style>
-  .sg {
-    flex: none;
-    display: block;
-  }
-</style>

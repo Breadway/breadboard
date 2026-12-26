@@ -289,7 +289,7 @@ try {
       const widget = document.querySelector(".widget-line");
       const progress = document.querySelector(".progress");
       const stats = document.querySelector(".stats");
-      const grid = document.querySelector(".summary");
+      const grid = document.querySelector(".wrap");
       const wr = widget.getBoundingClientRect();
       return {
         text: widget.textContent.trim(),

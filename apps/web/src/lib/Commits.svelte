@@ -65,11 +65,7 @@
 </script>
 
 <section class="commits" aria-label="Commit attribution">
-  <header class="chead">
-    <h3>Commits</h3>
-    {#if commits.length}<span class="count">{commits.length}</span>{/if}
-    <span class="grow"></span>
-  </header>
+  <h3>Commits <span class="tag">{commits.length}</span></h3>
 
   {#if error}
     <p class="err">{error}</p>
@@ -78,18 +74,18 @@
   {#if commits.length}
     <div class="list">
       {#each commits as commit (commit.id)}
-        <article class="commit">
-          <div class="top">
+        <article class="note commit">
+          <div class="row">
             <code title={commit.sha}>{short(commit.sha)}</code>
-            <span class="repo" title={commit.repo}>{commit.repo}</span>
+            <span class="faint grow clip" title={commit.repo}>{commit.repo}</span>
             <span class="grow"></span>
             {#if commit.model}
-              <span class="model" title={sourceTitle(commit.model_source)}>{modelLabel(commit)}</span>
+              <span class="tag model" title={sourceTitle(commit.model_source)}>{modelLabel(commit)}</span>
             {:else}
-              <span class="model unknown" title={sourceTitle("unknown")}>unknown</span>
+              <span class="tag model unknown" title={sourceTitle("unknown")}>unknown</span>
             {/if}
           </div>
-          <div class="meta">
+          <div class="row faint">
             <span class="agent" style="--agent:{agentColor(commit.agent_name)}">{commit.agent_name}</span>
             {#if commit.orchestrator}
               <span title={commit.orchestrator_session_id ?? "orchestrator"}>via {commit.orchestrator}</span>
@@ -107,9 +103,9 @@
               {ago(commit.created_at)}
             </time>
           </div>
-          {#if commit.note}<p class="note">{commit.note}</p>{/if}
+          {#if commit.note}<p>{commit.note}</p>{/if}
           {#if commit.patch_id || commit.tree_sha}
-            <p class="rewrite" title="Used to match a rebased or squashed commit back to this attribution">
+            <p class="faint mono" title="Used to match a rebased or squashed commit back to this attribution">
               {#if commit.patch_id}<span>patch {short(commit.patch_id)}</span>{/if}
               {#if commit.tree_sha}<span>tree {short(commit.tree_sha)}</span>{/if}
             </p>
@@ -117,134 +113,19 @@
         </article>
       {/each}
     </div>
-    <p class="foot">
+    <p class="faint">
       Only recorded commits appear here. A commit with no attribution is explicitly unknown, not guessed.
     </p>
   {:else if loading}
-    <p class="muted">Loading commits…</p>
+    <p class="faint">Loading commits…</p>
   {:else}
-    <p class="muted">No commits recorded. Agents call <code>record_commit</code> after committing.</p>
+    <p class="faint">No commits recorded. Agents call <code>record_commit</code> after committing.</p>
   {/if}
 </section>
 
 <style>
-  .commits {
-    margin: 12px 0 0;
-    padding: 12px 14px;
-    border: 1px solid var(--line);
-    border-radius: 10px;
-    background: color-mix(in srgb, var(--ink) 2%, transparent);
-  }
-  .chead {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    margin-bottom: 10px;
-  }
-  .chead h3 {
-    margin: 0;
-    font: 600 13px/1 var(--font-display);
-  }
-  .count {
-    padding: 2px 6px;
-    border-radius: 99px;
-    background: color-mix(in srgb, var(--ink) 8%, transparent);
-    color: var(--ink-3);
-    font: 600 10px/1 var(--font-mono);
-  }
-  .grow {
-    flex: 1;
-  }
-  .list {
-    display: flex;
-    flex-direction: column;
-    gap: 7px;
-  }
-  .commit {
-    padding: 8px 9px;
-    border: 1px solid var(--line);
-    border-radius: 8px;
-    background: color-mix(in srgb, var(--ink) 3%, transparent);
-  }
-  .top {
-    display: flex;
-    align-items: baseline;
-    gap: 7px;
-    min-width: 0;
-  }
-  .top code {
-    font: 600 11px/1.2 var(--font-mono);
-    color: var(--ink);
-  }
-  .repo {
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    color: var(--ink-3);
-    font: 400 10px/1.2 var(--font-mono);
-  }
-  .model {
-    max-width: 55%;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    padding: 2px 6px;
-    border-radius: 99px;
-    background: color-mix(in srgb, var(--accent) 13%, transparent);
-    color: var(--ink);
-    font: 500 10px/1.2 var(--font-mono);
-  }
-  .model.unknown {
-    background: color-mix(in srgb, var(--ink) 8%, transparent);
-    color: var(--ink-3);
-    font-style: italic;
-  }
-  .meta {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: baseline;
-    gap: 4px 9px;
-    margin-top: 5px;
-    color: var(--ink-3);
-    font: 400 10px/1.3 var(--font-mono);
-  }
-  .agent {
-    padding: 1px 6px;
-    border: 1px solid color-mix(in srgb, var(--agent) 40%, var(--line));
-    border-radius: 99px;
-    color: color-mix(in srgb, var(--agent) 75%, var(--ink));
-    font-weight: 600;
-  }
-  .mono {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .note {
-    margin: 5px 0 0;
-    color: var(--ink-2, var(--ink-3));
-    font: 400 11px/1.4 var(--font-ui, sans-serif);
-  }
-  .rewrite {
-    display: flex;
-    gap: 10px;
-    margin: 4px 0 0;
-    color: var(--ink-3);
-    font: 400 9.5px/1.3 var(--font-mono);
-  }
-  .foot {
-    margin: 9px 0 0;
-    color: var(--ink-3);
-    font: 400 9.5px/1.4 var(--font-mono);
-  }
-  .muted,
-  .err {
-    margin: 0;
-    color: var(--ink-3);
-    font: 400 11px/1.4 var(--font-mono);
-  }
-  .err {
-    color: var(--danger);
-  }
+  .commits { display: flex; flex-direction: column; gap: 10px; }
+  .note { display: flex; flex-direction: column; gap: 6px; }
+  .note p { margin: 0; }
+  .err { margin: 0; color: var(--danger); }
 </style>

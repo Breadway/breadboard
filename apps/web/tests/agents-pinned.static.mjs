@@ -28,7 +28,7 @@ assert.ok(
   "pinned cards sort above unpinned, with paused last inside each half",
 );
 assert.ok(
-  agents.includes('class="pinned-badge"'),
+  agents.includes('class="tag pinned-badge"'),
   "the card shows a pinned badge",
 );
 assert.ok(

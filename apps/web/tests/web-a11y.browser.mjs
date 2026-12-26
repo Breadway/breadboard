@@ -52,6 +52,7 @@ try {
   }
 
   await page.goto(base);
+  await page.locator("aside.side").waitFor({ timeout: 8000 });
   assert.ok(
     await page.locator("aside.side").isVisible(),
     "the app rendered a signed-in shell",
@@ -191,7 +192,8 @@ try {
   assert.ok(box.width >= 40, `Settings keeps a usable tap target (${box.width}px wide)`);
 
   await settingsTab.click();
-  await page.getByRole("heading", { name: /Cycles/ }).waitFor({ timeout: 5000 });
+  await page.locator(".stabs button", { hasText: "Cycles" }).click();
+  await page.getByRole("heading", { name: /Cycles and releases/ }).waitFor({ timeout: 5000 });
   assert.ok(
     await page.locator("nav.tabbar button.on", { hasText: "Settings" }).isVisible(),
     "Settings is the active tab after tapping it",
