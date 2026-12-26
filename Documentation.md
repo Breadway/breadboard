@@ -513,7 +513,7 @@ issues. Markdown imports use the same issue-creation rule.
 | `POST` | `/api/agents/{name}/orchestrator` | `{ orchestrator? }`: explicitly set or clear an agent's orchestrator. `orchestrator` is a registered agent name or a registered session id, and either side may be sessionless; omit it (or send `null`) to clear the link and make the agent top level. Unlike registration this never COALESCEs, so a clear sticks. Refuses an unknown or removed target (`400`), a self-link or any link that would close a cycle in the mixed name/session graph (`409`), and leaves the hidden flag untouched. Writes a `state_change` agent event naming the old and new orchestrator and emits `agent.orchestrator`. Returns the updated roster row |
 | `GET` | `/api/usage/agents` | token and cost totals per agent: `[{ subject, kind, range, from, to, cost, allowance_usd, unpriced_tokens, unrated_tokens, input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, total_tokens, session_count, share_basis, models[], allowances[], sessions[], spend_warn_usd, over_threshold, over_allowance }]`. The agent is resolved from the session id against the current roster at read time, so a rename moves its history and a removed name does not reappear; a removed session's history stays under `unattributed`. `cost` is billed cost from metered providers only. `allowance_usd` is computed consumption on allowance providers, priced from tokens and configured rates, never from OpenCode's reported cost. Metered tokens whose source reported zero cost are counted in `unpriced_tokens` and must be labelled unpriced, never $0; allowance tokens for a model with no configured rate are counted in `unrated_tokens`. `share_basis` is `cost`, `allowance`, `dollars` (both) or `tokens`. Each `allowances[]` entry is `{ provider, model, allowance_usd, plan_price_usd, multiplier, used_usd, unrated_tokens, windows[] }` where a window is `{ label, used_usd, limit_usd, over_limit, from, to }` for `5h`, `weekly` and `monthly`, at 20%, 50% and 100% of the model's monthly allowance. Accepts `?range=24h\|7d\|30d\|90d\|all` (default `7d`), or `?from=YYYY-MM-DD&to=YYYY-MM-DD` |
 | `GET` | `/api/usage/agents/{name}` | one agent's summary, including `sessions[]` (session id, first/last day, billed cost, allowance used, unpriced and unrated tokens, tokens, models) and `allowances[]` |
-| `GET` | `/api/usage/issues/{key}` | the same totals for the sessions recorded as touching the issue, plus `agents[]` split by share, each with its own `cost`, `allowance_usd`, `unpriced_tokens` and `unrated_tokens` |
+| `GET` | `/api/usage/issues/{key}` | usage during exclusive claims, with `agents[]`, `sessions[]`, `models[]` and `api_equivalent` (list-price USD, unrated tokens, shared flag and per-provider/model breakdown) |
 | `GET`/`PUT` | `/api/usage/settings` | `{ spend_warn_usd }`: the global billed-spend threshold. `0` disables the warning; cost above zero then reports `over_threshold: false`. Allowance consumption is reported against allowance windows and never counts toward this threshold |
 | `POST` | `/api/usage/import` | import now. Body `{ path? }`; defaults to `usage.opencode_db`. Returns `{ path, sessions, rows, skipped_sessions }`. Importing the same session again replaces its rows, so totals never double count. A missing database file is a `500`; no configured path is a `400` |
 
@@ -588,10 +588,24 @@ every allowance model unrated.
 The `multiplier` shown for a model is monthly allowance divided by plan price
 (leverage), not a price multiplier.
 
-The billed-spend warning threshold compares metered `cost` only. An issue totals
-the sessions recorded as touching it: claiming records a permanent
-session-to-issue link, so releasing the claim does not erase history. A claim
-without a session id inherits the session registered for that agent name.
+The billed-spend warning threshold compares metered `cost` only. Issue spend
+defaults to all time in the drawer. `api_equivalent.usd` uses the model's API
+list price even on subscription and free routes. It is separate from reported
+metered cost and allowance consumption. See `usage/issue.rs` for the dated
+models.dev snapshot, context tiers and explicit model aliases. Rates apply to
+all dates; missing rates contribute to `unrated_tokens`, not the USD subtotal.
+`api_equivalent.models[]` includes the provider, model, USD, token count and
+unrated tokens for each model observed in that issue's selected range.
+
+Requests count from exclusive claim start (inclusive) to release (exclusive),
+using the assistant message creation time in milliseconds. Concurrent claims
+split a request equally (integer token remainders distributed by issue id);
+`shared` marks this estimate. Intent and session-only aggregates do not count.
+The next import rebuilds request data for mapped sessions. Before migration
+0048, only the current exclusive claim or a recorded exclusive handoff with
+session history can establish a window; gaps between old claims are unknown.
+Releasing a claim preserves its window. A claim without a session id inherits
+the session registered for that agent name.
 Usage rows are bucketed per 30 minutes of UTC time, which is what makes the
 rolling windows and peak/off-peak split recoverable; `first_day` and `last_day`
 still report dates. Allowance consumption and its windows cover the current

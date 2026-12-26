@@ -43,11 +43,14 @@
   let titleDraft = $state("");
   let titleFocused = $state(false);
   let titleEl: HTMLTextAreaElement | undefined = $state();
-  let editingBody = $state(false);
-  let bodyDraft = $state("");
+  type Edit = { text: string; saving: boolean; failed: boolean };
+  const edits = $state<Record<string, Edit>>({});
+  const edit = $derived(issue && edits[issue.key]);
   let labelDraft = $state("");
-  let commentDraft = $state("");
-  let posting = $state(false);
+  const drafts = $state<Record<string, string>>({});
+  const pending = $state<Record<string, boolean>>({});
+  const commentDraft = $derived(issue ? drafts[issue.key] ?? "" : "");
+  const posting = $derived(issue && pending[issue.key]);
   let confirmingDelete = $state(false);
   let addingLink = $state(false);
   let claiming = $state(false);
@@ -102,7 +105,6 @@
   // New issue selected: reset local UI state and fetch its thread.
   $effect(() => {
     const key = store.selectedKey;
-    editingBody = false;
     confirmingDelete = false;
     addingLink = false;
     dispatching = false;
@@ -172,12 +174,20 @@
   }
 
   function startBody() {
-    bodyDraft = issue?.body ?? "";
-    editingBody = true;
+    if (issue) edits[issue.key] = { text: issue.body, saving: false, failed: false };
+  }
+  function discardBody() {
+    if (issue && !edit?.saving) delete edits[issue.key];
   }
   async function saveBody() {
-    if (issue && bodyDraft !== issue.body) await save({ body: bodyDraft });
-    editingBody = false;
+    if (!issue || !edit || edit.saving) return;
+    const { key, body } = issue;
+    const draft = edit;
+    const submitted = draft.text;
+    draft.saving = true;
+    draft.failed = submitted !== body && !(await store.patch(key, { body: submitted }));
+    draft.saving = false;
+    if (!draft.failed && submitted === draft.text) delete edits[key];
   }
 
   function addLabel() {
@@ -376,15 +386,17 @@
 
   async function postComment() {
     if (!issue || !commentDraft.trim() || posting) return;
-    posting = true;
+    const key = issue.key;
+    const submitted = commentDraft;
+    pending[key] = true;
     try {
-      const c = await api.addComment(issue.key, commentDraft.trim());
-      comments = [...comments, c];
-      commentDraft = "";
+      const c = await api.addComment(key, submitted.trim());
+      if (store.selectedKey === key && !comments.some((item) => item.id === c.id)) comments = [...comments, c];
+      if (drafts[key] === submitted) delete drafts[key];
     } catch (e) {
       store.flash(`Couldn't post the comment: ${errMsg(e)}`);
     } finally {
-      posting = false;
+      delete pending[key];
     }
   }
 
@@ -791,27 +803,27 @@
         </section>
 
         <section class="sec">
-          <h3>Description {#if !editingBody}<button onclick={startBody}>Edit</button>{/if}</h3>
-          {#if editingBody}
+          <h3>Description {#if !edit}<button onclick={startBody}>Edit</button>{/if}</h3>
+          {#if edit}
             <!-- svelte-ignore a11y_autofocus -->
             <textarea
               class="field desc"
               rows="8"
               autofocus
-              bind:value={bodyDraft}
+              bind:value={edit.text}
               placeholder="Markdown works here."
               onkeydown={(e) => {
                 if ((e.ctrlKey || e.metaKey) && e.key === "Enter") void saveBody();
                 if (e.key === "Escape") {
                   e.stopPropagation();
-                  editingBody = false;
+                  discardBody();
                 }
               }}
             ></textarea>
             <div class="row-end">
               <span class="dim small">Ctrl ↵ to save · Esc to cancel</span>
-              <button class="btn ghost" onclick={() => (editingBody = false)}>Cancel</button>
-              <button class="btn primary" onclick={saveBody}>Save</button>
+              <button class="btn ghost" disabled={edit.saving} onclick={discardBody}>Cancel</button>
+              <button class="btn primary" disabled={edit.saving} onclick={saveBody}>{edit.saving ? "Saving…" : edit.failed ? "Retry" : "Save"}</button>
             </div>
           {:else if issue.body.trim()}
             <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_static_element_interactions -->
@@ -862,7 +874,8 @@
           </div>
           <div class="compose">
             <textarea
-              bind:value={commentDraft}
+              value={commentDraft}
+              oninput={(e) => { if (issue) drafts[issue.key] = e.currentTarget.value; }}
               placeholder="Leave a comment. Markdown and @mentions work."
               aria-label="Comment"
               onkeydown={(e) => (e.metaKey || e.ctrlKey) && e.key === "Enter" && postComment()}

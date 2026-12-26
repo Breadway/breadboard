@@ -15,7 +15,8 @@
   } = $props();
 
   const RANGES: UsageRange[] = ["24h", "7d", "30d", "90d", "all"];
-  let range = $state<UsageRange>("7d");
+  let selectedRange = $state<UsageRange>();
+  const range = $derived(selectedRange ?? (agent ? "7d" : "all"));
   let summary = $state<UsageSummary | null>(null);
   let loading = $state(false);
   let error = $state("");
@@ -34,6 +35,7 @@
   async function load() {
     if (!subject) return;
     const key = `${subject}|${range}`;
+    summary = null;
     loading = true;
     error = "";
     try {
@@ -77,6 +79,7 @@
   }
 
   function money(value: number): string {
+    if (value > 0 && value < 0.0001) return "<$0.0001";
     if (value >= 100) return `$${value.toFixed(0)}`;
     if (value >= 1) return `$${value.toFixed(2)}`;
     if (value >= 0.01) return `$${value.toFixed(3)}`;
@@ -140,7 +143,7 @@
       <span class="grow"></span>
       <div class="range" role="group" aria-label="Time range">
         {#each RANGES as r (r)}
-          <button class:on={range === r} onclick={() => (range = r)} title={r === "all" ? "All time" : `Last ${r}`}>
+          <button class:on={range === r} onclick={() => (selectedRange = r)} title={r === "all" ? "All time" : `Last ${r}`}>
             {r}
           </button>
         {/each}
@@ -151,7 +154,30 @@
       <p class="err">{error}</p>
     {/if}
 
-    {#if summary}
+    {#if summary && issueKey && summary.api_equivalent}
+      {@const apiCost = summary.api_equivalent}
+      {#if apiCost.models.length}
+        <div class="mhead">
+          <span class="slabel">API equivalent · {tokens(summary.total_tokens)} tokens</span>
+          <b>{apiCost.unrated_tokens && !apiCost.usd ? "Rate unavailable" : money(apiCost.usd) + (apiCost.unrated_tokens ? " (partial)" : "")}</b>
+        </div>
+        {#each apiCost.models as m (JSON.stringify([m.provider, m.model]))}
+          <div class="mrow">
+            <span class="mname" title={m.model}>{m.model}</span>
+            <span class="mcost">{m.unrated_tokens ? "Rate unavailable" : money(m.usd)} · {tokens(m.total_tokens)} tok</span>
+          </div>
+        {/each}
+        <p class="muted">Estimated at API list rates, including subscription work. Only requests during exclusive claims count.{apiCost.shared ? " Concurrent claims split requests equally." : ""}</p>
+        <details>
+          <summary>Sessions and models</summary>
+          {#each summary.sessions ?? [] as s (s.session_id)}
+            <p class="muted">{s.agent_name ?? "Unattributed"} · {s.first_day} · {s.models.join(", ")} · {tokens(s.total_tokens)} tok</p>
+          {/each}
+        </details>
+      {:else}
+        <p class="muted">No timestamped usage matched an exclusive claim in this range.</p>
+      {/if}
+    {:else if summary}
       <div class="grid">
         {#if summary.cost > 0 || summary.unpriced_tokens > 0 || !summary.allowance_usd}
           <div class="cell" class:bad={summary.over_threshold}>

@@ -14,6 +14,7 @@
   // The keyboard cursor only shows once you've used the keys, and hides
   // again on a mouse click, so it doesn't read as a selection.
   let kbActive = $state(false);
+  let board: HTMLDivElement;
 
   // byStatus() is sorted most-recently-updated first, so this keeps the
   // freshest completions visible. Done otherwise grows without bound since
@@ -61,7 +62,9 @@
     const onKey = (e: KeyboardEvent) => {
       // Bare keys only: Ctrl+K, Ctrl+L and friends belong to the browser and
       // the palette, not the board cursor.
-      if (!bare(e) || store.paletteOpen || store.selectedKey || isTyping(e)) return;
+      if (e.defaultPrevented || !bare(e) || store.paletteOpen || store.selectedKey || isTyping(e)) return;
+      if (e.target instanceof Element && e.target !== document.body &&
+          (!board.contains(e.target) || e.target.closest('button, a, [role="button"], select, summary'))) return;
       switch (e.key) {
         case "ArrowLeft":
         case "h": col = Math.max(0, col - 1); row = 0; clamp(); break;
@@ -75,7 +78,7 @@
         case "]": void moveSelected(1); break;
         case "Enter":
         case "e":
-          if (!selected) return;
+          if (!selected || (e.key === "Enter" && !kbActive)) return;
           store.selectedKey = selected.key;
           break;
         default: return;
@@ -101,7 +104,7 @@
 <div class="wrap">
   {#if stripCycle}<CycleStrip cycle={stripCycle} />{/if}
 
-  <div class="board">
+  <div class="board" bind:this={board}>
     {#each STATUSES as status, ci (status)}
       {@const issues = columns[ci]}
       <section

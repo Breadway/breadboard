@@ -163,6 +163,11 @@
     <Sidebar />
     <main class="main">
       <TopBar />
+      {#if store.incompleteOffset !== null}
+        <div role="status">Some issues could not load. Counts are incomplete.
+          <button class="btn" onclick={() => store.retryIssues()}>Retry loading issues</button>
+        </div>
+      {/if}
       <div class="view">
         {#if store.view === "board"}
           <Board />
