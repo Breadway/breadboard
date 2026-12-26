@@ -4,6 +4,7 @@
   import PriorityGlyph from "./ui/PriorityGlyph.svelte";
   import Avatar from "./ui/Avatar.svelte";
   import { agentColor, labelColor, projectColor } from "./ui/colors";
+  import { linkedPrs } from "./prLinks";
 
   let { issue, keyboardSelected = false }: { issue: Issue; keyboardSelected?: boolean } = $props();
 
@@ -16,7 +17,7 @@
 
   const MAX_LABELS = 3;
 
-  let el: HTMLButtonElement | undefined = $state();
+  let el: HTMLElement | undefined = $state();
   let dragging = $state(false);
   $effect(() => {
     if (keyboardSelected) el?.scrollIntoView({ block: "nearest" });
@@ -31,11 +32,18 @@
       .filter((t): t is Issue => !!t && t.type === "pr"),
   );
   const pkey = $derived(store.projectKey(issue.project_id));
+  const prs = $derived.by(() => {
+    const c = claim;
+    const extra = c ? [{ url: c.pr_url, number: c.pr_number, provider: (issue.provider ?? "forgejo"), repo: c.repo ?? issue.forgejo_ref?.repo ?? null }] : [];
+    return linkedPrs(issue, extra, (id) => store.findIssue(id));
+  });
 </script>
 
-<button
+<article
   bind:this={el}
-  class="card"
+  tabindex="0"
+  role="link"
+  aria-label="{issue.key}: {issue.title}"
   class:done={issue.status === "done"}
   class:claimed={!!claim}
   class:stale={stale}
@@ -49,7 +57,8 @@
     dragging = true;
   }}
   ondragend={() => (dragging = false)}
-  onclick={() => (store.selectedKey = issue.key)}
+  onclick={(e) => { if (!(e.target as HTMLElement).closest("a")) store.selectedKey = issue.key; }}
+  onkeydown={(e) => { if ((e.key === "Enter" || e.key === " ") && !(e.target as HTMLElement).closest("a,button,input")) { e.preventDefault(); store.selectedKey = issue.key; } }}
 >
   <div class="top">
     <span class="tick" style="background:{projectColor(pkey)}"></span>
@@ -93,11 +102,11 @@
       {#if issue.labels.length > MAX_LABELS}
         <span class="more" title={issue.labels.slice(MAX_LABELS).join(", ")}>+{issue.labels.length - MAX_LABELS}</span>
       {/if}
-      {#each closingPrs as pr (pr.id)}
-        <span class="prc" class:merged={pr.status === "done"} title="{pr.status === 'done' ? 'Merged' : 'Open'} pull request: {pr.title}">
+      {#each prs as p (p.url)}
+        <a class="prc pull" href={p.url} target="_blank" rel="noopener noreferrer" draggable="false" title="Open {p.label} for {issue.key} in a new tab" onclick={(e) => e.stopPropagation()}>
           <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="4" cy="3.5" r="1.8" fill="none" stroke="currentColor" stroke-width="1.5" /><circle cx="4" cy="12.5" r="1.8" fill="none" stroke="currentColor" stroke-width="1.5" /><circle cx="12" cy="12.5" r="1.8" fill="none" stroke="currentColor" stroke-width="1.5" /><path d="M4 5.3v5.4M12 10.7V6.5a2 2 0 0 0-2-2H7.5m1.5-2-2 2 2 2" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" /></svg>
-          #{pr.forgejo_ref?.number ?? pr.id}
-        </span>
+          {p.number ? "#" + p.number : p.label}
+        </a>
       {/each}
       {#if issue.estimate != null}<span class="est" title="{issue.estimate} points"><i></i>{issue.estimate}</span>{/if}
       <span class="grow"></span>
@@ -130,7 +139,7 @@
       <Avatar userId={issue.assignee_id} size={20} />
     </div>
   {/if}
-</button>
+</article>
 
 <style>
   .card {

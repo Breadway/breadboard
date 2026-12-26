@@ -26,6 +26,32 @@
   let ghRepos = $state<GitHubRepo[]>([]);
   let projectFilter = $state("");
   let repoFilter = $state("");
+  let stab = $state("connections");
+  const STABS = [["connections","Connections","How breadboard signs in and syncs"],["projects","Projects","Names, repositories and who can see them"],["repos","Synced repos","Repositories mirrored into projects"],["cycles","Cycles","Time boxes and releases"],["epics","Epics","Larger bodies of work across cycles"],["import","Import","Turn a markdown outline into issues"],["notifications","Notifications","What is worth interrupting you for"],["automation","Automation","Agent triggers, all off by default"]] as const;
+  const stabMeta = $derived(STABS.find((s) => s[0] === stab) ?? STABS[0]);
+  let epicKey = $state("");
+  let epicTitle = $state("");
+  let epicBusy = $state(false);
+  let showArchivedEpics = $state(false);
+  let confirmEpic = $state<number | null>(null);
+  const epicsShown = $derived(store.epics.filter((e) => showArchivedEpics || !e.archived));
+  const archivedEpics = $derived(store.epics.filter((e) => e.archived).length);
+  async function epicRun(fn: () => Promise<unknown>) {
+    epicBusy = true;
+    try { await fn(); store.epics = await api.listEpics(); }
+    catch (e) { store.flash(errMsg(e)); }
+    finally { epicBusy = false; }
+  }
+  const createEpic = () => void epicRun(async () => {
+    await api.createEpic({ key: epicKey.trim().toUpperCase(), title: epicTitle.trim() });
+    store.info(`Created epic ${epicKey.trim().toUpperCase()}`);
+    epicKey = ""; epicTitle = "";
+  });
+  function epicIssueCounts(id: number) {
+    const list = store.issues.filter((i) => i.epic_id === id && i.type !== "pr");
+    const done = list.filter((i) => i.status === "done").length;
+    return { done, total: list.length };
+  }
 
   // share dialog
   let shareProject = $state<Project | null>(null);
@@ -427,7 +453,17 @@
   {#if loading}
     <p class="dim">loading…</p>
   {:else}
-    <section class="card">
+    <div class="settings">
+      <nav class="stabs" aria-label="Settings sections">
+        {#each STABS as st (st[0])}
+          <button class:on={stab === st[0]} aria-current={stab === st[0] ? "page" : undefined} onclick={() => (stab = st[0])}>{st[1]}</button>
+        {/each}
+      </nav>
+      <div class="spane">
+        <div class="scol">
+          <div class="shead"><h2>{stabMeta[1]}</h2><p class="faint">{stabMeta[2]}</p></div>
+    {#if stab === "connections"}
+    <section class="card sbox">
       <h2>Connections</h2>
       <div class="conn-row">
         <div class="conn-name">
@@ -537,7 +573,9 @@
       </section>
     {/if}
 
-    <section class="card">
+    {/if}
+    {#if stab === "projects"}
+    <section class="card sbox">
       <h2>
         Projects
         <span class="count">{filteredProjects.length}/{store.projects.length}</span>
@@ -638,7 +676,9 @@
       </div>
     </section>
 
-    <section class="card">
+    {/if}
+    {#if stab === "repos"}
+    <section class="card sbox">
       <h2>
         Synced repos
         <span class="count">{filteredRepos.length}/{store.repos.length}</span>
@@ -707,7 +747,9 @@
       </div>
     </section>
 
-    <section class="card">
+    {/if}
+    {#if stab === "cycles"}
+    <section class="card sbox">
       <h2>Cycles &amp; releases</h2>
       <table>
         <thead>
@@ -760,7 +802,47 @@
       </div>
     </section>
 
-    <section class="card">
+    {/if}
+    {#if stab === "epics"}
+    <section class="card sbox">
+      <h2>Epics <span class="count">{epicsShown.length}</span></h2>
+      {#each epicsShown as e (e.id)}
+        {@const cnt = epicIssueCounts(e.id)}
+        <div class="epic-row">
+          <span class="badge mono">{e.key}</span>
+          <div class="epic-main">
+            <input class="epic-title" aria-label="Epic title" value={e.title} onchange={(ev) => { const t = ev.currentTarget.value.trim(); if (t && t !== e.title) void epicRun(() => api.updateEpic(e.id, { title: t })); }} />
+            {#if e.description}<span class="faint">{e.description}</span>{/if}
+          </div>
+          <span class="faint">{cnt.done}/{cnt.total} done</span>
+          <button class="btn sm ghost" disabled={epicBusy} onclick={() => { store.setOnlyFilter("epics", e.id); store.view = "board"; }}>Show on board</button>
+          <button class="btn sm ghost" disabled={epicBusy} onclick={() => void epicRun(() => api.updateEpic(e.id, { archived: !e.archived }))}>{e.archived ? "Unarchive" : "Archive"}</button>
+          {#if confirmEpic === e.id}
+            <span class="faint">Delete {e.key}? Its issues stay, unlinked.</span>
+            <button class="btn sm ghost" onclick={() => (confirmEpic = null)}>Cancel</button>
+            <button class="btn sm danger" onclick={() => { confirmEpic = null; void epicRun(() => api.deleteEpic(e.id)); }}>Delete</button>
+          {:else}
+            <button class="btn sm ghost danger" onclick={() => (confirmEpic = e.id)}>Delete</button>
+          {/if}
+        </div>
+      {:else}
+        <p class="hint">No epics yet. Add one below, then set it from an issue.</p>
+      {/each}
+      {#if archivedEpics}
+        <button class="btn sm ghost" onclick={() => (showArchivedEpics = !showArchivedEpics)}>{showArchivedEpics ? "Hide" : "Show"} {archivedEpics} archived</button>
+      {/if}
+    </section>
+    <section class="card sbox">
+      <h2>New epic</h2>
+      <div class="add-row">
+        <input placeholder="KEY" bind:value={epicKey} maxlength="12" aria-label="New epic key" />
+        <input placeholder="Epic title" bind:value={epicTitle} aria-label="New epic title" onkeydown={(ev) => ev.key === "Enter" && epicKey.trim() && epicTitle.trim() && createEpic()} />
+        <button class="primary" disabled={epicBusy || !epicKey.trim() || !epicTitle.trim()} onclick={createEpic}>New epic</button>
+      </div>
+    </section>
+    {/if}
+    {#if stab === "import"}
+    <section class="card sbox">
       <h2>Import markdown outline</h2>
       <label><input type="checkbox" bind:checked={imRepair} /> Repair existing unlinked cards (dry-run first)</label>
       <p class="hint">
@@ -807,8 +889,9 @@
       {/if}
     </section>
 
-    {#if prefs}
-      <section class="card">
+    {/if}
+    {#if stab === "notifications" && prefs}
+      <section class="card sbox">
         <h2>Notifications</h2>
         <label class="toggle">
           <input type="checkbox" bind:checked={prefs.assigned} onchange={savePrefs} />
@@ -837,7 +920,8 @@
       </section>
     {/if}
 
-    <section class="card">
+    {#if stab === "automation"}
+    <section class="card sbox">
       <h2>Automation</h2>
       <p class="hint">
         Every trigger is <b>off by default</b>: nothing runs and no quota is spent until you
@@ -913,6 +997,10 @@
         </ul>
       {/if}
     </section>
+    {/if}
+        </div>
+      </div>
+    </div>
 
     {#if shareProject}
       <div class="share-scrim" onclick={closeShare} role="presentation"></div>

@@ -17,6 +17,23 @@
   let firstEl: HTMLElement | undefined = $state();
   /** Include mode narrows to the picked values, exclude mode hides them. */
   let mode = $state<"include" | "exclude">("include");
+  let query = $state("");
+  let section = $state("project");
+  const sections = [["project","Projects"],["status","Status"],["priority","Priority"],["type","Type"],["cycle","Cycles"],["epic","Epics"],["assignee","Assignee"],["agent","Agent"],["flags","Flags"],["label","Labels"]] as const;
+  const sectionCount = (id: string) => {
+    const f = store.filters;
+    if (id === "project") return f.projects.length;
+    if (id === "status") return f.statuses.length;
+    if (id === "priority") return f.priorities.length;
+    if (id === "type") return f.types.length;
+    if (id === "cycle") return f.cycles.length;
+    if (id === "epic") return f.epics.length;
+    if (id === "assignee") return f.assignees.length + (f.unassigned ? 1 : 0);
+    if (id === "agent") return f.agents.length + f.agentStates.length + (f.claimed ? 1 : 0);
+    if (id === "flags") return (f.blocked ? 1 : 0) + (f.has_pr ? 1 : 0);
+    return f.labels.length;
+  };
+  const showAll = $derived(query.trim().length > 0);
 
   function pick(include: () => void, facet: ExcludeFacet, value: string | number) {
     if (mode === "exclude") store.toggleExcluded(facet, value);
@@ -161,6 +178,8 @@
     for (const t of f.types) {
       out.push({ id: `t:${t}`, label: t === "pr" ? "Pull requests" : "Issues", remove: () => store.toggleFilter("types", t) });
     }
+    if (f.blocked) out.push({ id: "blocked", label: "Blocked", remove: () => (store.filters.blocked = false) });
+    if (f.has_pr) out.push({ id: "has_pr", label: "Has PR", remove: () => (store.filters.has_pr = false) });
     if (f.text.trim()) {
       out.push({ id: "text", label: `"${f.text.trim()}"`, remove: () => (store.filters.text = "") });
     }
@@ -182,188 +201,190 @@
 
 <div class="filters">
   <div class="anchor" bind:this={root}>
-  <button
-    class="trigger"
-    class:on={store.hasFilters}
-    aria-haspopup="dialog"
-    aria-expanded={open}
-    onclick={() => (open = !open)}
-    title="Filter by project, cycle, epic, status, priority, label, assignee, agent and more"
-  >
-    <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 3.5h12l-4.6 5.4v4.2L6.6 15v-6.1z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" /></svg>
-    Filter
-    {#if store.filterCount}<span class="count">{store.filterCount}</span>{/if}
-    <svg class="caret" viewBox="0 0 10 10" aria-hidden="true"><path d="m2.5 3.5 2.5 3 2.5-3" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" /></svg>
-  </button>
+    <button
+      class="trigger"
+      class:on={store.hasFilters}
+      aria-haspopup="dialog"
+      aria-expanded={open}
+      onclick={() => (open = !open)}
+      title="Filter by project, PR, blocked, cycle, epic, status, priority, label, assignee and agent"
+    >
+      <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 3.5h12M4 8h8M6.5 12.5h3" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" /></svg>
+      Filters
+      {#if store.filterCount}<span class="count">{store.filterCount}</span>{/if}
+    </button>
 
-  {#if open}
-    <div class="panel" role="dialog" aria-label="Filters" tabindex="-1" onkeydown={onPanelKey} transition:fly={{ y: -4, duration: 110 }}>
-      <div class="search">
-        <svg viewBox="0 0 16 16" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.5" d="M7 12.5a5.5 5.5 0 1 0 0-11 5.5 5.5 0 0 0 0 11zm4-1.5 3.5 3.5" /></svg>
-        <input
-          bind:this={firstEl}
-          bind:value={store.filters.text}
-          placeholder="Search key, title, description, labels"
-          aria-label="Text filter"
-        />
-        {#if store.filters.text}<button class="clear-x" aria-label="Clear text" onclick={() => (store.filters.text = "")}>×</button>{/if}
-      </div>
-
-      <div class="mode-row">
-        <div class="mode" role="group" aria-label="Filter mode">
-          <button class:on={mode === "include"} aria-pressed={mode === "include"} onclick={() => (mode = "include")}>Include</button>
-          <button class:on={mode === "exclude"} aria-pressed={mode === "exclude"} onclick={() => (mode = "exclude")}>Exclude</button>
+    {#if open}
+      <div class="panel" role="dialog" aria-label="Filters" tabindex="-1" onkeydown={onPanelKey} in:fly={{ y: -5, duration: 150 }}>
+        <div class="panel-head">
+          <strong>Filter board</strong>
+          <span class="grow"></span>
+          <button class="close-btn" aria-label="Close filters" onclick={() => (open = false)}>×</button>
         </div>
-        <span class="mode-hint">
-          {mode === "include"
-            ? "Picks narrow the board to those values."
-            : "Picks are removed from the board and every column count."}
-        </span>
-      </div>
-
-      <div class="grid">
-        <section>
-          <h4>Project</h4>
-          {#each store.projects.filter((p) => !p.archived) as p (p.id)}
-            <button class="opt" class:on={store.isFiltered("projects", p.key)} class:ex={store.isExcluded("project", p.key)} onclick={() => pick(() => toggleProject(p.key), "project", p.key)}>
-              <span class="box"></span>
-              <i class="swatch" style="background:{projectColor(p.key)}"></i>
-              <span class="lbl">{p.key} <span class="sub">{p.name}</span></span>
-            </button>
-          {/each}
-        </section>
-
-        <section>
-          <h4>Status</h4>
-          {#each STATUSES as s (s)}
-            <button class="opt" class:on={store.isFiltered("statuses", s)} class:ex={store.isExcluded("status", s)} onclick={() => pick(() => toggleStatus(s), "status", s)}>
-              <span class="box"></span>
-              <StatusGlyph status={s} size={12} />
-              <span class="lbl">{statusName(s)}</span>
-            </button>
-          {/each}
-        </section>
-
-        <section>
-          <h4>Priority</h4>
-          {#each [...PRIORITIES].reverse() as p (p)}
-            <button class="opt" class:on={store.isFiltered("priorities", p)} class:ex={store.isExcluded("priority", p)} onclick={() => pick(() => togglePriority(p), "priority", p)}>
-              <span class="box"></span>
-              <PriorityGlyph priority={p} />
-              <span class="lbl">{p === "none" ? "None" : statusName(p)}</span>
-            </button>
-          {/each}
-        </section>
-
-        <section>
-          <h4>Type</h4>
-          {#each ["issue", "pr"] as const as t (t)}
-            <button class="opt" class:on={store.isFiltered("types", t)} class:ex={store.isExcluded("type", t)} onclick={() => pick(() => toggleType(t), "type", t)}>
-              <span class="box"></span>
-              <span class="lbl">{t === "pr" ? "Pull requests" : "Issues"}</span>
-            </button>
-          {/each}
-        </section>
-
-        {#if store.cycles.length}
-          <section>
-            <h4>Cycle</h4>
-            {#each store.cycles as c (c.id)}
-              <button class="opt" class:on={store.isFiltered("cycles", c.id)} class:ex={store.isExcluded("cycle", c.id)} onclick={() => pick(() => toggleCycle(c.id), "cycle", c.id)}>
-                <span class="box"></span>
-                <span class="lbl">{c.name}{#if c.closed}<span class="sub">closed</span>{/if}</span>
-              </button>
-            {/each}
-          </section>
-        {/if}
-
-        {#if store.epics.length}
-          <section>
-            <h4>Epic</h4>
-            {#each store.epics.filter((e) => !e.archived) as e (e.id)}
-              <button class="opt" class:on={store.isFiltered("epics", e.id)} class:ex={store.isExcluded("epic", e.id)} onclick={() => pick(() => toggleEpic(e.id), "epic", e.id)}>
-                <span class="box"></span>
-                <span class="ek">{e.key}</span>
-                <span class="lbl ell" title={e.title}>{e.title}</span>
-              </button>
-            {/each}
-          </section>
-        {/if}
-
-        <section>
-          <h4>Assignee</h4>
-          <button class="opt" class:on={store.filters.unassigned} onclick={() => (store.filters.unassigned = !store.filters.unassigned)}>
-            <span class="box"></span>
-            <span class="lbl"><span class="sub">—</span> Unassigned</span>
-          </button>
-          {#each assigneeIds as id (id)}
-            <button class="opt" class:on={store.isFiltered("assignees", id)} class:ex={store.isExcluded("assignee", id)} onclick={() => pick(() => toggleAssignee(id), "assignee", id)}>
-              <span class="box"></span>
-              <Avatar userId={id} size={16} />
-              <span class="lbl">{assigneeLabel(id)}</span>
-            </button>
-          {/each}
-        </section>
-
-        <section>
-          <h4>Agent</h4>
-          <button class="opt" class:on={store.filters.claimed === "claimed"} onclick={() => (store.filters.claimed = store.filters.claimed === "claimed" ? "" : "claimed")}>
-            <span class="box"></span>
-            <span class="lbl">Claimed by an agent</span>
-          </button>
-          <button class="opt" class:on={store.filters.claimed === "unclaimed"} onclick={() => (store.filters.claimed = store.filters.claimed === "unclaimed" ? "" : "unclaimed")}>
-            <span class="box"></span>
-            <span class="lbl">Unclaimed</span>
-          </button>
-          {#each agentNames as a (a)}
-            <button class="opt" class:on={store.isFiltered("agents", a)} class:ex={store.isExcluded("agent", a)} onclick={() => pick(() => toggleAgent(a), "agent", a)}>
-              <span class="box"></span>
-              <i class="swatch" style="background:{agentColor(a)}"></i>
-              <span class="lbl">{a}</span>
-            </button>
-          {/each}
-          {#if agentStates.length}
-            <p class="divider">Agent state</p>
-            {#each agentStates as s (s)}
-              <button class="opt" class:on={store.isFiltered("agentStates", s)} class:ex={store.isExcluded("agentState", s)} onclick={() => pick(() => toggleAgentState(s), "agentState", s)}>
-                <span class="box"></span>
-                <span class="lbl">{s}</span>
-              </button>
-            {/each}
-          {/if}
-        </section>
-
-        {#if labels.length}
-          <section class="wide">
-            <h4>Label</h4>
-            <div class="wrap-chips">
-              {#each labels as l (l)}
-                <button class="chip-label pick" class:on={store.isFiltered("labels", l)} class:ex={store.isExcluded("label", l)} onclick={() => pick(() => toggleLabel(l), "label", l)}>
-                  <i style="background:{labelColor(l)}"></i>{l}
+        <div class="search">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.5" d="M7 12.5a5.5 5.5 0 1 0 0-11 5.5 5.5 0 0 0 0 11zm4-1.5 3.5 3.5" /></svg>
+          <input bind:this={firstEl} bind:value={query} placeholder="Find a filter or value…" aria-label="Find a filter" />
+          {#if query}<button class="clear-x" aria-label="Clear filter search" onclick={() => (query = "")}>×</button>{/if}
+        </div>
+        <div class="panel-body">
+          {#if !showAll}
+            <nav class="cats" aria-label="Filter groups">
+              {#each sections as [id, label] (id)}
+                <button class="cat" class:on={section === id} onclick={() => (section = id)}>
+                  {label}{#if sectionCount(id)}<span class="cat-n">{sectionCount(id)}</span>{/if}
                 </button>
               {/each}
+            </nav>
+          {/if}
+          <div class="choices">
+            <div class="mode-row">
+              <div class="mode" role="group" aria-label="Filter mode">
+                <button class:on={mode === "include"} aria-pressed={mode === "include"} onclick={() => (mode = "include")}>Include</button>
+                <button class:on={mode === "exclude"} aria-pressed={mode === "exclude"} onclick={() => (mode = "exclude")}>Exclude</button>
+              </div>
+              <span class="mode-hint">{mode === "include" ? "Picks narrow the board." : "Picks are hidden from the board."}</span>
             </div>
-          </section>
-        {/if}
-      </div>
 
-      <div class="foot">
-        <span class="hint">{matchCount} of {store.issues.length} issues match</span>
-        <span class="grow"></span>
-        <button class="foot-btn" disabled={!store.hasFilters} onclick={clearAll}>Clear all</button>
-        <button class="foot-btn primary" onclick={() => (open = false)}>Done</button>
+            <div class="grid">
+              {#if showAll || section === "project"}
+                <section>
+                  <h4>Project</h4>
+                  {#each store.projects.filter((p) => !p.archived && (!showAll || (`${p.key} ${p.name}`.toLowerCase().includes(query.toLowerCase())))) as p (p.id)}
+                    <button class="opt" class:on={store.isFiltered("projects", p.key)} class:ex={store.isExcluded("project", p.key)} onclick={() => pick(() => toggleProject(p.key), "project", p.key)}>
+                      <span class="box"></span><i class="swatch" style="background:{projectColor(p.key)}"></i>
+                      <span class="lbl">{p.key} <span class="sub">{p.name}</span></span>
+                    </button>
+                  {/each}
+                </section>
+              {/if}
+              {#if showAll || section === "status"}
+                <section>
+                  <h4>Status</h4>
+                  {#each STATUSES as s (s)}
+                    <button class="opt" class:on={store.isFiltered("statuses", s)} class:ex={store.isExcluded("status", s)} onclick={() => pick(() => toggleStatus(s), "status", s)}>
+                      <span class="box"></span><StatusGlyph status={s} size={13} /><span class="lbl">{statusName(s)}</span>
+                    </button>
+                  {/each}
+                </section>
+              {/if}
+              {#if showAll || section === "flags"}
+                <section>
+                  <h4>Attention</h4>
+                  <button class="opt" class:on={store.filters.blocked} onclick={() => (store.filters.blocked = !store.filters.blocked)}>
+                    <span class="box"></span><span class="lbl">Blocked by an issue or claim</span>
+                  </button>
+                  <button class="opt" class:on={store.filters.has_pr} onclick={() => (store.filters.has_pr = !store.filters.has_pr)}>
+                    <span class="box"></span><span class="lbl">Has a linked pull request</span>
+                  </button>
+                </section>
+              {/if}
+              {#if showAll || section === "priority"}
+                <section>
+                  <h4>Priority</h4>
+                  {#each [...PRIORITIES].reverse() as p (p)}
+                    <button class="opt" class:on={store.isFiltered("priorities", p)} class:ex={store.isExcluded("priority", p)} onclick={() => pick(() => togglePriority(p), "priority", p)}>
+                      <span class="box"></span><PriorityGlyph priority={p} /><span class="lbl">{p === "none" ? "None" : statusName(p)}</span>
+                    </button>
+                  {/each}
+                </section>
+              {/if}
+              {#if showAll || section === "type"}
+                <section>
+                  <h4>Type</h4>
+                  {#each ["issue", "pr"] as const as t (t)}
+                    <button class="opt" class:on={store.isFiltered("types", t)} class:ex={store.isExcluded("type", t)} onclick={() => pick(() => toggleType(t), "type", t)}>
+                      <span class="box"></span><span class="lbl">{t === "pr" ? "Pull requests" : "Issues"}</span>
+                    </button>
+                  {/each}
+                </section>
+              {/if}
+              {#if (showAll || section === "cycle") && store.cycles.length}
+                <section>
+                  <h4>Cycle</h4>
+                  {#each store.cycles as c (c.id)}
+                    <button class="opt" class:on={store.isFiltered("cycles", c.id)} class:ex={store.isExcluded("cycle", c.id)} onclick={() => pick(() => toggleCycle(c.id), "cycle", c.id)}>
+                      <span class="box"></span><span class="lbl">{c.name}{#if c.closed}<span class="sub">closed</span>{/if}</span>
+                    </button>
+                  {/each}
+                </section>
+              {/if}
+              {#if (showAll || section === "epic") && store.epics.length}
+                <section>
+                  <h4>Epic</h4>
+                  {#each store.epics.filter((e) => !e.archived) as e (e.id)}
+                    <button class="opt" class:on={store.isFiltered("epics", e.id)} class:ex={store.isExcluded("epic", e.id)} onclick={() => pick(() => toggleEpic(e.id), "epic", e.id)}>
+                      <span class="box"></span><span class="ek">{e.key}</span><span class="lbl ell" title={e.title}>{e.title}</span>
+                    </button>
+                  {/each}
+                </section>
+              {/if}
+              {#if showAll || section === "assignee"}
+                <section>
+                  <h4>Assignee</h4>
+                  <button class="opt" class:on={store.filters.unassigned} onclick={() => (store.filters.unassigned = !store.filters.unassigned)}>
+                    <span class="box"></span><span class="lbl"><span class="sub">—</span> Unassigned</span>
+                  </button>
+                  {#each assigneeIds as id (id)}
+                    <button class="opt" class:on={store.isFiltered("assignees", id)} class:ex={store.isExcluded("assignee", id)} onclick={() => pick(() => toggleAssignee(id), "assignee", id)}>
+                      <span class="box"></span><Avatar userId={id} size={16} /><span class="lbl">{assigneeLabel(id)}</span>
+                    </button>
+                  {/each}
+                </section>
+              {/if}
+              {#if showAll || section === "agent"}
+                <section>
+                  <h4>Agent</h4>
+                  <button class="opt" class:on={store.filters.claimed === "claimed"} onclick={() => (store.filters.claimed = store.filters.claimed === "claimed" ? "" : "claimed")}>
+                    <span class="box"></span><span class="lbl">Claimed by an agent</span>
+                  </button>
+                  <button class="opt" class:on={store.filters.claimed === "unclaimed"} onclick={() => (store.filters.claimed = store.filters.claimed === "unclaimed" ? "" : "unclaimed")}>
+                    <span class="box"></span><span class="lbl">Unclaimed</span>
+                  </button>
+                  {#each agentNames as a (a)}
+                    <button class="opt" class:on={store.isFiltered("agents", a)} class:ex={store.isExcluded("agent", a)} onclick={() => pick(() => toggleAgent(a), "agent", a)}>
+                      <span class="box"></span><i class="swatch" style="background:{agentColor(a)}"></i><span class="lbl">{a}</span>
+                    </button>
+                  {/each}
+                  {#if agentStates.length}
+                    <p class="divider">Agent state</p>
+                    {#each agentStates as st (st)}
+                      <button class="opt" class:on={store.isFiltered("agentStates", st)} class:ex={store.isExcluded("agentState", st)} onclick={() => pick(() => toggleAgentState(st), "agentState", st)}>
+                        <span class="box"></span><span class="lbl">{st}</span>
+                      </button>
+                    {/each}
+                  {/if}
+                </section>
+              {/if}
+              {#if (showAll || section === "label") && labels.length}
+                <section class="wide">
+                  <h4>Label</h4>
+                  <div class="wrap-chips">
+                    {#each labels as l (l)}
+                      <button class="chip-label pick" class:on={store.isFiltered("labels", l)} class:ex={store.isExcluded("label", l)} onclick={() => pick(() => toggleLabel(l), "label", l)}>
+                        <i style="background:{labelColor(l)}"></i>{l}
+                      </button>
+                    {/each}
+                  </div>
+                </section>
+              {/if}
+            </div>
+          </div>
+        </div>
+        <div class="foot">
+          <span class="hint">{matchCount} of {store.issues.length} issues match</span>
+          <span class="grow"></span>
+          <button class="foot-btn" disabled={!store.hasFilters} onclick={clearAll}>Clear all</button>
+          <button class="foot-btn primary" onclick={() => (open = false)}>Show {matchCount} results</button>
+        </div>
       </div>
-    </div>
-  {/if}
+    {/if}
   </div>
 
   {#if chips.length}
     <div class="active" aria-label="Active filters">
       {#each chips as chip (chip.id)}
         <button class="chip" class:not={chip.not} onclick={chip.remove} title="Remove {chip.label}">
-          {#if chip.tint}<i style="background:{chip.tint}"></i>{/if}
-          {chip.label}
-          <span class="x" aria-hidden="true">×</span>
+          {#if chip.tint}<i style="background:{chip.tint}"></i>{/if}{chip.label}<span class="x" aria-hidden="true">×</span>
         </button>
       {/each}
       <button class="clear-all" onclick={clearAll}>Clear all</button>

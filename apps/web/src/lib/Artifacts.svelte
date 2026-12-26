@@ -214,13 +214,12 @@
   </h3>
 
   <div class="upload">
+    <label class="drop" role="button" tabindex="0" ondragover={(e) => e.preventDefault()} ondrop={(e) => { e.preventDefault(); const f = e.dataTransfer?.files?.[0]; if (f) { file = f; const inferred = inferKind(f.name); if (inferred) kind = inferred; } }}>
+      <input bind:this={fileEl} class="file-input" type="file" aria-label="Artifact file" onchange={pick} />
+      <span class="drop-ic" aria-hidden="true"><svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M8 10.5v-8M4.8 5.5 8 2.3l3.2 3.2M2.5 10.5v2a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1v-2"/></svg></span>
+      <span class="clip"><b>{file ? file.name : "Choose a file"}</b><span class="faint">{file ? `${Math.max(1, Math.round(file.size / 1024))} KB · click to change` : "or drop it here"}</span></span>
+    </label>
     <div class="up-row">
-      <input
-        bind:this={fileEl}
-        type="file"
-        aria-label="Artifact file"
-        onchange={pick}
-      />
       <select class="field kind" bind:value={kind} aria-label="Artifact kind">
         {#each ARTIFACT_KINDS as k (k)}
           <option value={k}>{k}</option>

@@ -13,6 +13,7 @@
     type IssuePatch,
     type LinkKind,
     type IssueDispatchRecord,
+    type ReviewRequest,
   } from "@breadboard/api-client";
   import { ago, api, claimStale, errMsg, store, statusName } from "./store.svelte";
   import { renderMarkdown } from "./markdown";
@@ -27,6 +28,7 @@
   import IssueSessions from "./IssueSessions.svelte";
   import { agentColor, labelColor, projectColor } from "./ui/colors";
   import ReviewPanel from "./ReviewPanel.svelte";
+  import { linkedPrs, prHrefForNumber } from "./prLinks";
 
   // The issue's fields come straight from the store, so a drag on the board,
   // a live event from someone else, or a refused save (which leaves the store
@@ -65,6 +67,19 @@
   let linkKind = $state<LinkKind>("blocks");
   let linkTarget = $state("");
   let linkBusy = $state(false);
+  let showHistory = $state(false);
+  let reviewRequests = $state<ReviewRequest[]>([]);
+  let tabs = $state<Record<string, string>>({});
+  const activeTab = $derived(tabs[store.selectedKey ?? ""] ?? "overview");
+  function setTab(t: string) { if (store.selectedKey) tabs[store.selectedKey] = t; }
+  const prLinks = $derived.by(() => {
+    if (!issue) return [];
+    const extra = [
+      ...(claim ? [{ url: claim.pr_url, number: claim.pr_number, provider: issue.provider, repo: claim.repo ?? issue.forgejo_ref?.repo ?? null }] : []),
+      ...reviewRequests.map((r) => ({ url: r.pr_url, number: r.pr_number, provider: issue.provider, repo: r.pr_repo ?? issue.forgejo_ref?.repo ?? null })),
+    ];
+    return linkedPrs(issue, extra, (id) => store.findIssue(id));
+  });
 
   const POINTS = [1, 2, 3, 5, 8, 13];
   const manualLinkKinds: LinkKind[] = ["blocks", "blocked-by", "relates-to"];
@@ -79,10 +94,11 @@
   async function load(key: string) {
     loading = true;
     try {
-      const [d, a, disp] = await Promise.all([
+      const [d, a, disp, rv] = await Promise.all([
         api.getIssue(key),
         api.getActivity(key).catch(() => [] as ActivityEntry[]),
         api.getIssueDispatch(key).catch(() => ({ dispatch: null })),
+        api.listIssueReviews(key).catch(() => [] as ReviewRequest[]),
       ]);
       // A slower response for an issue you've already left must not land
       // in this panel.
@@ -91,6 +107,7 @@
       comments = d.comments;
       activity = a;
       dispatchRecord = disp.dispatch;
+      reviewRequests = rv;
       loadedKey = key;
     } catch {
       if (store.selectedKey === key) store.flash(`Couldn't load ${key}`);
@@ -125,6 +142,10 @@
   $effect(() => {
     const t = store.issueTick;
     if (t.n && t.key === store.selectedKey && t.key === loadedKey) void load(t.key);
+  });
+  $effect(() => {
+    void store.reviewTick;
+    if (store.selectedKey && store.selectedKey === loadedKey) void load(store.selectedKey);
   });
 
   // Keep the title draft in step with the store unless you're typing in it.
@@ -452,6 +473,12 @@
     <header>
       {#if issue}<StatusGlyph status={issue.status} />{/if}
       <span class="key">{store.selectedKey}</span>
+      {#each prLinks as pr (pr.url)}
+        <a class="pull" href={pr.url} target="_blank" rel="noopener noreferrer" title="Open {pr.label} in a new tab">
+          <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><circle cx="4" cy="3.5" r="1.8" fill="none" stroke="currentColor" stroke-width="1.5" /><circle cx="4" cy="12.5" r="1.8" fill="none" stroke="currentColor" stroke-width="1.5" /><circle cx="12" cy="12.5" r="1.8" fill="none" stroke="currentColor" stroke-width="1.5" /><path d="M4 5.3v5.4M12 10.7V6.5a2 2 0 0 0-2-2H7.5m1.5-2-2 2 2 2" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" /></svg>
+          {pr.label}
+        </a>
+      {/each}
       {#if issue?.forgejo_ref}
         <span class="sync" title={`Synced with ${providerName(issue?.provider)}`}>
           <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 6.5A5 5 0 0 1 12.2 4.5M13 9.5A5 5 0 0 1 3.8 11.5M12.5 2v2.8H9.7M3.5 14v-2.8h2.8" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" /></svg>
@@ -491,81 +518,68 @@
     {#if !issue}
       <p class="dim pad">{loading ? "Loading…" : "This issue isn't available."}</p>
     {:else}
-      <div class="body">
+      <div class="dhead">
         <textarea
-          class="title"
+          class="title title-in"
           rows="1"
           bind:this={titleEl}
           bind:value={titleDraft}
           aria-label="Title"
           onfocus={() => (titleFocused = true)}
           onblur={saveTitle}
-          onkeydown={(e) => {
-            if (e.key === "Enter") {
-              e.preventDefault();
-              e.currentTarget.blur();
-            }
-          }}
+          onkeydown={(e) => { if (e.key === "Enter") { e.preventDefault(); e.currentTarget.blur(); } }}
         ></textarea>
 
-        <div class="props">
-          <span class="pl">Status</span>
-          <Menu items={statusItems} triggerClass="pv">
-            {#snippet trigger()}<StatusGlyph status={issue.status} />{statusName(issue.status)}{/snippet}
+        <div class="chips">
+          <Menu items={statusItems} triggerClass="prop-chip">
+            {#snippet trigger()}<StatusGlyph status={issue.status} size={13} />{statusName(issue.status)}{/snippet}
           </Menu>
-          <span class="pl">Priority</span>
-          <Menu items={priorityItems} triggerClass="pv">
-            {#snippet trigger()}<PriorityGlyph priority={issue.priority} />{#if issue.priority === "none"}<span class="dim">No priority</span>{:else}{statusName(issue.priority)}{/if}{/snippet}
+          <Menu items={priorityItems} triggerClass="prop-chip">
+            {#snippet trigger()}<PriorityGlyph priority={issue.priority} size={13} />{#if issue.priority === "none"}Priority{:else}{statusName(issue.priority)}{/if}{/snippet}
           </Menu>
-
-          <span class="pl">Assignee</span>
-          <Menu items={assigneeItems} triggerClass="pv">
+          <Menu items={assigneeItems} triggerClass="prop-chip">
             {#snippet trigger()}
-              {#if issue.assignee_id == null}<span class="dim">Unassigned</span>
-              {:else}<Avatar userId={issue.assignee_id} size={18} />{issue.assignee_id === store.me?.id ? store.me?.login : `User #${issue.assignee_id}`}{/if}
+              {#if issue.assignee_id == null}Assignee{:else}<Avatar userId={issue.assignee_id} size={17} />{issue.assignee_id === store.me?.id ? store.me?.login : `User #${issue.assignee_id}`}{/if}
             {/snippet}
           </Menu>
-          <span class="pl">Points</span>
-          <Menu items={pointItems} triggerClass="pv">
-            {#snippet trigger()}{#if issue.estimate == null}<span class="dim">No estimate</span>{:else}{issue.estimate} {issue.estimate === 1 ? "pt" : "pts"}{/if}{/snippet}
+          <Menu items={pointItems} triggerClass="prop-chip">
+            {#snippet trigger()}{#if issue.estimate == null}Points{:else}{issue.estimate} {issue.estimate === 1 ? "pt" : "pts"}{/if}{/snippet}
           </Menu>
-
-          <span class="pl">Project</span>
-          <Menu items={projectItems} triggerClass="pv" filter>
-            {#snippet trigger()}<span class="pj" style="background:{projectColor(project?.key ?? '?')}">{(project?.key ?? "?")[0]}</span><span class="tx">{project?.name ?? "?"}</span>{/snippet}
+          <Menu items={projectItems} triggerClass="prop-chip" filter>
+            {#snippet trigger()}<span class="dot" style="--c:{projectColor(project?.key ?? '?')}"></span><span>{project?.name ?? "?"}</span>{/snippet}
           </Menu>
-          <span class="pl">Cycle</span>
-          <Menu items={cycleItems} triggerClass="pv">
-            {#snippet trigger()}{#if selectedCycle}<Ring done={cycleDone} total={cycleTotal} size={15} /><span class="tx">{selectedCycle.name}</span>{:else}<span class="dim">No cycle</span>{/if}{/snippet}
+          <Menu items={cycleItems} triggerClass="prop-chip">
+            {#snippet trigger()}{#if selectedCycle}<Ring done={cycleDone} total={cycleTotal} size={14} /><span>{selectedCycle.name}</span>{:else}Cycle{/if}{/snippet}
           </Menu>
-
-          <span class="pl">Epic</span>
-          <div class="span3">
-            <Menu items={epicItems} triggerClass="pv" filter>
-              {#snippet trigger()}{#if selectedEpic}<span class="ek">{selectedEpic.key}</span><span class="tx">{selectedEpic.title}</span>{:else}<span class="dim">No epic</span>{/if}{/snippet}
-            </Menu>
-          </div>
-
-          <span class="pl">Labels</span>
-          <div class="span3 labels">
-            {#each issue.labels as l (l)}
-              <span class="chip-label lab"><i style="background:{labelColor(l)}"></i>{l}<button aria-label="Remove label {l}" onclick={() => removeLabel(l)}>×</button></span>
-            {/each}
-            <input
-              class="addlab"
-              placeholder={issue.labels.length ? "+ label" : "Add labels"}
-              bind:value={labelDraft}
-              onkeydown={(e) => {
-                if (e.key === "Enter" || e.key === ",") {
-                  e.preventDefault();
-                  addLabel();
-                }
-              }}
-              onblur={addLabel}
-            />
-          </div>
+          <Menu items={epicItems} triggerClass="prop-chip" filter>
+            {#snippet trigger()}{#if selectedEpic}<span>{selectedEpic.key}</span>{:else}Epic{/if}{/snippet}
+          </Menu>
+          {#each issue.labels as l (l)}
+            <span class="chip-label lab">{l}<button aria-label="Remove label {l}" onclick={() => removeLabel(l)}>×</button></span>
+          {/each}
+          <input
+            class="addlab"
+            placeholder="+ label"
+            aria-label="Add labels"
+            bind:value={labelDraft}
+            onkeydown={(e) => { if (e.key === "Enter" || e.key === ",") { e.preventDefault(); addLabel(); } }}
+            onblur={addLabel}
+          />
         </div>
+      </div>
 
+      <nav class="dtabs" role="tablist" aria-label="Issue sections">
+        <button role="tab" class:sel={activeTab === "overview"} aria-selected={activeTab === "overview"} onclick={() => setTab("overview")}>Overview</button>
+        <button role="tab" class:sel={activeTab === "agent"} aria-selected={activeTab === "agent"} onclick={() => setTab("agent")}>Agent{#if claim}<span class="tab-dot"></span>{/if}</button>
+        <button role="tab" class:sel={activeTab === "review"} aria-selected={activeTab === "review"} onclick={() => setTab("review")}>Review{#if reviewRequests.some((r) => r.state !== "approved")}<span class="ct">{reviewRequests.filter((r) => r.state !== "approved").length}</span>{/if}</button>
+        <button role="tab" class:sel={activeTab === "evidence"} aria-selected={activeTab === "evidence"} onclick={() => setTab("evidence")}>Evidence</button>
+        <button role="tab" class:sel={activeTab === "code"} aria-selected={activeTab === "code"} onclick={() => setTab("code")}>Code</button>
+      </nav>
+
+      <div class="body">
+        {#if activeTab === "overview"}
+        {/if}
+        {#if activeTab === "agent"}
         <section class="sec agent-sec" class:claimed={!!claim} style={claim ? `--agent:${agentColor(claim.agent_name)}` : undefined}>
           <h3>
             Agent
@@ -750,12 +764,15 @@
           </section>
         {/if}
 
-        <ReviewPanel issueKey={issue.key} />
-
-        <UsageStats issueKey={issue.key} compact />
-
-        <Commits issueKey={issue.key} />
-
+        {/if}
+        {#if activeTab === "review"}
+          <ReviewPanel issueKey={issue.key} />
+        {/if}
+        {#if activeTab === "code"}
+          <UsageStats issueKey={issue.key} compact />
+          <Commits issueKey={issue.key} />
+        {/if}
+        {#if activeTab === "overview"}
         {#if selectedEpic?.description?.trim()}
           <p class="epic-desc"><span class="ek">{selectedEpic.key}</span> {selectedEpic.description}</p>
         {/if}
@@ -821,10 +838,14 @@
           {/if}
         </section>
 
-        <Artifacts issueKey={issue.key} {comments} />
+        {/if}
+        {#if activeTab === "evidence"}
+          <Artifacts issueKey={issue.key} {comments} />
+        {/if}
+        {#if activeTab === "overview"}
 
         <section class="sec">
-          <h3>Activity</h3>
+          <h3>Comments <span class="grow"></span><button class="btn ghost sm" onclick={() => (showHistory = !showHistory)}>{showHistory ? "Hide history" : `Show history (${activity.length})`}</button></h3>
           <div class="tl">
             {#each timeline as e, i (i)}
               {#if e.c}
@@ -832,7 +853,7 @@
                   <div class="cm-h"><b>{author(e.c)}</b>{#if e.c.source_provider}<span class="via">via {providerName(e.c.source_provider)}</span>{:else if e.c.external_id}<span class="via">via {providerName(issue?.provider)}</span>{/if}<time title={new Date(e.at).toLocaleString()}>{when(e.at)}</time></div>
                   <div class="md">{@html renderMarkdown(e.c.body)}</div>
                 </div>
-              {:else if e.a}
+              {:else if e.a && showHistory}
                 <div class="ev">
                   {#if e.a.field === "created"}
                     <b>{who(e.a)}</b> created this issue
@@ -873,6 +894,7 @@
             </div>
           </div>
         </section>
+        {/if}
       </div>
 
       {#if confirmingDelete}

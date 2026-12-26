@@ -5,9 +5,8 @@
   import Sidebar from "./lib/Sidebar.svelte";
   import TopBar from "./lib/TopBar.svelte";
   import Board from "./lib/Board.svelte";
-  import Backlog from "./lib/Backlog.svelte";
-  import Roadmap from "./lib/Roadmap.svelte";
   import Approvals from "./lib/Approvals.svelte";
+  import Reviews from "./lib/Reviews.svelte";
   import Agents from "./lib/Agents.svelte";
   import Chat from "./lib/Chat.svelte";
   import Inbox from "./lib/Inbox.svelte";
@@ -99,8 +98,7 @@
 
   const tabs: { v: View; label: string }[] = [
     { v: "board", label: "Board" },
-    { v: "backlog", label: "Backlog" },
-    { v: "roadmap", label: "Roadmap" },
+    { v: "reviews", label: "Reviews" },
     { v: "approvals", label: "Approvals" },
     { v: "agents", label: "Agents" },
     { v: "chat", label: "Chat" },
@@ -166,10 +164,8 @@
       <div class="view">
         {#if store.view === "board"}
           <Board />
-        {:else if store.view === "backlog"}
-          <Backlog />
-        {:else if store.view === "roadmap"}
-          <Roadmap />
+        {:else if store.view === "reviews"}
+          <Reviews />
         {:else if store.view === "approvals"}
           <Approvals />
         {:else if store.view === "agents"}

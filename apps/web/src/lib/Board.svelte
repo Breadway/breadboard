@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from "svelte";
+  import { flip } from "svelte/animate";
   import { STATUSES, type Status } from "@breadboard/api-client";
   import { bare, isTyping, store, statusName } from "./store.svelte";
   import Card from "./Card.svelte";
@@ -19,7 +20,8 @@
   // freshest completions visible. Done otherwise grows without bound since
   // issues never leave it; the full history is still one click away in Backlog.
   const all = $derived(STATUSES.map((s) => store.byStatus(s)));
-  const columns = $derived(all.map((list, i) => (STATUSES[i] === "done" ? list.slice(0, DONE_LIMIT) : list)));
+  let allDone = $state(false);
+  const columns = $derived(all.map((list, i) => (STATUSES[i] === "done" && !allDone ? list.slice(0, DONE_LIMIT) : list)));
   const points = $derived(all.map((list) => list.reduce((a, i) => a + (i.estimate ?? 0), 0)));
 
   // A single explicitly selected cycle drives the strip; with several
@@ -105,7 +107,8 @@
     {#each STATUSES as status, ci (status)}
       {@const issues = columns[ci]}
       <section
-        class="col"
+        style="--c:var(--status-{status})"
+        class="lane"
         role="list"
         aria-label={statusName(status)}
         class:over={dragOver === status}
@@ -113,22 +116,25 @@
         ondragleave={(e) => { if (!(e.currentTarget as HTMLElement).contains(e.relatedTarget as Node)) dragOver = null; }}
         ondrop={(e) => drop(e, status)}
       >
-        <h2>
+        <div class="lh">
           <StatusGlyph {status} />
           {statusName(status)}
           <span class="ct">{all[ci].length}</span>
-          {#if points[ci]}<span class="pts">{points[ci]} pts</span>{/if}
+          {#if points[ci]}<span class="ct" style="opacity:.7">{points[ci]} pts</span>{/if}
+          <span class="grow"></span>
           <button class="add" title="New issue in {statusName(status)}" aria-label="New issue in {statusName(status)}" onclick={() => store.openPalette(status)}>+</button>
-        </h2>
+        </div>
         <div class="cards">
           {#each issues as issue, ri (issue.id)}
-            <Card {issue} keyboardSelected={kbActive && ci === col && ri === row} />
+            <div class="card-slot" animate:flip={{ duration: 260 }}>
+              <Card {issue} keyboardSelected={kbActive && ci === col && ri === row} />
+            </div>
           {:else}
             <p class="empty">{dragOver === status ? "Drop to move here" : "Nothing here"}</p>
           {/each}
           {#if status === "done" && all[ci].length > DONE_LIMIT}
-            <button class="more" onclick={() => (store.view = "backlog")}>
-              {all[ci].length - DONE_LIMIT} more in Backlog
+            <button class="more" onclick={() => (allDone = !allDone)}>
+              {allDone ? "Show fewer" : `Show ${all[ci].length - DONE_LIMIT} more`}
             </button>
           {/if}
         </div>

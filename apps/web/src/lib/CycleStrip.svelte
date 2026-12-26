@@ -27,38 +27,36 @@
   const isFilter = $derived(store.isFiltered("cycles", cycle.id));
 </script>
 
-<section class="cyc" aria-label="Cycle progress">
-  <div class="name">
-    <Ring done={done} total={issues.length} />
-    <h2>{cycle.name}</h2>
-    {#if !isFilter}
-      <button class="focus" onclick={() => store.setOnlyFilter("cycles", cycle.id)}>Show only this cycle</button>
-    {/if}
+<section class="card-box strip" aria-label="Cycle progress">
+  <div class="row" style="gap:12px;flex-wrap:nowrap">
+    <Ring done={done} total={issues.length} size={34} />
+    <div>
+      <h2>{cycle.name}</h2>
+      <div class="faint">{fmt(cycle.starts_on)} to {fmt(cycle.ends_on)} &middot;
+        {#if cycle.closed}closed{:else if daysLeft < 0}{-daysLeft} {-daysLeft === 1 ? "day" : "days"} over{:else}{daysLeft} {daysLeft === 1 ? "day" : "days"} left{/if}
+      </div>
+    </div>
   </div>
-  <div class="dates">
-    {fmt(cycle.starts_on)} → {fmt(cycle.ends_on)} ·
-    {#if cycle.closed}closed
-    {:else if daysLeft < 0}<span class="late">{-daysLeft} {-daysLeft === 1 ? "day" : "days"} over</span>
-    {:else}<span class="left">{daysLeft} {daysLeft === 1 ? "day" : "days"} left</span>{/if}
-  </div>
-  <div class="stack">
-    <div class="sbar">
+  <div class="grow" style="min-width:220px">
+    <div class="bar">
       {#each STATUSES as s, i (s)}
         {#if counts[i]}<i style="flex:{counts[i]};background:var(--status-{s})" title="{counts[i]} {s}"></i>{/if}
       {/each}
-      {#if !issues.length}<i class="none"></i>{/if}
     </div>
     <div class="legend">
       {#each STATUSES as s, i (s)}
-        {#if counts[i]}<span><i style="background:var(--status-{s})"></i>{statusName(s)} <em>{counts[i]}</em></span>{/if}
+        {#if counts[i]}<span><i class="dot" style="--c:var(--status-{s})"></i>{statusName(s)} {counts[i]}</span>{/if}
       {/each}
       {#if !issues.length}<span>No issues in this cycle yet</span>{/if}
     </div>
   </div>
-  <div class="big">
-    <b>{done}<small> / {issues.length}</small></b>
-    <span>{ptsAll ? `${ptsDone} of ${ptsAll} pts done` : "done"}</span>
+  <div>
+    <div class="big">{done} <small>/ {issues.length}</small></div>
+    <div class="faint">{ptsAll ? `${ptsDone} of ${ptsAll} pts done` : "done"}</div>
   </div>
+  {#if !isFilter}
+    <button class="focus ghost tiny" onclick={() => store.setOnlyFilter("cycles", cycle.id)}>Show only this cycle</button>
+  {/if}
 </section>
 
 <style>
