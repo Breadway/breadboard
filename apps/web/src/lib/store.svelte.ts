@@ -271,6 +271,8 @@ class Store {
   #chatRoomsApplied = 0;
   #everLive = false;
   #issuesGen = 0;
+  incompleteOffset = $state<number | null>(null);
+  #deleting = new Set<string>();
   #retry: ReturnType<typeof setTimeout> | undefined;
   #retryDelay = 1000;
   #toastTimer: ReturnType<typeof setTimeout> | undefined;
@@ -998,6 +1000,7 @@ class Store {
     // First page paints the board; the rest of the history fills in behind it
     // so a 2.5MB snapshot never blocks startup (BB-124).
     const gen = ++this.#issuesGen;
+    this.incompleteOffset = null;
     const [issues, projects, cycles, epics] = await Promise.all([
       api.listIssues({ limit: ISSUE_PAGE }),
       api.listProjects(),
@@ -1013,21 +1016,29 @@ class Store {
   }
 
   async #fillIssues(gen: number, start: number) {
+    let offset = start;
     try {
-      for (let offset = start; ; offset += ISSUE_PAGE) {
+      for (;; offset += ISSUE_PAGE) {
         const page = await api.listIssues({ limit: ISSUE_PAGE, offset });
         if (gen !== this.#issuesGen) return;
         if (!page.length) return;
         // Merge by id so a live event that landed while this page was in
         // flight is not overwritten by the older snapshot.
         const known = new Set(this.issues.map((i) => i.id));
-        const fresh = page.filter((i) => !known.has(i.id));
+        const fresh = page.filter((i) => !known.has(i.id) && !this.#deleting.has(i.key));
         if (fresh.length) this.issues = [...this.issues, ...fresh];
         if (page.length < ISSUE_PAGE) return;
       }
     } catch {
-      // The next SSE reconnect reloads everything.
+      if (gen === this.#issuesGen) this.incompleteOffset = offset;
     }
+  }
+
+  retryIssues() {
+    const offset = this.incompleteOffset;
+    if (offset === null) return;
+    this.incompleteOffset = null;
+    void this.#fillIssues(this.#issuesGen, offset);
   }
 
   /** Refresh the approvals badge without opening the page. */
@@ -1149,6 +1160,7 @@ class Store {
         this.chatTick++;
         break;
       case "card.deleted":
+        this.#deleting.delete(ev.key);
         this.issues = this.issues.filter((i) => i.key !== ev.key);
         if (this.selectedKey === ev.key) this.selectedKey = null;
         break;
@@ -1266,15 +1278,22 @@ class Store {
   }
 
   async remove(key: string) {
-    const snapshot = this.issues;
+    if (this.#deleting.has(key)) return;
+    const removed = this.issueByKey(key);
+    const gen = this.#issuesGen;
+    this.#deleting.add(key);
     this.issues = this.issues.filter((i) => i.key !== key);
     if (this.selectedKey === key) this.selectedKey = null;
     try {
       await api.deleteIssue(key);
+      this.issues = this.issues.filter((i) => i.key !== key);
       this.info(`Deleted ${key}`);
     } catch (e) {
-      this.issues = snapshot;
+      if (removed && gen === this.#issuesGen && this.#deleting.has(key) &&
+          !this.issues.some((i) => i.id === removed.id || i.key === key)) this.#upsert(removed);
       this.flash(`Couldn't delete ${key}: ${errMsg(e)}`);
+    } finally {
+      this.#deleting.delete(key);
     }
   }
 
