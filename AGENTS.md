@@ -16,8 +16,8 @@ one, as the source of truth for the contract.
 
 ## Remotes
 
-- `origin`: Forgejo (`git.breadway.dev`), authoritative. Push here.
-- A GitHub push-mirror (as the sibling repos have) is not set up yet.
+- `origin`: GitHub (`https://github.com/Breadway/breadboard.git`), authoritative. Push and open PRs here.
+- `forgejo`: `git.breadway.dev`, a copy that is made from GitHub on a timer. Do not push or merge there.
 
 ## CI
 

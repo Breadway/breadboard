@@ -16,7 +16,7 @@ fix/<issue-number-or-short-name>
 ```
 
 Branch off `main`, push back into `main` when ready. Short-lived branches are
-deleted on merge. Push to `origin` (Forgejo).
+deleted on merge. Push to `origin` (GitHub).
 
 The server is deployed as a container from `main` (`packaging/`). Gated bakery
 workflows prepare CLI and desktop packages from main (dev), `vX.Y.Z-rc.N`
