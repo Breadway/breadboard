@@ -181,6 +181,8 @@ class Store {
   me = $state<User | null>(null);
   /** True for the instance owner; hides operator-only navigation. */
   isOwner = $state(false);
+  /** Logins of people on projects we share, by user id. */
+  people = $state<Record<number, string>>({});
   auth = $state<AuthState>("loading");
   authError = $state<string | null>(null);
   /** True when the server allows POST /auth/dev-login (local demos). */
@@ -1060,6 +1062,7 @@ class Store {
     this.projects = projects;
     this.cycles = cycles;
     this.epics = epics;
+    void this.#loadPeople(projects);
     if (issues.length === ISSUE_PAGE) void this.#fillIssues(gen, issues.length);
   }
 
@@ -1099,6 +1102,22 @@ class Store {
     }
   }
 
+  /** Names for the people on shared projects, so cards and issues do not have
+   *  to call them "User #5". Best-effort: a failure keeps the number. */
+  async #loadPeople(projects: Project[]) {
+    const shared = projects.filter((p) => p.member_count > 0 || p.owner_id !== this.me?.id);
+    const lists = await Promise.all(shared.map((p) => api.listShares(p.id).catch(() => [])));
+    const next: Record<number, string> = {};
+    for (const person of lists.flat()) next[person.user_id] = person.login;
+    this.people = next;
+  }
+
+  /** How to show a user: their login when we know it. */
+  personName(id: number): string {
+    if (id === this.me?.id) return this.me.login;
+    return this.people[id] ?? `User #${id}`;
+  }
+
   async loadSettings() {
     const [projects, repos, cycles] = await Promise.all([
       api.listProjects(),
@@ -1108,6 +1127,7 @@ class Store {
     this.projects = projects;
     this.repos = repos;
     this.cycles = cycles;
+    void this.#loadPeople(projects);
   }
 
   #connect() {

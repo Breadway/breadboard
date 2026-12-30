@@ -7,7 +7,7 @@ import { chromium } from "playwright";
 //           trapped, Escape closes, focus returns to the Release button.
 //   BB-200  /#KEY opens that issue on a cold load, a reload and a runtime
 //           hashchange.
-//   BB-203  the mobile bottom nav fits all seven tabs at 390 so Settings is
+//   BB-203  every bottom tab fits at 390, and Settings (the gear in the top bar) is
 //           reachable.
 //
 // Run against a scratch server:
@@ -178,11 +178,11 @@ try {
   }));
   assert.ok(
     nav.scrollWidth <= nav.clientWidth + 1,
-    `all seven tabs fit at 390 (scrollWidth ${nav.scrollWidth} <= clientWidth ${nav.clientWidth})`,
+    `every tab fits at 390 (scrollWidth ${nav.scrollWidth} <= clientWidth ${nav.clientWidth})`,
   );
 
-  const settingsTab = page.locator("nav.tabbar button", { hasText: "Settings" });
-  assert.equal(await settingsTab.count(), 1, "Settings is one of the bottom tabs");
+  const settingsTab = page.locator(".top").getByRole("button", { name: "Settings" });
+  assert.equal(await settingsTab.count(), 1, "Settings is in the top bar on a phone");
   const box = await settingsTab.boundingBox();
   assert.ok(box, "Settings has a box");
   assert.ok(
@@ -195,8 +195,8 @@ try {
   await page.locator(".stabs button", { hasText: "Cycles" }).click();
   await page.getByRole("heading", { name: /Cycles and releases/ }).waitFor({ timeout: 5000 });
   assert.ok(
-    await page.locator("nav.tabbar button.on", { hasText: "Settings" }).isVisible(),
-    "Settings is the active tab after tapping it",
+    await page.locator(".top .gear.on").isVisible(),
+    "Settings is marked as open after tapping it",
   );
 
   console.log("web-a11y browser check passed");

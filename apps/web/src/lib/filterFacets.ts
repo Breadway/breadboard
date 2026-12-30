@@ -83,7 +83,7 @@ export function facetOptions(key: FacetKey): FacetOption[] {
       const ids = [...new Set(store.issues.map((i) => i.assignee_id).filter((v): v is number => v != null))];
       if (store.me && !ids.includes(store.me.id)) ids.push(store.me.id);
       return [
-        ...ids.map((id) => listed("assignees", "assignee", id, id === store.me?.id ? "Assigned to me" : `User #${id}`)),
+        ...ids.map((id) => listed("assignees", "assignee", id, id === store.me?.id ? "Assigned to me" : store.personName(id))),
         single("none", "Unassigned", f.unassigned, (on) => (store.filters.unassigned = on)),
       ];
     }
