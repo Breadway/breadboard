@@ -37,6 +37,8 @@ async function open(options, login) {
 }
 
 async function fits(page, where) {
+  await page.evaluate(() => document.fonts.ready);
+  await page.waitForTimeout(250);
   const found = await page.evaluate(() => {
     // The share window covers a page whose own tabs scroll sideways.
     const root = document.querySelector(".share-modal") ?? document;
@@ -89,6 +91,14 @@ try {
     await shot(guest, `${size}-page`);
     await guest.getByLabel("Dev login name").fill(person);
     await guest.getByRole("button", { name: "Dev sign in" }).click();
+    await guest.getByRole("button", { name: `Join as ${person}` }).waitFor();
+    const members = async () => {
+      const list = await (await owner.context().request.get(`${base}/api/projects`)).json();
+      const shares = await owner.context().request.get(`${base}/api/projects/${list[0].id}/shares`);
+      return (await shares.json()).map((m) => m.login);
+    };
+    assert.ok(!(await members()).includes(person), "signing in does not join by itself");
+    await guest.getByRole("button", { name: `Join as ${person}` }).click();
     await guest.getByText("You're on Bread OS").waitFor();
     assert.equal(new URL(guest.url()).pathname, "/");
     const chat = size === "desktop" ? ".side .nav" : ".tabbar button";
@@ -96,6 +106,12 @@ try {
     await guest.locator(".room", { hasText: "bos" }).waitFor();
     assert.equal(await guest.evaluate(() => sessionStorage.length), 0, "nothing is left behind");
     await shot(guest, `${size}-joined`);
+
+    // Opening your own link again leads to the project.
+    await guest.goto(url);
+    await guest.getByRole("heading", { name: "You're already on Bread OS" }).waitFor();
+    await guest.getByRole("button", { name: "Open Bread OS" }).click();
+    await guest.locator(chat, { hasText: "Chat" }).waitFor();
 
     // The same link for someone else.
     const late = await open(options);
@@ -108,7 +124,7 @@ try {
 
     // A cancelled link, opened by someone already signed in.
     await share();
-    assert.ok(await owner.locator(".share-list", { hasText: person }).count(), "the new person is listed");
+    await owner.locator(".share-row", { hasText: `@${person}` }).waitFor();
     const cancelled = await make();
     const signedIn = await open(options, `other-${size}`);
     await signedIn.goto(cancelled);
@@ -126,11 +142,53 @@ try {
     await signedIn.getByRole("button", { name: "Use a different account" }).click();
     await signedIn.getByLabel("Dev login name").fill(`second-${size}`);
     await signedIn.getByRole("button", { name: "Dev sign in" }).click();
+    await signedIn.getByRole("button", { name: `Join as second-${size}` }).click();
     await signedIn.getByText("You're on Bread OS").waitFor();
     const me = await (await signedIn.context().request.get(`${base}/api/me`)).json();
     assert.equal(me.login, `second-${size}`);
 
-    for (const secret of [url, cancelled, last].map((u) => u.split("#")[1])) {
+    // The owner cancels a link that was used a moment ago.
+    await owner.getByRole("button", { name: "Cancel link" }).click();
+    await owner.locator(".invite-new .err").waitFor();
+    assert.equal(await owner.getByLabel("Invite link", { exact: true }).count(), 0, "a dead link is not left to copy");
+    await owner.locator(".share-row", { hasText: `@second-${size}` }).waitFor();
+
+    // An abandoned sign-in must not add whoever signs in later in that tab.
+    const spare = await make();
+    const tab = await open(options);
+    await tab.goto(spare);
+    await tab.getByLabel("Dev login name").waitFor();
+    await tab.goto(base);
+    await tab.context().request.post(`${base}/auth/dev-login`, { data: { login: `later-${size}` } });
+    await tab.goto(`${base}/invite`);
+    await tab.getByRole("button", { name: `Join as later-${size}` }).waitFor();
+    await tab.waitForTimeout(500);
+    assert.ok(!(await members()).includes(`later-${size}`), "nobody joins without pressing Join");
+
+    // The invite shows, and its secret leaves the address bar, while sign-in is
+    // slow or the rest of breadboard is failing.
+    for (const [what, block] of [
+      ["slow", (r) => setTimeout(() => void r.continue().catch(() => {}), 4000)],
+      ["failing", (r) => r.abort()],
+    ]) {
+      const page = await open(options);
+      await page.route("**/api/me", block);
+      await page.goto(spare);
+      await page.getByRole("heading", { name: "owner invited you to Bread OS" }).waitFor({ timeout: 3000 });
+      assert.equal(new URL(page.url()).hash, "", `${what}: the secret leaves the address bar`);
+      if (what === "failing") {
+        await page.getByText("Your invite is still here").waitFor();
+        await page.unroute("**/api/me");
+        await page.getByRole("button", { name: "Try again" }).click();
+      }
+      await page.getByRole("button", { name: "Dev sign in" }).waitFor();
+      await page.context().close();
+    }
+    await tab.context().close();
+    await owner.getByRole("button", { name: "Cancel link" }).click();
+    await owner.getByRole("button", { name: "Cancel link" }).waitFor({ state: "detached" });
+
+    for (const secret of [url, cancelled, last, spare].map((u) => u.split("#")[1])) {
       assert.ok(!requests.some((r) => r.includes(secret)), "the secret is never in a requested address");
     }
     for (const page of [owner, guest, late, signedIn]) await page.context().close();

@@ -61,6 +61,8 @@ export interface InvitePreview {
   project_name: string;
   invited_by: string;
   role: "editor" | "viewer";
+  /** The signed-in caller already has everything this link gives. */
+  joined: boolean;
 }
 
 export interface GitHubRepo {

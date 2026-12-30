@@ -145,7 +145,9 @@
   </svg>
 {/snippet}
 
-{#if store.auth === "loading"}
+{#if inviting}
+  <Invite onDone={() => (inviting = false)} />
+{:else if store.auth === "loading"}
   <div class="splash">
     {@render logo(40)}
     <p class="dim">Connecting…</p>
@@ -157,8 +159,6 @@
     <p class="dim">{store.authError}. Retrying on its own; you can also try now.</p>
     <button class="btn primary" onclick={() => store.retryNow()}>Retry now</button>
   </div>
-{:else if inviting}
-  <Invite onDone={() => (inviting = false)} />
 {:else if store.auth === "out"}
   <div class="splash signin">
     <div class="glow" aria-hidden="true"></div>

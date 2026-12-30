@@ -5,7 +5,7 @@
 //! out of access logs. The page posts it in a request body instead.
 
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use chrono::{Duration, Utc};
@@ -14,7 +14,7 @@ use sqlx::FromRow;
 
 use breadboard_core::BoardEvent;
 
-use crate::auth::{random_token, sha256_hex, AuthContext};
+use crate::auth::{self, random_token, sha256_hex, AuthContext};
 use crate::error::{AppError, AppResult};
 use crate::{access, store, timestamps, AppState};
 
@@ -61,6 +61,8 @@ pub struct InvitePreview {
     project_name: String,
     invited_by: String,
     role: String,
+    /// The signed-in caller already has everything this link gives.
+    joined: bool,
 }
 
 #[derive(Serialize)]
@@ -111,6 +113,7 @@ async fn list(
     auth: AuthContext,
     Path(id): Path<i64>,
 ) -> AppResult<Json<Vec<InviteView>>> {
+    auth.require_human()?;
     access::require_owner_project(&app.db, auth.user.id, id).await?;
     Ok(Json(
         sqlx::query_as(
@@ -170,6 +173,17 @@ struct InviteRow {
 }
 
 impl InviteRow {
+    /// Whether `user`, whose share is `current`, has nothing to gain from this
+    /// link. Opening your own used link again counts, so it still leads to the
+    /// project instead of an error.
+    fn joined(&self, user: i64, current: Option<&str>) -> bool {
+        if self.used_by == Some(user) && current.is_some() {
+            return true;
+        }
+        let covered = current == Some("editor") || current == Some(&*self.role);
+        self.problem().is_none() && (self.owner_id == Some(user) || covered)
+    }
+
     /// Why this link cannot be used, in words for the person holding it.
     fn problem(&self) -> Option<&'static str> {
         if self.used_at.is_some() {
@@ -206,19 +220,44 @@ async fn find<'e>(
     })
 }
 
+async fn current_role<'e>(
+    db: impl sqlx::Executor<'e, Database = sqlx::Sqlite>,
+    project_id: i64,
+    user: i64,
+) -> AppResult<Option<String>> {
+    Ok(sqlx::query_scalar(
+        "SELECT role FROM project_shares WHERE project_id = ?1 AND user_id = ?2",
+    )
+    .bind(project_id)
+    .bind(user)
+    .fetch_optional(db)
+    .await?)
+}
+
 /// Who is inviting, and to what. Needs no sign-in: holding the link is enough.
+/// Someone who is signed in also learns whether they are already in.
 async fn preview(
     State(app): State<AppState>,
+    headers: HeaderMap,
     Json(body): Json<InviteToken>,
 ) -> AppResult<Json<InvitePreview>> {
     let invite = find(&app.db, &body.token).await?;
-    if let Some(problem) = invite.problem() {
+    let joined = match auth::authenticate(&app, &headers).await {
+        Ok(user) => {
+            let current = current_role(&app.db, invite.project_id, user.id).await?;
+            invite.joined(user.id, current.as_deref())
+        }
+        Err(AppError::Unauthorized) => false,
+        Err(error) => return Err(error),
+    };
+    if let Some(problem) = invite.problem().filter(|_| !joined) {
         return Err(AppError::Gone(problem.into()));
     }
     Ok(Json(InvitePreview {
         project_name: invite.project_name,
         invited_by: invite.invited_by,
         role: invite.role,
+        joined,
     }))
 }
 
@@ -233,29 +272,18 @@ async fn accept(
     let user = auth.user.id;
     let mut tx = crate::db::begin_write(&app.db).await?;
     let invite = find(&mut *tx, &body.token).await?;
-    let current: Option<String> = sqlx::query_scalar(
-        "SELECT role FROM project_shares WHERE project_id = ?1 AND user_id = ?2",
-    )
-    .bind(invite.project_id)
-    .bind(user)
-    .fetch_optional(&mut *tx)
-    .await?;
+    let current = current_role(&mut *tx, invite.project_id, user).await?;
     let joined = Joined {
         project_id: invite.project_id,
         project_name: invite.project_name.clone(),
     };
-    // Opening your own used link again takes you to the project.
-    if invite.used_by == Some(user) && current.is_some() {
+    // Nothing to add: keep the link for the person it was meant for. A link
+    // never lowers the role someone already has.
+    if invite.joined(user, current.as_deref()) {
         return Ok(Json(joined));
     }
     if let Some(problem) = invite.problem() {
         return Err(AppError::Gone(problem.into()));
-    }
-    // Nothing to add: keep the link for the person it was meant for. A link
-    // never lowers the role someone already has.
-    let covered = current.as_deref() == Some("editor") || current.as_deref() == Some(&*invite.role);
-    if invite.owner_id == Some(user) || covered {
-        return Ok(Json(joined));
     }
     let now = timestamps::now();
     sqlx::query(

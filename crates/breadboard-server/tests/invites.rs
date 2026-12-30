@@ -91,7 +91,7 @@ impl World {
     async fn refused(&self, who: &str, token: &str) -> String {
         let body = json!({ "token": token });
         let (status, seen) = self
-            .call("", Method::POST, "/api/invites/preview", body)
+            .call(who, Method::POST, "/api/invites/preview", body)
             .await;
         assert_eq!(status, StatusCode::GONE, "{seen}");
         let (status, tried) = self.accept(who, token).await;
@@ -124,7 +124,7 @@ async fn a_link_shows_who_invited_you_and_adds_one_person() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         seen,
-        json!({ "project_name": "Bread OS", "invited_by": "tester", "role": "editor" })
+        json!({ "project_name": "Bread OS", "invited_by": "tester", "role": "editor", "joined": false })
     );
     assert_eq!(w.role(sam).await, None, "looking does not join");
 
@@ -141,7 +141,12 @@ async fn a_link_shows_who_invited_you_and_adds_one_person() {
 
     assert!(w.refused(&kim_auth, &secret).await.contains("already been used"));
     assert_eq!(w.role(kim).await, None);
-    // The person who used it can open it again.
+    // The person who used it can open it again, and the page says so.
+    let body = json!({ "token": secret });
+    let (status, seen) = w
+        .call(&sam_auth, Method::POST, "/api/invites/preview", body)
+        .await;
+    assert_eq!((status, &seen["joined"]), (StatusCode::OK, &json!(true)));
     assert_eq!(w.accept(&sam_auth, &secret).await.0, StatusCode::OK);
     // But not after being removed.
     let path = format!("/api/projects/{}/shares/{sam}", w.project);
@@ -241,6 +246,7 @@ async fn only_the_owner_in_person_manages_links() {
         (&sam, Method::GET, &list),
         (&sam, Method::POST, &list),
         (&sam, Method::DELETE, &one),
+        (&agent, Method::GET, &list),
         (&agent, Method::POST, &list),
         (&agent, Method::DELETE, &one),
     ] {

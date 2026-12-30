@@ -66,6 +66,7 @@
   /** The link just made. It cannot be shown again after this. */
   let inviteUrl = $state<string | null>(null);
   let inviteCopied = $state(false);
+  let inviteError = $state<string | null>(null);
   const ownsShared = $derived(!!shareProject && shareProject.owner_id === store.me?.id);
 
   // GitHub first-run repository picker
@@ -259,6 +260,7 @@
     shareLogin = "";
     invites = [];
     inviteUrl = null;
+    inviteError = null;
     try {
       shares = await api.listShares(p.id);
       if (p.owner_id === store.me?.id) invites = await api.listInvites(p.id);
@@ -280,14 +282,14 @@
   async function createInvite() {
     if (!shareProject) return;
     shareBusy = true;
-    shareError = null;
+    inviteError = null;
     try {
       const made = await api.createInvite(shareProject.id, inviteRole);
       inviteUrl = made.url;
       inviteCopied = false;
       invites = await api.listInvites(shareProject.id);
     } catch (e) {
-      shareError = e instanceof Error ? e.message : String(e);
+      inviteError = e instanceof Error ? e.message : String(e);
     } finally {
       shareBusy = false;
     }
@@ -308,18 +310,21 @@
   async function cancelInvite(invite: ProjectInvite) {
     if (!shareProject) return;
     shareBusy = true;
-    shareError = null;
+    inviteError = null;
+    // Whatever the answer, the link on screen may be this one.
+    inviteUrl = null;
     try {
       await api.revokeInvite(shareProject.id, invite.id);
-      inviteUrl = null;
     } catch (e) {
-      shareError = e instanceof Error ? e.message : String(e);
+      inviteError = e instanceof Error ? e.message : String(e);
     }
     try {
       [invites, shares] = await Promise.all([
         api.listInvites(shareProject.id),
         api.listShares(shareProject.id),
       ]);
+    } catch (e) {
+      inviteError = e instanceof Error ? e.message : String(e);
     } finally {
       shareBusy = false;
     }
@@ -876,6 +881,7 @@
         {#if ownsShared}
           <div class="share-add invite-new">
             <h3>Invite with a link</h3>
+            {#if inviteError}<p class="err" role="alert">{inviteError}</p>{/if}
             {#if inviteUrl}
               <div class="row">
                 <input id="invite-url" readonly value={inviteUrl} aria-label="Invite link" onfocus={(e) => e.currentTarget.select()} />

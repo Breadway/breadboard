@@ -1,8 +1,8 @@
 <script lang="ts" module>
   // The secret is in the URL fragment, which is lost on the way through GitHub,
   // so it waits in this tab's session storage until the person comes back.
+  // Coming back never joins by itself: they see the account and press Join.
   const TOKEN = "breadboard.invite";
-  const JOIN = "breadboard.invite.join";
 
   export function isInvitePath(): boolean {
     return /(^|\/)invite\/?$/.test(location.pathname);
@@ -12,27 +12,24 @@
     const fromLink = location.hash.slice(1).trim();
     if (fromLink) {
       sessionStorage.setItem(TOKEN, fromLink);
-      sessionStorage.removeItem(JOIN);
       // Keep the secret out of the address bar and browser history.
       history.replaceState(null, "", location.pathname);
     }
     return sessionStorage.getItem(TOKEN) ?? "";
   }
 
-  function forget() {
-    sessionStorage.removeItem(TOKEN);
-    sessionStorage.removeItem(JOIN);
-  }
+  const forget = () => sessionStorage.removeItem(TOKEN);
 </script>
 
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onMount, untrack } from "svelte";
   import { ApiError, type InvitePreview } from "@breadboard/api-client";
   import { api, errMsg, store } from "./store.svelte";
 
   let { onDone }: { onDone: () => void } = $props();
 
-  let token = $state("");
+  let token = "";
+  let loads = 0;
   let invite = $state<InvitePreview | null>(null);
   let problem = $state<string | null>(null);
   /** The link itself is no good, so trying again cannot help. */
@@ -43,26 +40,27 @@
   function fail(e: unknown) {
     dead = e instanceof ApiError && e.status === 410;
     problem = dead ? errMsg(e) : `Something went wrong: ${errMsg(e)}`;
-    sessionStorage.removeItem(JOIN);
-    if (dead) forget();
+    if (dead) {
+      invite = null;
+      forget();
+    }
   }
 
   async function load() {
+    const mine = ++loads;
     problem = null;
     dead = false;
-    invite = null;
-    token = takeToken();
+    token = takeToken() || token;
     if (!token) {
       dead = true;
       problem = "This invite link isn't complete. Open the full link you were sent.";
       return;
     }
-    // Coming back from signing in: they already chose to join.
-    if (store.auth === "in" && sessionStorage.getItem(JOIN)) return join();
     try {
-      invite = await api.previewInvite(token);
+      const seen = await api.previewInvite(token);
+      if (mine === loads) invite = seen;
     } catch (e) {
-      fail(e);
+      if (mine === loads) fail(e);
     }
   }
 
@@ -71,36 +69,36 @@
     problem = null;
     try {
       const joined = await api.acceptInvite(token);
-      forget();
       await store.loadAll().catch(() => {});
       store.info(`You're on ${joined.project_name}`);
       leave();
     } catch (e) {
       fail(e);
-      if (!dead && !invite) invite = await api.previewInvite(token).catch(() => null);
     } finally {
       busy = false;
     }
   }
 
   function leave() {
+    forget();
     history.replaceState(null, "", "/");
     store.view = "board";
     onDone();
   }
 
-  /** Remember the choice, then sign in and come back to this page. */
-  const remember = () => sessionStorage.setItem(JOIN, "1");
-
-  async function devLogin() {
-    remember();
-    await store.devLogin(devName);
-  }
+  // Look again once we know who is signed in: they may already be a member.
+  $effect(() => {
+    void (store.auth === "in" && store.me?.id);
+    untrack(() => void load());
+  });
 
   onMount(() => {
-    void load();
     // Opening another invite link in this tab only changes the fragment.
-    const again = () => location.hash.length > 1 && void load();
+    const again = () => {
+      if (location.hash.length < 2) return;
+      invite = null;
+      void load();
+    };
     window.addEventListener("hashchange", again);
     return () => window.removeEventListener("hashchange", again);
   });
@@ -111,38 +109,49 @@
 <section class="invite" aria-label="Invite">
   {#if invite}
     <span class="who" aria-hidden="true">{invite.invited_by.slice(0, 1).toUpperCase()}</span>
-    <h1>{invite.invited_by} invited you to {invite.project_name}</h1>
-    <p>
-      {invite.role === "editor"
-        ? "You'll be able to edit issues and chat with everyone on the project."
-        : "You'll be able to read and comment on issues, and chat with everyone on the project."}
-    </p>
+    <h1>{invite.joined ? `You're already on ${invite.project_name}` : `${invite.invited_by} invited you to ${invite.project_name}`}</h1>
+    {#if !invite.joined}
+      <p>
+        {invite.role === "editor"
+          ? "You'll be able to edit issues and chat with everyone on the project."
+          : "You'll be able to read and comment on issues, and chat with everyone on the project."}
+      </p>
+    {/if}
     {#if problem}<p class="bad" role="alert">{problem}</p>{/if}
     {#if store.auth === "in"}
-      <button class="primary go" disabled={busy} onclick={join}>{busy ? "Joining..." : `Join as ${store.me?.login}`}</button>
-      <button class="ghost other" onclick={() => { remember(); void store.logout(); }}>Use a different account</button>
-    {:else}
+      {#if invite.joined}
+        <button class="primary go" onclick={leave}>Open {invite.project_name}</button>
+      {:else}
+        <button class="primary go" disabled={busy} onclick={join}>{busy ? "Joining..." : `Join as ${store.me?.login}`}</button>
+      {/if}
+      <button class="ghost other" onclick={() => void store.logout()}>Use a different account</button>
+    {:else if store.auth === "out"}
       {#if store.githubLoginAllowed}
-        <a class="btn go github" href="/auth/github/login?next=/invite" onclick={remember}>Continue with GitHub</a>
+        <a class="btn go github" href="/auth/github/login?next=/invite">Continue with GitHub</a>
         <small>breadboard only uses GitHub to sign you in here. You don't need to install anything.</small>
       {/if}
       {#if store.forgejoLoginAllowed}
-        <a class="btn go" href="/auth/login?next=/invite" onclick={remember}>Sign in with git.breadway.dev</a>
+        <a class="btn go" href="/auth/login?next=/invite">Sign in with git.breadway.dev</a>
       {/if}
       {#if store.isDev || store.devLoginAllowed}
-        <form class="dev" onsubmit={(e) => { e.preventDefault(); void devLogin(); }}>
+        <form class="dev" onsubmit={(e) => { e.preventDefault(); void store.devLogin(devName); }}>
           <input class="field" bind:value={devName} aria-label="Dev login name" />
           <button class="btn">Dev sign in</button>
         </form>
       {/if}
+    {:else if store.auth === "error"}
+      <p class="bad" role="alert">Can't reach breadboard right now. Your invite is still here.</p>
+      <button class="primary go" onclick={() => store.retryNow()}>Try again</button>
+    {:else}
+      <p>Checking whether you're signed in...</p>
     {/if}
   {:else if problem}
     <h1>{dead ? "This link doesn't work" : "Couldn't open the invite"}</h1>
     <p role="alert">{problem}</p>
     {#if !dead}<button class="primary go" onclick={load}>Try again</button>{/if}
-    <button class="btn go" onclick={() => { forget(); leave(); }}>Go to breadboard</button>
+    <button class="btn go" onclick={leave}>Go to breadboard</button>
   {:else}
-    <p>{busy ? "Joining..." : "Opening your invite..."}</p>
+    <p>Opening your invite...</p>
   {/if}
 </section>
 
@@ -208,6 +217,11 @@
   .dev {
     display: flex;
     gap: 6px;
+    width: 100%;
     margin-top: 8px;
+  }
+  .dev input {
+    flex: 1;
+    min-width: 0;
   }
 </style>
