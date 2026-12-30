@@ -37,7 +37,8 @@
     "test:agents-error": "node tests/agents-error.browser.mjs",
     "test:review-outcome": "node tests/review-outcome.browser.mjs",
     "test:activity-truncate": "node tests/activity-truncate.browser.mjs",
-    "test:live-updates": "node tests/live-updates.browser.mjs"
+    "test:live-updates": "node tests/live-updates.browser.mjs",
+    "test:project-channel": "node tests/project-channel.browser.mjs"
   },
   "license": "MIT",
   "dependencies": {

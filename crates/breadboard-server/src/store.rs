@@ -8662,6 +8662,7 @@ struct ChatRoomRow {
     kind: String,
     name: Option<String>,
     description: Option<String>,
+    project_id: Option<i64>,
 }
 
 #[derive(FromRow)]
@@ -8771,7 +8772,7 @@ async fn hydrate_messages(
         .collect())
 }
 
-const CHAT_ROOM_COLS: &str = "id, kind, name, description";
+const CHAT_ROOM_COLS: &str = "id, kind, name, description, project_id";
 
 async fn chat_members(db: &SqlitePool, room_id: i64) -> AppResult<Vec<String>> {
     Ok(sqlx::query_scalar(
@@ -8787,7 +8788,23 @@ async fn hydrate_room(
     row: ChatRoomRow,
     reader: Option<&str>,
 ) -> AppResult<ChatRoom> {
-    let members = chat_members(db, row.id).await?;
+    let (members, description) = match row.project_id {
+        Some(project_id) => {
+            let name: String = sqlx::query_scalar("SELECT name FROM projects WHERE id = ?1")
+                .bind(project_id)
+                .fetch_one(db)
+                .await?;
+            (
+                project_people(db, project_id)
+                    .await?
+                    .into_iter()
+                    .map(|(_, login)| human_member(&login))
+                    .collect(),
+                Some(format!("Everyone on the {name} project")),
+            )
+        }
+        None => (chat_members(db, row.id).await?, row.description),
+    };
     let unread = match reader {
         Some(member) => chat_unread(db, row.id, member).await?,
         None => 0,
@@ -8809,7 +8826,8 @@ async fn hydrate_room(
         id: row.id,
         kind: ChatRoomKind::parse(&row.kind).unwrap_or(ChatRoomKind::Room),
         name: row.name,
-        description: row.description,
+        description,
+        project_id: row.project_id,
         members,
         unread,
         last_message,
@@ -8916,6 +8934,100 @@ pub async fn create_chat_room(
         other => AppError::Db(other),
     })?;
     get_chat_room(db, id).await
+}
+
+/// A project's owner and everyone it is shared with. Public visibility does not
+/// count: it grants reading the board, not joining the conversation.
+pub async fn project_people(db: &SqlitePool, project_id: i64) -> AppResult<Vec<(i64, String)>> {
+    Ok(sqlx::query_as(
+        "SELECT u.id, u.login FROM users u JOIN projects p ON p.id = ?1
+          WHERE p.owner_id = u.id
+             OR EXISTS (SELECT 1 FROM project_shares s
+                         WHERE s.project_id = p.id AND s.user_id = u.id)
+          ORDER BY u.login",
+    )
+    .bind(project_id)
+    .fetch_all(db)
+    .await?)
+}
+
+/// The project's channel, created on first use and named after its key.
+pub async fn ensure_project_channel(db: &SqlitePool, project_id: i64) -> AppResult<ChatRoom> {
+    let mut tx = crate::db::begin_write(db).await?;
+    let existing: Option<i64> =
+        sqlx::query_scalar("SELECT id FROM chat_rooms WHERE project_id = ?1")
+            .bind(project_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let id = match existing {
+        Some(id) => id,
+        None => {
+            let key: String = sqlx::query_scalar("SELECT key FROM projects WHERE id = ?1")
+                .bind(project_id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or(AppError::NotFound)?;
+            let mut name = key.to_lowercase();
+            let taken: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM chat_rooms WHERE kind = 'room' AND name = ?1)",
+            )
+            .bind(&name)
+            .fetch_one(&mut *tx)
+            .await?;
+            // Room names people choose never contain an underscore, so this
+            // cannot clash with one.
+            if taken {
+                name = format!("{name}_project_{project_id}");
+            }
+            sqlx::query_scalar(
+                "INSERT INTO chat_rooms (kind, name, project_id, created_at)
+                 VALUES ('room', ?1, ?2, ?3) RETURNING id",
+            )
+            .bind(&name)
+            .bind(project_id)
+            .bind(now_rfc3339())
+            .fetch_one(&mut *tx)
+            .await?
+        }
+    };
+    tx.commit().await?;
+    get_chat_room(db, id).await
+}
+
+/// Agents taking part in a project's channel: they have posted in it, or hold
+/// a claim in the project. Limited to agents of people on the project.
+pub async fn project_channel_agents(
+    db: &SqlitePool,
+    room_id: i64,
+    project_id: i64,
+) -> AppResult<Vec<String>> {
+    let people: HashSet<i64> = project_people(db, project_id)
+        .await?
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    let names: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT substr(author_member, 7) FROM chat_messages
+          WHERE room_id = ?1 AND author_kind = 'agent' AND deleted_at IS NULL
+         UNION
+         SELECT DISTINCT lower(c.agent_name) FROM agent_claims c
+           JOIN issues i ON i.id = c.issue_id WHERE i.project_id = ?2",
+    )
+    .bind(room_id)
+    .bind(project_id)
+    .fetch_all(db)
+    .await?;
+    let mut out = Vec::new();
+    for name in names {
+        if agent_owners(db, &name)
+            .await?
+            .iter()
+            .any(|owner| people.contains(owner))
+        {
+            out.push(name);
+        }
+    }
+    Ok(out)
 }
 
 pub async fn chat_unread(db: &SqlitePool, room_id: i64, member: &str) -> AppResult<i64> {
@@ -9026,10 +9138,14 @@ fn push_priority(kind: ChatPushKind) -> i64 {
 
 fn add_recipient(
     out: &mut std::collections::HashMap<String, (i64, ChatPushKind)>,
+    allowed: Option<&HashSet<i64>>,
     member: String,
     user_id: i64,
     kind: ChatPushKind,
 ) {
+    if allowed.is_some_and(|users| !users.contains(&user_id)) {
+        return;
+    }
     match out.get(&member) {
         Some((_, existing)) if push_priority(*existing) >= push_priority(kind) => {}
         _ => {
@@ -9081,6 +9197,28 @@ pub async fn create_chat_pushes(
     let mut want: std::collections::HashMap<String, (i64, ChatPushKind)> =
         std::collections::HashMap::new();
 
+    // A push carries the message text, so it only goes to people who can open
+    // the room: the project's people for a channel, the instance owner for any
+    // other shared room. DMs are limited to their members below.
+    let users: Option<HashSet<i64>> = match (room.kind, room.project_id) {
+        (ChatRoomKind::Dm, _) => None,
+        (ChatRoomKind::Room, Some(project_id)) => Some(
+            project_people(db, project_id)
+                .await?
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect(),
+        ),
+        (ChatRoomKind::Room, None) => Some(
+            sqlx::query_scalar::<_, Option<i64>>("SELECT MIN(id) FROM users")
+                .fetch_one(db)
+                .await?
+                .into_iter()
+                .collect(),
+        ),
+    };
+    let allowed = users.as_ref();
+
     if room.kind == ChatRoomKind::Dm {
         for member in &room.members {
             if member == author_member {
@@ -9088,11 +9226,11 @@ pub async fn create_chat_pushes(
             }
             if let Some(agent) = member.strip_prefix("agent:") {
                 for owner in agent_owners(db, agent).await? {
-                    add_recipient(&mut want, member.clone(), owner, ChatPushKind::Dm);
+                    add_recipient(&mut want, allowed, member.clone(), owner, ChatPushKind::Dm);
                 }
             } else if let Some(login) = member.strip_prefix("human:") {
                 if let Some(id) = find_user_by_login(db, login).await? {
-                    add_recipient(&mut want, member.clone(), id, ChatPushKind::Dm);
+                    add_recipient(&mut want, allowed, member.clone(), id, ChatPushKind::Dm);
                 }
             }
         }
@@ -9104,7 +9242,7 @@ pub async fn create_chat_pushes(
                 .await?;
         for (user_id, member) in subs {
             if member != author_member {
-                add_recipient(&mut want, member, user_id, ChatPushKind::Room);
+                add_recipient(&mut want, allowed, member, user_id, ChatPushKind::Room);
             }
         }
 
@@ -9155,7 +9293,7 @@ pub async fn create_chat_pushes(
             for (user_id, agent_name) in agents {
                 let member = agent_member(&agent_name);
                 if member != author_member {
-                    add_recipient(&mut want, member, user_id, ChatPushKind::Ping);
+                    add_recipient(&mut want, allowed, member, user_id, ChatPushKind::Ping);
                 }
             }
             let humans: Vec<(i64, String)> = sqlx::query_as("SELECT id, login FROM users")
@@ -9164,7 +9302,7 @@ pub async fn create_chat_pushes(
             for (user_id, login) in humans {
                 let member = human_member(&login);
                 if member != author_member {
-                    add_recipient(&mut want, member, user_id, ChatPushKind::Ping);
+                    add_recipient(&mut want, allowed, member, user_id, ChatPushKind::Ping);
                 }
             }
         }
@@ -9193,13 +9331,13 @@ pub async fn create_chat_pushes(
             for (user_id, agent_name) in agents {
                 let member = agent_member(&agent_name);
                 if member != author_member {
-                    add_recipient(&mut want, member, user_id, ChatPushKind::Ping);
+                    add_recipient(&mut want, allowed, member, user_id, ChatPushKind::Ping);
                 }
             }
             if let Some(user_id) = find_user_by_login(db, &token).await? {
                 let member = human_member(&token);
                 if member != author_member {
-                    add_recipient(&mut want, member, user_id, ChatPushKind::Ping);
+                    add_recipient(&mut want, allowed, member, user_id, ChatPushKind::Ping);
                 }
             }
         }
@@ -9238,8 +9376,11 @@ pub async fn create_chat_pushes(
     Ok(())
 }
 
+/// Pushes waiting for `member`, limited to rooms `user_id` can still open. A
+/// push queued before a share was removed must not be readable afterwards.
 pub async fn list_chat_pushes(
     db: &SqlitePool,
+    user_id: i64,
     member: &str,
     after: i64,
     limit: i64,
@@ -9263,11 +9404,19 @@ pub async fn list_chat_pushes(
                 SELECT 1 FROM agent_sessions s
                  WHERE s.paused = 1 AND p.member = 'agent:' || s.agent_name
             )
+            AND (r.kind = 'dm'
+              OR (r.project_id IS NULL AND ?4 = (SELECT MIN(id) FROM users))
+              OR EXISTS (
+                SELECT 1 FROM projects pr
+                 WHERE pr.id = r.project_id AND (pr.owner_id = ?4 OR EXISTS (
+                    SELECT 1 FROM project_shares s
+                     WHERE s.project_id = pr.id AND s.user_id = ?4))))
           ORDER BY p.id ASC LIMIT ?3",
     )
     .bind(member)
     .bind(after)
     .bind(limit)
+    .bind(user_id)
     .fetch_all(db)
     .await?;
     if rows.is_empty() {
@@ -9680,6 +9829,32 @@ pub async fn chat_messages(
     hydrate_messages(db, rows).await
 }
 
+/// Check project channel access again under the write lock. Every change to a
+/// channel's messages calls this first, so a share removed after the caller's
+/// own check cannot let one more change through. Other rooms are not affected.
+async fn require_channel_access_tx(
+    tx: &mut sqlx::Transaction<'static, sqlx::Sqlite>,
+    room_id: i64,
+    user_id: i64,
+) -> AppResult<()> {
+    let allowed: bool = sqlx::query_scalar(
+        "SELECT NOT EXISTS (
+            SELECT 1 FROM chat_rooms r JOIN projects p ON p.id = r.project_id
+             WHERE r.id = ?1 AND p.owner_id IS NOT ?2
+               AND NOT EXISTS (SELECT 1 FROM project_shares s
+                                WHERE s.project_id = p.id AND s.user_id = ?2))",
+    )
+    .bind(room_id)
+    .bind(user_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    if allowed {
+        Ok(())
+    } else {
+        Err(AppError::Forbidden)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn post_chat_message(
     db: &SqlitePool,
@@ -9692,6 +9867,7 @@ pub async fn post_chat_message(
     uploader_user_id: i64,
 ) -> AppResult<ChatMessage> {
     let mut tx = crate::db::begin_write(db).await?;
+    require_channel_access_tx(&mut tx, room_id, uploader_user_id).await?;
     let row: ChatMessageRow = sqlx::query_as(
         "INSERT INTO chat_messages
             (room_id, author_member, author_display, author_kind, body, created_at)
@@ -9787,8 +9963,18 @@ pub async fn delete_chat_message(
     db: &SqlitePool,
     id: i64,
     deleted_by: &str,
+    user_id: i64,
 ) -> AppResult<Option<Vec<String>>> {
     let mut tx = crate::db::begin_write(db).await?;
+    let room_id: Option<i64> =
+        sqlx::query_scalar("SELECT room_id FROM chat_messages WHERE id = ?1")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let Some(room_id) = room_id else {
+        return Ok(None);
+    };
+    require_channel_access_tx(&mut tx, room_id, user_id).await?;
     let changed = sqlx::query(
         "UPDATE chat_messages SET deleted_at = ?1, deleted_by = ?2
           WHERE id = ?3 AND deleted_at IS NULL",
@@ -9826,8 +10012,11 @@ pub async fn compact_chat_room(
     room_id: i64,
     summary: &str,
     included_ids: &[i64],
+    user_id: i64,
 ) -> AppResult<breadboard_core::ChatMessage> {
     let mut tx = crate::db::begin_write(db).await?;
+    // Summarizing can take minutes, so access may well have changed by now.
+    require_channel_access_tx(&mut tx, room_id, user_id).await?;
     let now = now_rfc3339();
     let row: ChatMessageRow = sqlx::query_as(
         "INSERT INTO chat_messages

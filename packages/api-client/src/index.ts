@@ -846,6 +846,8 @@ export interface ChatRoom {
   kind: ChatRoomKind;
   name: string | null;
   description: string | null;
+  /** Set for a project's channel; its members are the project's people. */
+  project_id: number | null;
   members: string[];
   /** Messages newer than your read cursor, excluding your own. */
   unread: number;
@@ -1849,7 +1851,10 @@ export class BreadboardClient {
     const qs = q.toString();
     return this.req<ChatMessage[]>("GET", `/api/chat/rooms/${room}/messages${qs ? `?${qs}` : ""}`);
   };
-  chatMentions = () => this.req<ChatMention[]>("GET", "/api/chat/mentions");
+  /** Everyone you can mention, or only those taking part in one room. */
+  chatMentions = (room?: number) =>
+    this.req<ChatMention[]>("GET", `/api/chat/mentions${room == null ? "" : `?room=${room}`}`);
+  openProjectChannel = (id: number) => this.req<ChatRoom>("POST", `/api/projects/${id}/channel`);
   deleteChatRoom = (id: number) => this.req<void>("DELETE", `/api/chat/rooms/${id}`);
   deleteChatMessage = (id: number, agent?: string) =>
     this.req<void>(

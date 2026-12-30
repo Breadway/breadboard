@@ -20,7 +20,6 @@
 #app .chat{display:grid!important;grid-template-columns:260px minmax(0,1fr);height:100%;border-top:1px solid var(--line);flex-direction:row;gap:0}
 #app .chat.narrow{grid-template-columns:minmax(0,1fr)}
 #app .chat>.rooms{overflow:auto;border-right:1px solid var(--line);background:#00000018;padding:12px;display:flex;flex-direction:column;gap:4px;min-width:0}
-#app .chat>.rooms.open{display:flex}
 #app .chat>.main{display:flex;flex-direction:column;min-width:0;min-height:0;overflow:hidden}
 #app .chat>.main>header{padding:10px 16px;border-bottom:1px solid var(--line);display:flex;gap:8px;align-items:center;flex-wrap:wrap;background:transparent}
 #app .chat .messages{flex:1;overflow:auto;padding:18px;display:flex;flex-direction:column;gap:12px;background:transparent}
@@ -40,8 +39,8 @@
 
 @media(max-width:860px){
 #app .chat{grid-template-columns:minmax(0,1fr)!important}
-#app .chat>.rooms{display:none}
-#app .chat>.rooms.open{display:flex}
+#app .chat:not(.rooms-open)>.rooms{display:none}
+#app .chat.rooms-open>.main{display:none}
 }
 /* motion layer */
 @keyframes bb-rise{from{opacity:0;transform:translateY(10px) scale(.975)}}
