@@ -21,6 +21,7 @@ import {
   type NewIssue,
   type Priority,
   type Project,
+  type ProjectShare,
   type RepoView,
   type Status,
   type User,
@@ -183,6 +184,8 @@ class Store {
   isOwner = $state(false);
   /** Logins of people on projects we share, by user id. */
   people = $state<Record<number, string>>({});
+  #peopleGen = 0;
+  #peopleCache = new Map<number, { count: number; list: ProjectShare[] }>();
   auth = $state<AuthState>("loading");
   authError = $state<string | null>(null);
   /** True when the server allows POST /auth/dev-login (local demos). */
@@ -1103,12 +1106,29 @@ class Store {
   }
 
   /** Names for the people on shared projects, so cards and issues do not have
-   *  to call them "User #5". Best-effort: a failure keeps the number. */
+   *  to call them "User #5". Each project is asked once, and again only when its
+   *  member count or our access changes. A failure keeps the number and is
+   *  retried on the next load. */
   async #loadPeople(projects: Project[]) {
+    const gen = ++this.#peopleGen;
+    const cache = this.#peopleCache;
     const shared = projects.filter((p) => p.member_count > 0 || p.owner_id !== this.me?.id);
-    const lists = await Promise.all(shared.map((p) => api.listShares(p.id).catch(() => [])));
+    await Promise.all(
+      shared
+        .filter((p) => cache.get(p.id)?.count !== p.member_count)
+        .map(async (p) => {
+          try {
+            cache.set(p.id, { count: p.member_count, list: await api.listShares(p.id) });
+          } catch {
+            /* keep what we had */
+          }
+        }),
+    );
+    if (gen !== this.#peopleGen) return;
     const next: Record<number, string> = {};
-    for (const person of lists.flat()) next[person.user_id] = person.login;
+    for (const p of shared) {
+      for (const person of cache.get(p.id)?.list ?? []) next[person.user_id] = person.login;
+    }
     this.people = next;
   }
 
@@ -1262,6 +1282,7 @@ class Store {
   /** A project was shared with us, unshared, or changed visibility: reload
    *  everything, and close an issue we can no longer open. */
   async #accessChanged() {
+    this.#peopleCache = new Map();
     await Promise.all([this.loadAll().catch(() => {}), this.loadInbox(), this.loadAgents()]);
     this.chatTick++;
     const key = this.selectedKey;

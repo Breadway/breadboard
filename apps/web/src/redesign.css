@@ -105,7 +105,7 @@
 @media(pointer:coarse){
 #app button,#app .btn,#app select,#app input:not([type=checkbox]):not([type=radio]):not([type=file]),#app textarea{min-height:40px}
 #app input:not([type=checkbox]):not([type=radio]),#app select,#app textarea{font-size:16px}
-#app .mini,#app .rm,#app .lane .add,#app .card-menu-btn{min-width:40px}
+#app .mini,#app .rm,#app .lane .add,#app .card-menu-btn,#app .close,#app .modal-close,#app .range button,#app .rng{min-width:40px}
 #app .mini,#app .lane .add{display:inline-grid;place-items:center;padding:0}
 #app .share-add .row{flex-wrap:wrap}
 #app .share-add input{flex:1 1 100%}
@@ -116,6 +116,13 @@
 #app .chat .composer textarea{min-height:40px}
 #app .rprev{font-size:12.5px}
 /* Inline actions keep their line height and grow only the area you can tap. */
-#app .msgdel{position:relative;min-height:0;font-size:12px}
+#app .msgdel{position:relative;min-height:0;font-size:12px;opacity:1}
+/* Larger controls leave no room for a scrolling box inside the agent panel, so
+   the panel scrolls as one. */
+#app .modal .ranges,#app .uhead{flex-wrap:wrap}
+#app .modal{overflow-y:auto}
+#app .modal .activity{padding-inline:14px}
+#app .modal>*{flex:none}
+#app .modal .mbody{flex:none;overflow:visible}
 #app .msgdel::after{content:"";position:absolute;inset:-14px -12px}
 }

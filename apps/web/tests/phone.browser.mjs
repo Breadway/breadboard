@@ -3,7 +3,8 @@ import { chromium } from "playwright";
 
 // Every page on a phone (BB-416), as the owner and as a member: nothing
 // scrolls sideways or sits off screen, controls are big enough to tap, people
-// have names, and chat works by touch.
+// have names, and chat works by touch. Also covers agent details, menus, the
+// new issue window with the phone on its side, and a touch tablet.
 //
 // Run against a scratch server with BREADBOARD_DEV_LOGIN=1 and an empty
 // database, so the first login is the instance owner:
@@ -140,9 +141,62 @@ try {
     await page.waitForTimeout(300);
     await check(page, `${at}, issue`);
     await shot("issue");
+    await page.locator(".prop-chip", { hasText: "owner" }).tap();
+    await page.locator(".menu").waitFor();
+    await page.waitForTimeout(200);
+    const menu = await page.locator(".menu").boundingBox();
+    assert.ok(menu.x >= 0 && menu.x + menu.width <= width, `${at}: the assignee menu stays on screen`);
+
+    if (who === owner) {
+      await page.goto(base);
+      await page.locator(".tabbar button", { hasText: "Agents" }).tap();
+      await page.locator(".agent-card", { hasText: "crumb baron" }).tap();
+      await page.locator(".modal").waitFor();
+      await page.waitForTimeout(400);
+      await check(page, `${at}, agent details`);
+      await shot("agent");
+      const release = page.locator(".modal").getByRole("button", { name: "Release", exact: true }).first();
+      await release.scrollIntoViewIfNeeded();
+      const box = await release.boundingBox();
+      assert.ok(box && box.y >= 0 && box.y + box.height <= 844, `${at}: Release can be scrolled into view`);
+      const hit = await release.evaluate((el) => {
+        const r = el.getBoundingClientRect();
+        return el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2));
+      });
+      assert.ok(hit, `${at}: Release is not covered`);
+      await shot("agent-release");
+    }
     assert.deepEqual(errors, [], at);
     await page.close();
   }
+
+  const side = await owner.context.newPage();
+  await side.setViewportSize({ width: 932, height: 430 });
+  await side.goto(base);
+  await side.getByRole("button", { name: /New issue/ }).first().tap();
+  await side.getByLabel("Search or create").last().fill("Wide phone issue");
+  await side.locator(".toks .opts").tap();
+  await side.locator(".options").waitFor();
+  await side.waitForTimeout(300);
+  await check(side, "phone on its side, new issue");
+  const pal = await side.locator(".pal").boundingBox();
+  assert.ok(pal.y >= 0 && pal.y + pal.height <= 430, "the new issue window fits a phone on its side");
+  const create = side.locator(".pal .it", { hasText: "Wide phone issue" });
+  await create.scrollIntoViewIfNeeded();
+  if (shots) await side.screenshot({ path: `${shots}/landscape-new-issue.png` });
+  await create.tap();
+  await side.locator(".pal").waitFor({ state: "detached" });
+  await side.getByText("Wide phone issue").first().waitFor({ state: "attached" });
+  await side.close();
+
+  const tablet = await sam.context.newPage();
+  await tablet.setViewportSize({ width: 1024, height: 768 });
+  await tablet.goto(`${base}/chat`);
+  await tablet.locator(".room", { hasText: "bos" }).tap();
+  const mine = tablet.locator(".msg", { hasText: "Hello from sam" }).first().locator(".msgdel");
+  await mine.waitFor();
+  assert.equal(await mine.evaluate((el) => getComputedStyle(el).opacity), "1", "delete is visible on a touch tablet");
+  await tablet.close();
   console.log("phone: every page passed for the owner and a member at 390px and 320px");
 } finally {
   await browser.close();
