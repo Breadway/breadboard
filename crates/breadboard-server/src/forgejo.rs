@@ -128,6 +128,28 @@ const ISSUE_PAGE_SIZE: usize = 50;
 const LABEL_PAGE_SIZE: usize = 50;
 const MAX_PAGES: u32 = 1000;
 
+/// Look one issue up directly. Gone means `404`, `410`, or a redirect that ends
+/// at a different number, which is how a transferred issue answers.
+pub(crate) async fn issue_is_gone(
+    request: reqwest::RequestBuilder,
+    number: i64,
+) -> anyhow::Result<bool> {
+    #[derive(Deserialize)]
+    struct Found {
+        number: i64,
+    }
+    let resp = request.send().await.context("issue lookup failed")?;
+    let status = resp.status();
+    if status == reqwest::StatusCode::NOT_FOUND || status == reqwest::StatusCode::GONE {
+        return Ok(true);
+    }
+    if !status.is_success() {
+        return Err(anyhow!("issue lookup returned {status}"));
+    }
+    let found: Found = resp.json().await.context("decoding issue lookup")?;
+    Ok(found.number != number)
+}
+
 impl Forgejo {
     pub fn new(http: reqwest::Client, cfg: &ForgejoConfig) -> Self {
         Self {
@@ -246,6 +268,19 @@ impl Forgejo {
         let base = Self::repo_base(owner, repo)?;
         self.json(self.req(reqwest::Method::GET, &format!("{base}/issues/{number}")))
             .await
+    }
+
+    /// Whether the server says this issue no longer exists here. Anything but a
+    /// clear answer is an error, so a failed lookup never counts as gone.
+    pub async fn issue_is_gone(
+        &self,
+        owner: &str,
+        repo: &str,
+        number: i64,
+    ) -> anyhow::Result<bool> {
+        let base = Self::repo_base(owner, repo)?;
+        let request = self.req(reqwest::Method::GET, &format!("{base}/issues/{number}"));
+        issue_is_gone(request, number).await
     }
 
     pub async fn find_import_issue(

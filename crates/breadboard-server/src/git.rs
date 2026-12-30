@@ -212,6 +212,21 @@ impl GitClient {
         }
     }
 
+    pub async fn issue_is_gone(
+        &self,
+        owner: &str,
+        repo: &str,
+        number: i64,
+    ) -> anyhow::Result<bool> {
+        match self {
+            GitClient::Forgejo(f) => f.issue_is_gone(owner, repo, number).await,
+            GitClient::GitHub {
+                app,
+                installation_id,
+            } => app.issue_is_gone(*installation_id, owner, repo, number).await,
+        }
+    }
+
     pub async fn find_import_issue(
         &self,
         owner: &str,

@@ -1743,9 +1743,12 @@ pub async fn reconcile_once(state: &AppState) -> anyhow::Result<()> {
                     }
                 }
                 // Vanished remote issues (primary remotes only, BB-366 §2):
-                // only a complete full snapshot can prove absence, and only
-                // synced local cards need checking. Absence on a mirror
-                // proves nothing about the primary card.
+                // only a complete full snapshot can suggest absence, and only
+                // synced local cards need checking. A list can lag behind a
+                // new issue, so each missing one is looked up directly and
+                // removed only when the remote says it is gone (BB-421).
+                // Absence on a mirror proves nothing about the primary card.
+                let mut lookup_failed = false;
                 match if role == RemoteRole::Primary {
                     store::synced_issue_refs(&state.db, provider, &repo).await
                 } else {
@@ -1759,6 +1762,18 @@ pub async fn reconcile_once(state: &AppState) -> anyhow::Result<()> {
                                 for (id, key, number) in local {
                                     if on_remote.contains(&number) {
                                         continue;
+                                    }
+                                    match client.issue_is_gone(owner, name, number).await {
+                                        Ok(true) => {}
+                                        Ok(false) => {
+                                            tracing::info!(%repo, number, key = %key, "issue missing from the remote list still exists; keeping its card");
+                                            continue;
+                                        }
+                                        Err(e) => {
+                                            lookup_failed = true;
+                                            tracing::warn!(%repo, number, key = %key, error = %e, "could not confirm a missing issue; keeping its card");
+                                            continue;
+                                        }
                                     }
                                     match store::delete_synced_issue(
                                         &state.db, id, provider, &repo, number,
@@ -1790,15 +1805,15 @@ pub async fn reconcile_once(state: &AppState) -> anyhow::Result<()> {
                     Ok(_) => {}
                     Err(e) => tracing::warn!(%repo, error = %e, "listing synced issues failed"),
                 }
-                if apply_failed || comment_failed || tie_group_blocked {
-                    // Keep the previous cursor on any apply or comment failure
+                if apply_failed || comment_failed || tie_group_blocked || lookup_failed {
+                    // Keep the previous cursor on any apply, comment or lookup failure
                     // so the next pass retries the failed work; record the
                     // failure on the health row instead of going stale (§10).
                     store::set_remote_error(
                         &state.db,
                         provider,
                         &repo,
-                        Some("reconcile incomplete: apply/comment failure; cursor unchanged"),
+                        Some("reconcile incomplete: apply, comment or lookup failure; cursor unchanged"),
                     )
                     .await
                     .ok();
@@ -1809,6 +1824,7 @@ pub async fn reconcile_once(state: &AppState) -> anyhow::Result<()> {
                         apply_failed,
                         comment_failed,
                         tie_group_blocked,
+                        lookup_failed,
                         "reconcile pass incomplete; leaving cursor unchanged"
                     );
                 } else if let Some(deferred) = deferred_at {

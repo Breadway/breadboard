@@ -102,6 +102,20 @@ fn remote_comment(id: i64, body: &str) -> RemoteComment {
 struct FakeGithub {
     comments: Arc<Mutex<Vec<Value>>>,
     issues: Arc<Mutex<Vec<Value>>>,
+    /// Status for a direct lookup of one issue. Missing numbers are 404. Kept
+    /// apart from `issues` so a test can make the list lag behind.
+    lookups: Arc<Mutex<std::collections::HashMap<i64, u16>>>,
+}
+
+async fn get_issue(
+    State(fake): State<FakeGithub>,
+    axum::extract::Path((_o, _r, n)): axum::extract::Path<(String, String, i64)>,
+) -> (StatusCode, axum::Json<Value>) {
+    let status = fake.lookups.lock().unwrap().get(&n).copied().unwrap_or(404);
+    (
+        StatusCode::from_u16(status).unwrap(),
+        axum::Json(json!({ "number": n })),
+    )
 }
 
 async fn access_token() -> axum::Json<Value> {
@@ -168,6 +182,7 @@ async fn harness() -> (common::TestApp, FakeGithub) {
             axum::routing::post(access_token),
         )
         .route("/repos/{owner}/{repo}/issues", axum::routing::get(list_issues))
+        .route("/repos/{owner}/{repo}/issues/{number}", axum::routing::get(get_issue))
         .route(
             "/repos/{owner}/{repo}/issues/{number}/comments",
             axum::routing::post(create_comment),
@@ -812,6 +827,9 @@ async fn flip_swap_survives_canonical_number_collision() {
 #[tokio::test]
 async fn post_flip_primary_sighting_promotes_and_writeback_follows() {
     let (app, fake) = harness().await;
+    // The flip starts a reconcile in the background. Its list does not have
+    // issue 99 yet, but the issue exists.
+    fake.lookups.lock().unwrap().insert(99, 200);
     // Forgejo-only card flips with NO GitHub counterpart (current_only);
     // the first post-flip GitHub sighting must promote it so comment
     // writeback lands on GitHub, not the demoted Forgejo mirror.
@@ -1360,4 +1378,53 @@ async fn flip_preview_candidate_matches_flip_target() {
     let preview2: Value = resp.json().await.unwrap();
     assert_eq!(preview2["ready"], false, "disabled-only candidate is not flippable");
     assert!(preview2["target_repo"].is_null());
+}
+
+/// BB-421: a list that lags behind must not delete a card. Only a direct
+/// lookup that says the issue is gone does.
+#[tokio::test]
+async fn reconcile_only_removes_a_card_when_the_issue_is_really_gone() {
+    let (app, fake) = harness().await;
+    let project = pilot_project(&app).await;
+    for (number, title) in [(1, "new"), (2, "unclear"), (3, "deleted")] {
+        sync::apply_issue(
+            &app.state,
+            GitProvider::Github,
+            GH_REPO,
+            &remote_issue(number, title, "", "open", false, false, None, "2026-12-01T00:00:00Z"),
+            SyncSource::GithubWebhook,
+        )
+        .await
+        .unwrap();
+    }
+    fake.lookups.lock().unwrap().extend([(1, 200), (2, 500)]);
+    let titles = || async {
+        sqlx::query_scalar::<_, String>("SELECT title FROM issues WHERE project_id = ?1 ORDER BY id")
+            .bind(project.id)
+            .fetch_all(&app.db)
+            .await
+            .unwrap()
+    };
+
+    // The list is empty for all three.
+    sync::reconcile_once(&app.state).await.unwrap();
+    assert_eq!(titles().await, ["new", "unclear"]);
+    let error = || async {
+        sqlx::query_scalar::<_, Option<String>>(
+            "SELECT last_error FROM repo_sync_state WHERE provider = 'github' AND forgejo_repo = ?1",
+        )
+        .bind(GH_REPO)
+        .fetch_one(&app.db)
+        .await
+        .unwrap()
+    };
+    assert!(error().await.is_some(), "an unclear lookup is retried");
+
+    // The next pass settles the unclear one and keeps the key of the first.
+    fake.lookups.lock().unwrap().remove(&2);
+    sync::reconcile_once(&app.state).await.unwrap();
+    assert_eq!(titles().await, ["new"]);
+    assert!(error().await.is_none());
+    let card = store::get_issue_by_key(&app.db, "PILOT-1").await.unwrap();
+    assert_eq!(card.title, "new");
 }
