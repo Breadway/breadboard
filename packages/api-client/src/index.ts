@@ -50,6 +50,19 @@ export interface ProjectShare {
   role: "owner" | "editor" | "viewer";
 }
 
+export interface ProjectInvite {
+  id: number;
+  role: "editor" | "viewer";
+  created_at: string;
+  expires_at: string;
+}
+
+export interface InvitePreview {
+  project_name: string;
+  invited_by: string;
+  role: "editor" | "viewer";
+}
+
 export interface GitHubRepo {
   full_name: string;
   private: boolean;
@@ -1493,6 +1506,17 @@ export class BreadboardClient {
     this.req<void>("PATCH", `/api/projects/${id}/shares/${userId}`, { role });
   removeShare = (id: number, userId: number) =>
     this.req<void>("DELETE", `/api/projects/${id}/shares/${userId}`);
+  listInvites = (id: number) =>
+    this.req<ProjectInvite[]>("GET", `/api/projects/${id}/invites`);
+  /** `url` is only returned here; the server keeps a hash of its secret. */
+  createInvite = (id: number, role: "editor" | "viewer") =>
+    this.req<ProjectInvite & { url: string }>("POST", `/api/projects/${id}/invites`, { role });
+  revokeInvite = (id: number, inviteId: number) =>
+    this.req<void>("DELETE", `/api/projects/${id}/invites/${inviteId}`);
+  previewInvite = (token: string) =>
+    this.req<InvitePreview>("POST", "/api/invites/preview", { token });
+  acceptInvite = (token: string) =>
+    this.req<{ project_id: number; project_name: string }>("POST", "/api/invites/accept", { token });
   searchUsers = (q: string) =>
     this.req<User[]>("GET", `/api/users?q=${encodeURIComponent(q)}`);
 

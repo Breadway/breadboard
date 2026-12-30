@@ -11,6 +11,7 @@
   import Chat from "./lib/Chat.svelte";
   import Inbox from "./lib/Inbox.svelte";
   import Settings from "./lib/Settings.svelte";
+  import Invite, { isInvitePath } from "./lib/Invite.svelte";
   import IssueDrawer from "./lib/IssueDrawer.svelte";
   import CommandPalette from "./lib/CommandPalette.svelte";
   import ReleaseHandoff from "./lib/ReleaseHandoff.svelte";
@@ -18,6 +19,8 @@
   import { closeOpenMenu } from "./lib/ui/Menu.svelte";
 
   let devLoginName = $state("riley");
+  // /invite#<secret> takes over the page until the person joins or leaves.
+  let inviting = $state(isInvitePath());
 
   // A cold load of /chat?dm=<agent> opens that DM. The SPA fallback serves
   // index.html for the path, so this runs before the first paint of a view.
@@ -40,6 +43,7 @@
   // Project keys may contain digits (BB-200's fixture does), so accept them.
   let pendingKey = $state<string | null>(null);
   function onHash() {
+    if (inviting) return;
     const h = decodeURIComponent(location.hash.slice(1));
     if (!h) return;
     if (h === "new") {
@@ -153,6 +157,8 @@
     <p class="dim">{store.authError}. Retrying on its own; you can also try now.</p>
     <button class="btn primary" onclick={() => store.retryNow()}>Retry now</button>
   </div>
+{:else if inviting}
+  <Invite onDone={() => (inviting = false)} />
 {:else if store.auth === "out"}
   <div class="splash signin">
     <div class="glow" aria-hidden="true"></div>

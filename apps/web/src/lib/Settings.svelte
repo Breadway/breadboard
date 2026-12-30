@@ -10,6 +10,7 @@
     NotificationPrefs,
     Project,
     ProjectShare,
+    ProjectInvite,
   } from "@breadboard/api-client";
   import { ago, api, errMsg, store } from "./store.svelte";
   import { STATUSES } from "@breadboard/api-client";
@@ -60,6 +61,12 @@
   let shareRole = $state<"editor" | "viewer">("editor");
   let shareBusy = $state(false);
   let shareError = $state<string | null>(null);
+  let invites = $state<ProjectInvite[]>([]);
+  let inviteRole = $state<"editor" | "viewer">("editor");
+  /** The link just made. It cannot be shown again after this. */
+  let inviteUrl = $state<string | null>(null);
+  let inviteCopied = $state(false);
+  const ownsShared = $derived(!!shareProject && shareProject.owner_id === store.me?.id);
 
   // GitHub first-run repository picker
   let selectedRepos = $state<string[]>([]);
@@ -250,8 +257,11 @@
     shareProject = p;
     shareError = null;
     shareLogin = "";
+    invites = [];
+    inviteUrl = null;
     try {
       shares = await api.listShares(p.id);
+      if (p.owner_id === store.me?.id) invites = await api.listInvites(p.id);
     } catch (e) {
       shares = [];
       shareError = e instanceof Error ? e.message : String(e);
@@ -263,7 +273,60 @@
     shares = [];
     shareLogin = "";
     shareError = null;
+    invites = [];
+    inviteUrl = null;
   }
+
+  async function createInvite() {
+    if (!shareProject) return;
+    shareBusy = true;
+    shareError = null;
+    try {
+      const made = await api.createInvite(shareProject.id, inviteRole);
+      inviteUrl = made.url;
+      inviteCopied = false;
+      invites = await api.listInvites(shareProject.id);
+    } catch (e) {
+      shareError = e instanceof Error ? e.message : String(e);
+    } finally {
+      shareBusy = false;
+    }
+  }
+
+  async function copyInvite(field: HTMLInputElement | null) {
+    if (!inviteUrl) return;
+    try {
+      await navigator.clipboard.writeText(inviteUrl);
+      inviteCopied = true;
+    } catch {
+      // Clipboard refused: select it so it can be copied by hand.
+      field?.focus();
+      field?.select();
+    }
+  }
+
+  async function cancelInvite(invite: ProjectInvite) {
+    if (!shareProject) return;
+    shareBusy = true;
+    shareError = null;
+    try {
+      await api.revokeInvite(shareProject.id, invite.id);
+      inviteUrl = null;
+    } catch (e) {
+      shareError = e instanceof Error ? e.message : String(e);
+    }
+    try {
+      [invites, shares] = await Promise.all([
+        api.listInvites(shareProject.id),
+        api.listShares(shareProject.id),
+      ]);
+    } finally {
+      shareBusy = false;
+    }
+  }
+
+  const inviteEnds = (at: string) =>
+    new Date(at).toLocaleDateString(undefined, { day: "numeric", month: "short" });
 
   async function addShare() {
     if (!shareProject || !shareLogin.trim()) return;
@@ -810,7 +873,36 @@
           {/each}
         </div>
 
+        {#if ownsShared}
+          <div class="share-add invite-new">
+            <h3>Invite with a link</h3>
+            {#if inviteUrl}
+              <div class="row">
+                <input id="invite-url" readonly value={inviteUrl} aria-label="Invite link" onfocus={(e) => e.currentTarget.select()} />
+                <button class="primary" onclick={() => copyInvite(document.getElementById("invite-url") as HTMLInputElement | null)}>{inviteCopied ? "Copied" : "Copy link"}</button>
+              </div>
+              <p class="faint">Send this to one person. It works once, lasts 7 days, and is only shown now.</p>
+            {:else}
+              <div class="row">
+                <select bind:value={inviteRole} aria-label="Role for the invite">
+                  <option value="editor">Editor</option>
+                  <option value="viewer">Viewer</option>
+                </select>
+                <button class="primary" disabled={shareBusy} onclick={createInvite}>Create link</button>
+              </div>
+              <p class="faint">They sign in with GitHub and land in the project. They don't need an account first.</p>
+            {/if}
+            {#each invites as invite (invite.id)}
+              <div class="row invite-row">
+                <span class="grow">{invite.role === "editor" ? "Editor" : "Viewer"} link, until {inviteEnds(invite.expires_at)}</span>
+                <button class="ghost" disabled={shareBusy} onclick={() => cancelInvite(invite)}>Cancel link</button>
+              </div>
+            {/each}
+          </div>
+        {/if}
+
         <div class="share-add">
+          <h3>Add someone who has signed in before</h3>
           <div class="row">
             <input placeholder="@login or display name" bind:value={shareLogin} />
             <select bind:value={shareRole} aria-label="Role for new person">
@@ -820,7 +912,6 @@
             <button class="primary" disabled={shareBusy || !shareLogin.trim()} onclick={addShare}>Add</button>
           </div>
           <p class="faint">
-            They need a breadboard account first. GitHub users can sign in from the login screen.
             Viewers can read and comment; editors can create, edit and move issues.
           </p>
           {#if shareError}<p class="err">{shareError}</p>{/if}
@@ -834,6 +925,11 @@
 <style>
   .wrap { height: 100%; min-height: 0; }
   .err { margin: 0; color: var(--danger); font-size: 12px; }
+  .share-add h3 { margin: 0 0 8px; font-size: 13px; font-weight: 600; }
+  .invite-new { margin-bottom: 18px; }
+  .share-add input { flex: 1; min-width: 0; }
+  .share-add p { margin-top: 8px; }
+  .invite-row { margin-top: 8px; font-size: 13px; }
   .toggles { gap: 5px; }
   .import-area { width: 100%; }
   textarea { width: 100%; }

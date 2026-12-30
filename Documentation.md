@@ -422,6 +422,11 @@ neither is valid.
 | `POST` | `/api/projects/{id}/shares` | owner only: `{ login, role: "editor"\|"viewer" }`. The login may be on any linked provider; `201` |
 | `PATCH` | `/api/projects/{id}/shares/{user_id}` | owner only: `{ role }`; `204` |
 | `DELETE` | `/api/projects/{id}/shares/{user_id}` | owner only; `204` |
+| `GET` | `/api/projects/{id}/invites` | owner only: links that can still be used, `[{ id, role, created_at, expires_at }]`. Never includes the secret |
+| `POST` | `/api/projects/{id}/invites` | owner only, human credentials only: `{ role: "editor"\|"viewer" }`. Returns the invite plus `url`, which is shown once. `201` |
+| `DELETE` | `/api/projects/{id}/invites/{invite_id}` | owner only, human credentials only: cancel an unused link. `204`, or `409` if it was already used or cancelled |
+| `POST` | `/api/invites/preview` | **no sign-in**: `{ token }` returns `{ project_name, invited_by, role }`. `410` with a reason when the link is wrong, used, expired or cancelled |
+| `POST` | `/api/invites/accept` | human credentials only: `{ token }` joins the project and returns `{ project_id, project_name }`. Same `410` reasons |
 | `GET` | `/api/epics` | list; each is `{ …epic, progress: {status→count}, total }` |
 | `POST` | `/api/epics` | `{ key, title, description?, project_id? }`; `201` |
 | `GET` | `/api/epics/{id}` | one epic with `progress` / `total` |
@@ -1355,6 +1360,14 @@ Editing always requires the owner or an `editor` share. `viewer` members can
 read and comment. Only the owner can change shares. Projects created before
 ownership existed are `public` and owned by the oldest account, so an upgrade
 does not lock anyone out. New projects are private by default.
+
+The owner can also invite someone who has never signed in, with a link:
+`{public_url}/invite#<secret>`. It adds one person with the chosen role, works
+once and expires after 7 days. The secret is in the URL fragment, so it is not
+sent in the page request, and only its hash is stored. Joining through a link
+does not send the person to the GitHub App installation page. A link stops
+working if the project changes owner, and never lowers a role someone already
+has. Someone who already has the access leaves the link unused.
 
 Members are added by login across linked identities (`POST
 /api/projects/{id}/shares`), so a GitHub user can be added by their GitHub

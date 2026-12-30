@@ -39,7 +39,8 @@
     "test:activity-truncate": "node tests/activity-truncate.browser.mjs",
     "test:live-updates": "node tests/live-updates.browser.mjs",
     "test:project-channel": "node tests/project-channel.browser.mjs",
-    "test:phone": "node tests/phone.browser.mjs"
+    "test:phone": "node tests/phone.browser.mjs",
+    "test:invite": "node tests/invite.browser.mjs"
   },
   "license": "MIT",
   "dependencies": {
