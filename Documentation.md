@@ -1226,8 +1226,13 @@ row carrying the key and remote ref; webhook, reconcile and a repo re-add skip
 that ref on import, and the remote issue is left untouched. Remote deletions
 flow back locally: `issues` and `issue_comment` `deleted` webhooks remove the
 synced card or comment, and each reconcile pass with synced cards takes a
-complete full snapshot of issues and PRs (all states) and removes local synced
-cards absent from it. A truncated snapshot at the page cap skips vanished-issue
+complete full snapshot of issues and PRs (all states). A synced card absent from
+it is looked up directly, and removed only when the remote answers that the issue
+is gone (`404`, `410`, or an issue that now belongs to another repository or
+number after a transfer). The list alone is not enough, because it can lag behind
+a new issue. Nothing is removed while the repository has issues turned off or uses
+an external tracker. An unclear answer keeps the card and the cursor, so the next
+pass tries again. A truncated snapshot at the page cap skips vanished-issue
 detection. Remote-deleted cards are removed without a tombstone so a restored
 or recreated remote issue can be imported again.
 
