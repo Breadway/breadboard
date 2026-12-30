@@ -1144,3 +1144,52 @@ async fn migration_0045_drops_dead_columns_guards_enums_and_normalizes_timestamp
     .await
     .unwrap();
 }
+
+/// BB-389: projects that are already shared get a channel, existing rooms are
+/// untouched, and a room that already uses the project's name keeps it.
+#[tokio::test]
+async fn migration_0049_gives_shared_projects_a_channel() {
+    let tmp = tempfile::tempdir().unwrap();
+    let pool = SqlitePool::connect(&format!(
+        "sqlite://{}?mode=rwc",
+        tmp.path().join("project-channels.db").display()
+    ))
+    .await
+    .unwrap();
+    for sql in migrations_before("0049") {
+        sqlx::raw_sql(&sql).execute(&pool).await.unwrap();
+    }
+    sqlx::raw_sql(
+        "INSERT INTO users (id, forgejo_id, login, display_name)
+         VALUES (1, 1, 'owner', 'Owner'), (2, 2, 'friend', 'Friend');
+         INSERT INTO projects (id, key, name, owner_id)
+         VALUES (1, 'BOS', 'Bread OS', 1), (2, 'SOLO', 'Solo', 1), (3, 'PLANS', 'Plans', 1);
+         INSERT INTO project_shares (project_id, user_id, role, created_at)
+         VALUES (1, 2, 'editor', '2026-12-01T00:00:00Z'), (3, 2, 'viewer', '2026-12-01T00:00:00Z');
+         INSERT INTO chat_rooms (kind, name, created_at)
+         VALUES ('room', 'plans', '2026-12-01T00:00:00.000000000Z');",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    sqlx::raw_sql(include_str!("../../../migrations/0049_project_channels.sql"))
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let rooms: Vec<(String, Option<i64>)> =
+        sqlx::query_as("SELECT name, project_id FROM chat_rooms ORDER BY id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        rooms,
+        [
+            ("lobby".to_string(), None),
+            ("plans".to_string(), None),
+            ("bos".to_string(), Some(1)),
+            ("plans-project-3".to_string(), Some(3)),
+        ]
+    );
+}

@@ -1136,6 +1136,7 @@ pub async fn add_share(
     }
     let role = body.role.as_deref().unwrap_or("viewer");
     store::upsert_project_share(&app.db, id, target.id, role).await?;
+    store::ensure_project_channel(&app.db, id).await?;
     app.bus.publish_to(
         BoardEvent::AccessChanged { project_id: id },
         vec![target.id],
@@ -1624,6 +1625,14 @@ pub(crate) async fn require_chat_room_access(
     user: &breadboard_core::User,
     room: &breadboard_core::ChatRoom,
 ) -> AppResult<()> {
+    // A project's channel belongs to the project's people, so the instance
+    // owner has no way in to a project that is not shared with them.
+    if let Some(project_id) = room.project_id {
+        return match access::role_for(&app.db, user.id, project_id).await? {
+            Some(_) => Ok(()),
+            None => Err(AppError::Forbidden),
+        };
+    }
     if auth::is_instance_owner(app, user.id).await? {
         return Ok(());
     }
@@ -1656,9 +1665,6 @@ async fn require_chat_upload_access(
     user: &breadboard_core::User,
     stored: &store::StoredUpload,
 ) -> AppResult<()> {
-    if auth::is_instance_owner(app, user.id).await? {
-        return Ok(());
-    }
     if let Some(message_id) = stored.message_id {
         let message = store::get_chat_message(&app.db, message_id)
             .await?
@@ -1670,7 +1676,7 @@ async fn require_chat_upload_access(
             Err(other) => Err(other),
         };
     }
-    if stored.uploader_user_id == Some(user.id) {
+    if stored.uploader_user_id == Some(user.id) || auth::is_instance_owner(app, user.id).await? {
         return Ok(());
     }
     Err(AppError::NotFound)
@@ -1730,10 +1736,11 @@ pub async fn list_chat_pushes(
     user: AuthContext,
     Query(q): Query<PushQuery>,
 ) -> AppResult<Json<Vec<breadboard_core::ChatPush>>> {
-    let (member, _) = chat_member_for(&app, &user, q.agent.as_deref()).await?;
+    let (member, user_id) = chat_member_for(&app, &user, q.agent.as_deref()).await?;
     Ok(Json(
         store::list_chat_pushes(
             &app.db,
+            user_id,
             &member,
             q.after.unwrap_or(0),
             q.limit.unwrap_or(100).clamp(1, 500),
@@ -1815,6 +1822,9 @@ pub async fn list_chat_rooms(
             .map(|name| agent_key(&name))
             .collect();
         rooms.retain(|room| {
+            if room.project_id.is_some() {
+                return true;
+            }
             room.kind == breadboard_core::ChatRoomKind::Dm
                 && room.members.iter().all(|member| {
                     member
@@ -1823,7 +1833,19 @@ pub async fn list_chat_rooms(
                 })
         });
     }
-    Ok(Json(rooms))
+    let mut visible = Vec::with_capacity(rooms.len());
+    for room in rooms {
+        if let Some(project_id) = room.project_id {
+            if access::role_for(&app.db, user.id, project_id)
+                .await?
+                .is_none()
+            {
+                continue;
+            }
+        }
+        visible.push(room);
+    }
+    Ok(Json(visible))
 }
 
 pub async fn create_chat_room(
@@ -1859,10 +1881,35 @@ pub struct ChatMention {
     pub kind: String,
 }
 
+#[derive(Deserialize)]
+pub struct MentionQuery {
+    /// Limit the list to people and agents who take part in this room.
+    #[serde(default)]
+    pub room: Option<i64>,
+}
+
 pub async fn list_chat_mentions(
     State(app): State<AppState>,
     user: AuthUser,
+    Query(q): Query<MentionQuery>,
 ) -> AppResult<Json<Vec<ChatMention>>> {
+    if let Some(id) = q.room {
+        let room = store::get_chat_room(&app.db, id).await?;
+        require_chat_room_access(&app, &user.0, &room).await?;
+        if let Some(project_id) = room.project_id {
+            let mut agents: std::collections::BTreeSet<String> =
+                store::project_channel_agents(&app.db, room.id, project_id)
+                    .await?
+                    .into_iter()
+                    .collect();
+            agents.extend(store::owned_agent_names(&app.db, user.0.id).await?);
+            let people = store::project_people(&app.db, project_id).await?;
+            return Ok(Json(mention_list(
+                agents.into_iter().collect(),
+                people.into_iter().map(|(_, login)| login).collect(),
+            )));
+        }
+    }
     let mut agents: Vec<String> = sqlx::query_scalar(
         "SELECT DISTINCT lower(agent_name) FROM (
             SELECT agent_name FROM agent_profiles
@@ -1881,6 +1928,10 @@ pub async fn list_chat_mentions(
     let humans: Vec<String> = sqlx::query_scalar("SELECT login FROM users ORDER BY login")
         .fetch_all(&app.db)
         .await?;
+    Ok(Json(mention_list(agents, humans)))
+}
+
+fn mention_list(agents: Vec<String>, humans: Vec<String>) -> Vec<ChatMention> {
     let mut out: Vec<ChatMention> = agents
         .into_iter()
         .map(|name| ChatMention {
@@ -1896,7 +1947,19 @@ pub async fn list_chat_mentions(
     }));
     out.sort_by(|a, b| (a.kind.as_str(), &a.slug).cmp(&(b.kind.as_str(), &b.slug)));
     out.dedup_by(|a, b| a.slug == b.slug);
-    Ok(Json(out))
+    out
+}
+
+/// Open the project's channel, creating it if it does not exist yet.
+pub async fn open_project_channel(
+    State(app): State<AppState>,
+    user: AuthUser,
+    Path(id): Path<i64>,
+) -> AppResult<Json<breadboard_core::ChatRoom>> {
+    if access::role_for(&app.db, user.0.id, id).await?.is_none() {
+        return Err(AppError::Forbidden);
+    }
+    Ok(Json(store::ensure_project_channel(&app.db, id).await?))
 }
 
 pub async fn delete_chat_room(
@@ -1912,6 +1975,11 @@ pub async fn delete_chat_room(
     if room.kind == breadboard_core::ChatRoomKind::Room && room.name.as_deref() == Some("lobby") {
         return Err(crate::error::AppError::bad_request(
             "the lobby cannot be deleted",
+        ));
+    }
+    if room.project_id.is_some() {
+        return Err(crate::error::AppError::bad_request(
+            "a project's channel cannot be deleted",
         ));
     }
     let event = BoardEvent::ChatRoomDeleted { id };
@@ -2028,6 +2096,11 @@ pub async fn delete_chat_message(
         .await?
         .ok_or(crate::error::AppError::NotFound)?;
 
+    let room = store::get_chat_room(&app.db, message.room_id).await?;
+    if room.project_id.is_some() {
+        require_chat_room_access(&app, user, &room).await?;
+    }
+
     let actor = match q.agent.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(name) => {
             if !store::user_has_agent(&app.db, user.id, name).await? {
@@ -2076,6 +2149,7 @@ pub async fn compact_chat_room(
             "only shared rooms can be compacted",
         ));
     }
+    require_chat_room_access(&app, &user.0, &room).await?;
     let messages = store::chat_messages(&app.db, room.id, 0, 500).await?;
     if messages.is_empty() {
         return Err(crate::error::AppError::bad_request("nothing to compact"));

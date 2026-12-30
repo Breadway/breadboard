@@ -41,6 +41,7 @@ pub fn router(state: AppState) -> Router {
             "/projects/{id}/shares/{user_id}",
             axum::routing::patch(api::update_share).delete(api::remove_share),
         )
+        .route("/projects/{id}/channel", post(api::open_project_channel))
         // Project remotes + primary flip tooling (BB-366 §1/§9/§10).
         .route(
             "/projects/{id}/remotes",

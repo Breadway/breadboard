@@ -826,8 +826,8 @@ async fn pushes_acknowledge() {
 }
 
 /// Seed one session row per agent plus a second human, so an `@everyone`
-/// fanout has an active, an idle, an idle-but-pinned agent and another human
-/// to reach.
+/// fanout has an active, an idle and an idle-but-pinned agent to reach, and a
+/// human who cannot open the lobby and must not receive its text (BB-389).
 async fn seed_everyone(app: &tu::TestApp, agents: &[(&str, i64, bool)]) {
     let user_id: i64 = sqlx::query_scalar("SELECT id FROM users LIMIT 1")
         .fetch_one(&app.db)
@@ -889,11 +889,9 @@ async fn everyone_pings_only_active_or_pinned_agents() {
     let app = tu::spawn_with_config(|c| c.chat.everyone_active_minutes = 15).await;
     let members = everyone_push_members(&app).await;
     // The idle unpinned agent is skipped: it reads the message from history
-    // when it wakes. Humans always get the ping, and the pin beats idleness.
-    assert_eq!(
-        members,
-        vec!["agent:active-agent", "agent:idle-pinned", "human:other"]
-    );
+    // when it wakes. The pin beats idleness. `other` has no access to the
+    // lobby, so the message is not pushed to them.
+    assert_eq!(members, vec!["agent:active-agent", "agent:idle-pinned"]);
 }
 
 #[tokio::test]
@@ -902,12 +900,7 @@ async fn zero_everyone_window_pings_every_agent() {
     let members = everyone_push_members(&app).await;
     assert_eq!(
         members,
-        vec![
-            "agent:active-agent",
-            "agent:idle-agent",
-            "agent:idle-pinned",
-            "human:other"
-        ]
+        vec!["agent:active-agent", "agent:idle-agent", "agent:idle-pinned"]
     );
 }
 

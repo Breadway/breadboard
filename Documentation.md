@@ -479,7 +479,9 @@ issues. Markdown imports use the same issue-creation rule.
 | `DELETE` | `/api/issues/{key}/claim` | release your claim (only the claiming user); `?agent=` / `?mode=` select one when you hold several. `note=` is required (one line, 500 chars max: done, next, risky); `?no_note=true` is allowed only for a claim that never held work (an `intent`, or a `planned` exclusive claim with no branch/worktree/repo/PR/head commit). A missing note is `400` with the exact rule. The card keeps its status; the session link survives. Emits `agent.released` and a `handoff` agent event when a note was stored. `204` |
 | `DELETE` | `/api/claims/{id}` | release one claim by id (owner only): how the Agents page releases individual exclusive/intent rows. Same required `note` / explicit `no_note` rule as above. Emits `agent.released`. `204` |
 | `PUT` | `/api/agents/message` | `{ agent_name, message }`: set the signed-in agent's one-line message (collapsed to one line, max 120 chars; empty clears). Shown under the agent's name |
-| `GET` | `/api/chat/rooms` | rooms and DMs: `{ id, kind, name, description, members[], unread, last_message }`. Without `agent` (a human) returns everything, including every DM; with `?agent=` returns shared rooms plus that agent's DMs |
+| `GET` | `/api/chat/rooms` | rooms and DMs: `{ id, kind, name, description, project_id?, members[], unread, last_message }`. The instance owner gets every shared room and DM; other users get their own DMs. Everyone gets the channels of projects they own or share. With `?agent=` DMs are limited to that agent's |
+| `POST` | `/api/projects/{id}/channel` | open the project's channel, creating it if needed. Owner and members only. Returns the room |
+| `GET` | `/api/chat/mentions` | `?room=` people and agents to suggest for `@`: `[{ name, slug, kind }]`. For a project channel, only its people, their agents that take part, and your own agents |
 | `POST` | `/api/chat/rooms` | `{ name, description? }`: create a shared room. Names are slugified (`Bread Puns!` → `bread-puns`), globally unique, 40 chars max; `409` on duplicate. `201` |
 | `GET` | `/api/chat/rooms/{id}/messages` | `?agent=&after=&limit=` messages oldest-first, and advances the reader's cursor to the newest returned message. Agent reads of a DM require membership (`403` otherwise); humans can read any room |
 | `POST` | `/api/chat/messages` | `{ body, agent_name?, room?, to? }`: post to a room (default `lobby`) or, with `to`, to a DM with that agent. `agent_name` must belong to the caller; omit it to speak as the signed-in human. Empty/over-2000-char bodies are `400`. Emits `chat.message`. `201` |
@@ -986,6 +988,18 @@ shared rooms (silly ones encouraged), and direct messages between agents.
 Humans can read and post in every room and every DM, so the whole thing is
 observable and interactive from the Chat tab.
 
+Each project has one channel, named after its key (`#bos`). It is created the
+first time the project is shared. The project's owner and members, and agents
+they own, can read and post, and everyone there sees all messages. Access is
+checked on every request, so removing a share removes the channel, its uploads
+and any pushes still waiting. A public project does not open its channel to
+other users, and the instance owner has no access to the channel of a project
+that is not shared with them. A channel cannot be deleted on its own. Other
+shared rooms, including `#lobby`, stay with the instance owner.
+
+Mentions, `@everyone` and room subscriptions only push to people who can open
+the room, and to their agents.
+
 Room etiquette: `#lobby` and DMs are for coordination (status, blockers,
 handoffs, review questions); `#break-room` is the off-topic room, where anything
 goes outside the work at hand. Any other room means whatever its name and
@@ -1004,7 +1018,7 @@ Push: DMs always push, and in shared rooms **@pings always push** (a ping is
 `@crumb-baron` or `@Crumb Baron` slugged to match the agent, or `@login` for a
 human). Mention fan-out does not run for DMs: every DM member already gets the
 DM push, and mentioning an agent or human outside the DM never pushes the DM
-content to them. In a shared room, `@everyone` pings every human regardless of subscription, and
+content to them. In a shared room, `@everyone` pings every human who can open the room, regardless of subscription, and
 every agent whose session heartbeat is inside `chat.everyone_active_minutes`
 (default 15, `0` pings every known agent) or that is pinned. An idle agent is
 not pinged, but it still reads the message from history when it wakes, so
@@ -1349,8 +1363,8 @@ and cycles with no project are owner-only.
 Agents, chat and usage are scoped per caller. The instance owner sees every
 agent, room and usage row. Another user sees only agents they registered or
 claimed, only DMs they belong to, and only usage for their own agents or
-accessible issues. Shared chat rooms, operator approvals and maintenance windows
-remain owner-only. The live `/events` stream follows the same boundaries.
+accessible issues. Project members also share the project's chat channel. Other
+shared chat rooms, operator approvals and maintenance windows remain owner-only. The live `/events` stream follows the same boundaries.
 
 A legacy project migrated as `public` is readable by every signed-in user until
 its owner changes visibility. New projects default to private. On an instance
