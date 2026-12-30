@@ -1167,7 +1167,8 @@ async fn migration_0049_gives_shared_projects_a_channel() {
          INSERT INTO project_shares (project_id, user_id, role, created_at)
          VALUES (1, 2, 'editor', '2026-12-01T00:00:00Z'), (3, 2, 'viewer', '2026-12-01T00:00:00Z');
          INSERT INTO chat_rooms (kind, name, created_at)
-         VALUES ('room', 'plans', '2026-12-01T00:00:00.000000000Z');",
+         VALUES ('room', 'plans', '2026-12-01T00:00:00.000000000Z'),
+                ('room', 'plans-project-3', '2026-12-01T00:00:00.000000000Z');",
     )
     .execute(&pool)
     .await
@@ -1188,8 +1189,9 @@ async fn migration_0049_gives_shared_projects_a_channel() {
         [
             ("lobby".to_string(), None),
             ("plans".to_string(), None),
+            ("plans-project-3".to_string(), None),
             ("bos".to_string(), Some(1)),
-            ("plans-project-3".to_string(), Some(3)),
+            ("plans_project_3".to_string(), Some(3)),
         ]
     );
 }

@@ -8974,8 +8974,10 @@ pub async fn ensure_project_channel(db: &SqlitePool, project_id: i64) -> AppResu
             .bind(&name)
             .fetch_one(&mut *tx)
             .await?;
+            // Room names people choose never contain an underscore, so this
+            // cannot clash with one.
             if taken {
-                name = format!("{name}-project-{project_id}");
+                name = format!("{name}_project_{project_id}");
             }
             sqlx::query_scalar(
                 "INSERT INTO chat_rooms (kind, name, project_id, created_at)
@@ -9839,6 +9841,22 @@ pub async fn post_chat_message(
     uploader_user_id: i64,
 ) -> AppResult<ChatMessage> {
     let mut tx = crate::db::begin_write(db).await?;
+    // Check a project channel again under the write lock. A share removed after
+    // the caller's own check must not let one more message in.
+    let allowed: bool = sqlx::query_scalar(
+        "SELECT NOT EXISTS (
+            SELECT 1 FROM chat_rooms r JOIN projects p ON p.id = r.project_id
+             WHERE r.id = ?1 AND p.owner_id IS NOT ?2
+               AND NOT EXISTS (SELECT 1 FROM project_shares s
+                                WHERE s.project_id = p.id AND s.user_id = ?2))",
+    )
+    .bind(room_id)
+    .bind(uploader_user_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if !allowed {
+        return Err(AppError::Forbidden);
+    }
     let row: ChatMessageRow = sqlx::query_as(
         "INSERT INTO chat_messages
             (room_id, author_member, author_display, author_kind, body, created_at)

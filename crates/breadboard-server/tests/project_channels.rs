@@ -326,12 +326,81 @@ async fn a_taken_room_name_still_gets_a_channel_that_cannot_be_deleted() {
     let body = json!({ "name": "bos" });
     let plain = w.ok(&w.owner, Method::POST, "/api/chat/rooms", body).await;
     let project = w.project(&w.owner, "BOS").await;
+    let body = json!({ "name": format!("bos-project-{project}") });
+    w.ok(&w.owner, Method::POST, "/api/chat/rooms", body).await;
     let path = format!("/api/projects/{project}/channel");
     let room = w.ok(&w.owner, Method::POST, &path, json!({})).await;
     assert_ne!(room["id"], plain["id"]);
-    assert_eq!(room["name"], format!("bos-project-{project}"));
+    assert_eq!(room["name"], format!("bos_project_{project}"));
 
     let path = format!("/api/chat/rooms/{}", room["id"]);
     let (status, _) = w.raw(&w.owner, Method::DELETE, &path, json!({})).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn agent_activity_does_not_quote_a_channel_the_reader_cannot_open() {
+    let w = World::new().await;
+    let mine = w.project(&w.friend, "MINE").await;
+    let open = format!("/api/projects/{mine}/channel");
+    w.ok(&w.friend, Method::POST, &open, json!({})).await;
+    w.agent(&w.friend, "rye runner").await;
+    let body = json!({ "room": "mine", "body": "secret plan", "agent_name": "rye runner" });
+    w.ok(&w.friend, Method::POST, "/api/chat/messages", body)
+        .await;
+
+    let sent = "/api/agents/rye%20runner/events?kind=chat_sent";
+    let seen = w.get(&w.friend, sent).await;
+    assert_eq!(seen["events"][0]["summary"], "secret plan");
+    // The instance owner may open the agent's activity, but not that channel.
+    let seen = w.get(&w.owner, sent).await;
+    assert_eq!(seen["events"], json!([]));
+    let all = w.get(&w.owner, "/api/agents/rye%20runner/events").await;
+    assert!(!all.to_string().contains("secret plan"));
+    assert!(!all["events"].as_array().unwrap().is_empty());
+
+    // Someone taken off a project loses the quotes from its channel as well.
+    let (project, _) = w.shared().await;
+    let body = json!({ "room": "bos", "body": "bos detail", "agent_name": "rye runner" });
+    w.ok(&w.friend, Method::POST, "/api/chat/messages", body)
+        .await;
+    assert!(w
+        .get(&w.owner, sent)
+        .await
+        .to_string()
+        .contains("bos detail"));
+    w.unshare(project).await;
+    assert!(!w
+        .get(&w.friend, sent)
+        .await
+        .to_string()
+        .contains("bos detail"));
+}
+
+/// The request's own check can pass just before a share is removed. Saving the
+/// message checks again, so this calls the save step directly.
+#[tokio::test]
+async fn a_message_cannot_be_saved_after_the_share_is_gone() {
+    use breadboard_core::ChatAuthorKind;
+    use breadboard_server::{error::AppError, store};
+    let w = World::new().await;
+    let (project, room) = w.shared().await;
+    let save = || {
+        store::post_chat_message(
+            &w.app.db,
+            room,
+            "human:friend",
+            "friend",
+            ChatAuthorKind::Human,
+            "one more",
+            &[],
+            w.friend_id,
+        )
+    };
+    save().await.unwrap();
+    w.unshare(project).await;
+    assert!(matches!(save().await, Err(AppError::Forbidden)));
+    let path = format!("/api/chat/rooms/{room}/messages");
+    let left = w.get(&w.owner, &path).await;
+    assert_eq!(left.as_array().unwrap().len(), 1);
 }

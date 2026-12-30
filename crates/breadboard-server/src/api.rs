@@ -1135,8 +1135,9 @@ pub async fn add_share(
         ));
     }
     let role = body.role.as_deref().unwrap_or("viewer");
-    store::upsert_project_share(&app.db, id, target.id, role).await?;
+    // Channel first, so a failure here cannot leave a share behind.
     store::ensure_project_channel(&app.db, id).await?;
+    store::upsert_project_share(&app.db, id, target.id, role).await?;
     app.bus.publish_to(
         BoardEvent::AccessChanged { project_id: id },
         vec![target.id],

@@ -6,11 +6,12 @@ ALTER TABLE chat_rooms ADD COLUMN project_id INTEGER REFERENCES projects(id) ON 
 CREATE UNIQUE INDEX idx_chat_room_project ON chat_rooms(project_id) WHERE project_id IS NOT NULL;
 
 -- Projects that are already shared get their channel now. Others get one the
--- first time they are shared.
+-- first time they are shared. Names people choose never contain an underscore,
+-- so the fallback name cannot clash.
 INSERT INTO chat_rooms (kind, name, project_id, created_at)
 SELECT 'room',
        CASE WHEN EXISTS (SELECT 1 FROM chat_rooms r WHERE r.kind = 'room' AND r.name = lower(p.key))
-            THEN lower(p.key) || '-project-' || p.id
+            THEN lower(p.key) || '_project_' || p.id
             ELSE lower(p.key) END,
        p.id,
        strftime('%Y-%m-%dT%H:%M:%f', 'now') || '000000Z'

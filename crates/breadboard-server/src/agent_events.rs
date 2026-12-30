@@ -237,9 +237,11 @@ fn parse_kinds(value: Option<&str>) -> AppResult<String> {
         .join(","))
 }
 
-/// One newest-first page for `name`.
+/// One newest-first page for `name`, as `user_id` may see it. A `chat_sent`
+/// summary quotes the message, so it needs access to the room it was sent in.
 pub async fn list_agent_events(
     db: &SqlitePool,
+    user_id: i64,
     name: &str,
     query: &AgentEventQuery,
 ) -> AppResult<AgentEventPage> {
@@ -261,7 +263,16 @@ pub async fn list_agent_events(
                 u.login AS actor, e.at
            FROM agent_events e
            LEFT JOIN users u ON u.id = e.actor_id
+           LEFT JOIN chat_rooms r ON r.id = e.room_id
           WHERE e.agent_name = ?1
+            AND (e.kind <> 'chat_sent'
+              OR r.kind = 'dm'
+              OR (r.project_id IS NULL AND ?7 = (SELECT MIN(id) FROM users))
+              OR EXISTS (
+                SELECT 1 FROM projects p
+                 WHERE p.id = r.project_id AND (p.owner_id = ?7 OR EXISTS (
+                    SELECT 1 FROM project_shares s
+                     WHERE s.project_id = p.id AND s.user_id = ?7))))
             AND (?2 = '' OR e.at >= ?2)
             AND (?3 = '' OR e.at <= ?3)
             AND (?4 = '' OR instr(','||?4||',', ','||e.kind||',') > 0)
@@ -275,6 +286,7 @@ pub async fn list_agent_events(
     .bind(&kinds)
     .bind(before)
     .bind(limit + 1)
+    .bind(user_id)
     .fetch_all(db)
     .await?;
 
@@ -355,7 +367,7 @@ pub async fn agent_events(
     {
         return Err(crate::error::AppError::Forbidden);
     }
-    Ok(Json(list_agent_events(&app.db, &name, &query).await?))
+    Ok(Json(list_agent_events(&app.db, user.0.id, &name, &query).await?))
 }
 
 /// Routes owned by this module, merged by `http::router`.
