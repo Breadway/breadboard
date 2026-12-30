@@ -9829,6 +9829,32 @@ pub async fn chat_messages(
     hydrate_messages(db, rows).await
 }
 
+/// Check project channel access again under the write lock. Every change to a
+/// channel's messages calls this first, so a share removed after the caller's
+/// own check cannot let one more change through. Other rooms are not affected.
+async fn require_channel_access_tx(
+    tx: &mut sqlx::Transaction<'static, sqlx::Sqlite>,
+    room_id: i64,
+    user_id: i64,
+) -> AppResult<()> {
+    let allowed: bool = sqlx::query_scalar(
+        "SELECT NOT EXISTS (
+            SELECT 1 FROM chat_rooms r JOIN projects p ON p.id = r.project_id
+             WHERE r.id = ?1 AND p.owner_id IS NOT ?2
+               AND NOT EXISTS (SELECT 1 FROM project_shares s
+                                WHERE s.project_id = p.id AND s.user_id = ?2))",
+    )
+    .bind(room_id)
+    .bind(user_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    if allowed {
+        Ok(())
+    } else {
+        Err(AppError::Forbidden)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn post_chat_message(
     db: &SqlitePool,
@@ -9841,22 +9867,7 @@ pub async fn post_chat_message(
     uploader_user_id: i64,
 ) -> AppResult<ChatMessage> {
     let mut tx = crate::db::begin_write(db).await?;
-    // Check a project channel again under the write lock. A share removed after
-    // the caller's own check must not let one more message in.
-    let allowed: bool = sqlx::query_scalar(
-        "SELECT NOT EXISTS (
-            SELECT 1 FROM chat_rooms r JOIN projects p ON p.id = r.project_id
-             WHERE r.id = ?1 AND p.owner_id IS NOT ?2
-               AND NOT EXISTS (SELECT 1 FROM project_shares s
-                                WHERE s.project_id = p.id AND s.user_id = ?2))",
-    )
-    .bind(room_id)
-    .bind(uploader_user_id)
-    .fetch_one(&mut *tx)
-    .await?;
-    if !allowed {
-        return Err(AppError::Forbidden);
-    }
+    require_channel_access_tx(&mut tx, room_id, uploader_user_id).await?;
     let row: ChatMessageRow = sqlx::query_as(
         "INSERT INTO chat_messages
             (room_id, author_member, author_display, author_kind, body, created_at)
@@ -9952,8 +9963,18 @@ pub async fn delete_chat_message(
     db: &SqlitePool,
     id: i64,
     deleted_by: &str,
+    user_id: i64,
 ) -> AppResult<Option<Vec<String>>> {
     let mut tx = crate::db::begin_write(db).await?;
+    let room_id: Option<i64> =
+        sqlx::query_scalar("SELECT room_id FROM chat_messages WHERE id = ?1")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let Some(room_id) = room_id else {
+        return Ok(None);
+    };
+    require_channel_access_tx(&mut tx, room_id, user_id).await?;
     let changed = sqlx::query(
         "UPDATE chat_messages SET deleted_at = ?1, deleted_by = ?2
           WHERE id = ?3 AND deleted_at IS NULL",
@@ -9991,8 +10012,11 @@ pub async fn compact_chat_room(
     room_id: i64,
     summary: &str,
     included_ids: &[i64],
+    user_id: i64,
 ) -> AppResult<breadboard_core::ChatMessage> {
     let mut tx = crate::db::begin_write(db).await?;
+    // Summarizing can take minutes, so access may well have changed by now.
+    require_channel_access_tx(&mut tx, room_id, user_id).await?;
     let now = now_rfc3339();
     let row: ChatMessageRow = sqlx::query_as(
         "INSERT INTO chat_messages

@@ -1135,6 +1135,9 @@ pub async fn add_share(
         ));
     }
     let role = body.role.as_deref().unwrap_or("viewer");
+    if !matches!(role, "editor" | "viewer") {
+        return Err(AppError::bad_request("role must be `editor` or `viewer`"));
+    }
     // Channel first, so a failure here cannot leave a share behind.
     store::ensure_project_channel(&app.db, id).await?;
     store::upsert_project_share(&app.db, id, target.id, role).await?;
@@ -2124,7 +2127,7 @@ pub async fn delete_chat_message(
         }
     };
 
-    let Some(paths) = store::delete_chat_message(&app.db, id, &actor).await? else {
+    let Some(paths) = store::delete_chat_message(&app.db, id, &actor, user.id).await? else {
         return Err(crate::error::AppError::NotFound);
     };
     crate::uploads::remove_stored(&app.config.uploads_dir(), &paths).await;
@@ -2163,6 +2166,7 @@ pub async fn compact_chat_room(
         room.id,
         &summary.text,
         &summary.included_message_ids,
+        user.0.id,
     )
     .await?;
     app.bus.publish(BoardEvent::ChatMessage {

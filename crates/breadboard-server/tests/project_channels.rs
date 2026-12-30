@@ -377,17 +377,18 @@ async fn agent_activity_does_not_quote_a_channel_the_reader_cannot_open() {
         .contains("bos detail"));
 }
 
-/// The request's own check can pass just before a share is removed. Saving the
-/// message checks again, so this calls the save step directly.
+/// The request's own check can pass just before a share is removed. Each change
+/// checks again as it is saved, so this calls the save steps directly.
 #[tokio::test]
-async fn a_message_cannot_be_saved_after_the_share_is_gone() {
+async fn nothing_in_a_channel_changes_after_the_share_is_gone() {
     use breadboard_core::ChatAuthorKind;
     use breadboard_server::{error::AppError, store};
     let w = World::new().await;
     let (project, room) = w.shared().await;
-    let save = || {
+    let db = &w.app.db;
+    let post = || {
         store::post_chat_message(
-            &w.app.db,
+            db,
             room,
             "human:friend",
             "friend",
@@ -397,10 +398,58 @@ async fn a_message_cannot_be_saved_after_the_share_is_gone() {
             w.friend_id,
         )
     };
-    save().await.unwrap();
+    let first = post().await.unwrap().id;
+    let second = post().await.unwrap().id;
+    // All three work while the project is shared.
+    let compacted = store::compact_chat_room(db, room, "so far", &[first], w.friend_id)
+        .await
+        .unwrap()
+        .id;
+    assert!(
+        store::delete_chat_message(db, compacted, "human:friend", w.friend_id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
     w.unshare(project).await;
-    assert!(matches!(save().await, Err(AppError::Forbidden)));
+    let posted = post().await.map(|_| ());
+    let deleted = store::delete_chat_message(db, second, "human:friend", w.friend_id)
+        .await
+        .map(|_| ());
+    let compacted = store::compact_chat_room(db, room, "hidden", &[second], w.friend_id)
+        .await
+        .map(|_| ());
+    for (what, result) in [
+        ("post", posted),
+        ("delete", deleted),
+        ("compact", compacted),
+    ] {
+        assert!(matches!(result, Err(AppError::Forbidden)), "{what}");
+    }
     let path = format!("/api/chat/rooms/{room}/messages");
     let left = w.get(&w.owner, &path).await;
-    assert_eq!(left.as_array().unwrap().len(), 1);
+    let ids: Vec<i64> = left
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(ids, [second]);
+}
+
+#[tokio::test]
+async fn a_refused_share_leaves_nothing_behind() {
+    let w = World::new().await;
+    let project = w.project(&w.owner, "BOS").await;
+    let path = format!("/api/projects/{project}/shares");
+    let body = json!({ "login": "friend", "role": "boss" });
+    let (status, _) = w.raw(&w.owner, Method::POST, &path, body).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let channels: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM chat_rooms WHERE project_id IS NOT NULL")
+            .fetch_one(&w.app.db)
+            .await
+            .unwrap();
+    assert_eq!(channels, 0);
 }
