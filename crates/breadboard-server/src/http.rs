@@ -192,6 +192,7 @@ pub fn router(state: AppState) -> Router {
         )
         .merge(crate::commits::routes())
         .merge(crate::agent_events::routes())
+        .merge(crate::invites::routes())
         .route(
             "/chat/rooms",
             get(api::list_chat_rooms).post(api::create_chat_room),
