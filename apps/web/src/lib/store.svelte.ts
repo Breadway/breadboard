@@ -29,7 +29,7 @@ import {
 export const api = new BreadboardClient();
 
 type AuthState = "loading" | "in" | "out" | "error";
-export type View = "board" | "backlog" | "roadmap" | "approvals" | "agents" | "chat" | "inbox" | "settings";
+export type View = "board" | "backlog" | "roadmap" | "reviews" | "approvals" | "agents" | "chat" | "inbox" | "settings";
 
 /** Multi-select filter facets. Facets combine with AND; values inside one
  *  facet combine with OR. An empty facet means "no constraint". */
@@ -48,6 +48,10 @@ export interface Filters {
   /** Agent presence: any claim, no claim, or don't care. */
   claimed: "" | "claimed" | "unclaimed";
   types: IssueType[];
+  /** Only issues with a linked pull request. */
+  has_pr: boolean;
+  /** Only issues blocked by an open issue or a blocked agent claim. */
+  blocked: boolean;
   text: string;
   /** Composite `facet:value` keys to hide. This is the opposite of the
    *  include facets: an issue matching any excluded key is dropped. */
@@ -81,6 +85,8 @@ export function emptyFilters(): Filters {
     agentStates: [],
     claimed: "",
     types: [],
+    has_pr: false,
+    blocked: false,
     text: "",
     excluded: [],
   };
@@ -162,6 +168,11 @@ interface MatchCtx {
   unassigned: boolean;
   claimed: Filters["claimed"];
   claims: Map<number, AgentClaim> | null;
+  blocked: boolean;
+  hasPr: boolean;
+  blockedIds: Set<number>;
+  prIssueIds: Set<number>;
+  issueById: Map<number, Issue>;
 }
 
 const NO_ISSUES: Issue[] = [];
@@ -301,6 +312,8 @@ class Store {
       f.agents.length +
       f.agentStates.length +
       (f.claimed ? 1 : 0) +
+      (f.has_pr ? 1 : 0) +
+      (f.blocked ? 1 : 0) +
       f.types.length +
       (f.text.trim() ? 1 : 0) +
       f.excluded.length
@@ -323,11 +336,20 @@ class Store {
     return this.#matches(issue, opts.ignoreCycles ? this.#cycleFilterCtx : this.#filterCtx);
   }
 
-  #prepareFilters(ignoreCycles: boolean): MatchCtx {
-    const f = this.filters;
+  /** Issues passing every filter except the ones `relax` removes, for the
+   *  per-option counts in the filter dialog. */
+  pool(relax: (f: Filters) => void): Issue[] {
+    const f = $state.snapshot(this.filters) as Filters;
+    relax(f);
+    const ctx = this.#prepareFilters(false, f);
+    return this.issues.filter((i) => this.#matches(i, ctx));
+  }
+
+  #prepareFilters(ignoreCycles: boolean, f: Filters = this.filters): MatchCtx {
     // Only track claims when a claim facet can actually exclude an issue, so
     // heartbeat updates do not invalidate issue filtering.
     const wantsClaims =
+      f.blocked ||
       f.claimed !== "" ||
       f.agents.length > 0 ||
       f.agentStates.length > 0 ||
@@ -339,7 +361,23 @@ class Store {
             .map((a) => [a.issue_id, a] as const),
         )
       : null;
+    const ids = new Map(this.issues.map((i) => [i.id, i] as const));
+    const prIssueIds = new Set<number>();
+    const blockedIds = new Set<number>();
+    for (const i of this.issues) {
+      for (const l of i.links) {
+        const t = ids.get(l.target_id);
+        if (t?.type === "pr") prIssueIds.add(i.id);
+        if (l.kind === "blocked-by" && t && t.status !== "done") blockedIds.add(i.id);
+      }
+    }
+    for (const c of this.agents) if (c.state === "blocked") blockedIds.add(c.issue_id);
     return {
+      blocked: f.blocked,
+      hasPr: f.has_pr,
+      blockedIds,
+      prIssueIds,
+      issueById: ids,
       projectKeys: new Set(f.projects),
       projectKeyById: new Map(this.projects.map((p) => [p.id, p.key] as const)),
       archivedProjectIds: new Set(
@@ -387,9 +425,19 @@ class Store {
     if (c.assignees.size && (i.assignee_id == null || !c.assignees.has(i.assignee_id))) return false;
     if (c.unassigned && i.assignee_id != null) return false;
     if (c.types.size && !c.types.has(i.type)) return false;
+    if (c.hasPr && !c.prIssueIds.has(i.id)) return false;
+    if (c.blocked && !c.blockedIds.has(i.id)) return false;
     if (c.text) {
-      const hay = `${i.key} ${i.title} ${i.body} ${i.labels.join(" ")}`.toLowerCase();
-      if (!hay.includes(c.text)) return false;
+      const pk = c.projectKeyById.get(i.project_id) ?? "";
+      const cl = c.claims?.get(i.id);
+      const prText = i.links
+        .flatMap((l) => {
+          const t = c.issueById.get(l.target_id);
+          return t?.type === "pr" ? [`${t.key} PR #${t.forgejo_ref?.number ?? t.secondary_ref?.number ?? ""}`] : [];
+        })
+        .join(" ");
+      const hay = `${i.key} ${i.title} ${i.body} ${i.labels.join(" ")} ${pk} ${cl?.agent_name ?? ""} ${prText}`.toLowerCase();
+      if (!c.text.split(/\s+/).every((word) => hay.includes(word))) return false;
     }
     if (c.claims) {
       const claim = c.claims.get(i.id);

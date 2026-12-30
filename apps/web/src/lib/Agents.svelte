@@ -9,7 +9,9 @@
     type AgentState,
   } from "@breadboard/api-client";
   import { ago, api, claimStale, errMsg, store, statusName } from "./store.svelte";
+  import { prHrefForNumber } from "./prLinks";
   import StatusGlyph from "./ui/StatusGlyph.svelte";
+  import Avatar from "./ui/Avatar.svelte";
   import Ring from "./ui/Ring.svelte";
   import UsageStats from "./UsageStats.svelte";
   import ActivityPanel from "./ActivityPanel.svelte";
@@ -703,10 +705,6 @@
     openAgentId = null;
   }
 
-  function shortKey(key: string): string {
-    return key.split("-").pop() ?? key;
-  }
-
   async function copySession(id: string | null) {
     if (!id) return;
     try {
@@ -1029,7 +1027,8 @@
 
 {#snippet claimRow(c: (typeof claims)[number])}
   {@const stale = c.mode === "exclusive" && claimStale(c.last_heartbeat, now)}
-  {@const pr = safeHttpUrl(c.pr_url)}
+  {@const issueForPr = store.issueByKey(c.key)}
+  {@const pr = safeHttpUrl(c.pr_url) ?? (c.pr_number && issueForPr ? prHrefForNumber(issueForPr, String(c.pr_number), store.project(issueForPr.project_id)) : null)}
   <div class="row" class:stale class:intent={c.mode === "intent"}>
     <StatusGlyph status={c.board_status} size={12} />
     <button class="key" onclick={() => openIssue(c.key)} title="Open {c.key}">{c.key}</button>
@@ -1132,16 +1131,14 @@
     aria-label="Open {g.name}, {isOrchestrator ? 'orchestrator, ' : parent ? 'subagent, ' : ''}{g.work.length} issues, {g.presence}{parent ? `, under ${parent.name}` : ''}{g.hidden ? ', hidden' : ''}{g.pinned ? `, pinned${g.pinnedBy ? ` by ${g.pinnedBy}` : ''}` : ''}"
   >
     <header class="acheck">
-      <span class="avatar" aria-hidden="true">
-        <svg viewBox="0 0 16 16"><rect x="3.2" y="5" width="9.6" height="7.4" rx="2" fill="none" stroke="currentColor" stroke-width="1.3" /><path d="M8 2.2v2.6M6.1 8.2h.01M9.9 8.2h.01M6.4 10.4h3.2" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" /></svg>
-      </span>
+      <Avatar name={g.name} />
       <div class="aid">
         {#if isOrchestrator}
-          <span class="role-badge orch">orchestrator</span>
+          <span class="tag role-badge orch">orchestrator</span>
         {:else if parent}
-          <span class="role-badge sub">subagent</span>
+          <span class="tag role-badge sub">subagent</span>
         {:else if unlinkedParent}
-          <span class="role-badge unlinked">unlinked</span>
+          <span class="tag role-badge unlinked">unlinked</span>
         {/if}
         <span class="aname" title={g.name}>{g.name}</span>
         {#if g.sessionTitle}
@@ -1155,33 +1152,33 @@
       <span class="badges">
         {#if isOrchestrator}
           <span
-            class="subagent-badge"
+            class="tag subagent-badge"
             title="{directLive} live of {direct.length} direct subagent{direct.length === 1 ? '' : 's'}"
           >{directLive} live</span>
         {/if}
         {#if g.hidden}
-          <span class="hidden-badge" title="Hidden from the default view; claims and chat identity remain">hidden</span>
+          <span class="tag hidden-badge" title="Hidden from the default view; claims and chat identity remain">hidden</span>
         {/if}
         {#if g.pinned}
           <span
-            class="pinned-badge"
+            class="tag pinned-badge"
             title="Pinned{g.pinnedBy ? ` by ${g.pinnedBy}` : ''}; automatic roster cleanup never removes this row. Kill still does."
           >pinned</span>
         {/if}
         {#if g.abandoned}
-          <span class="idle-badge" title={g.abandonedReason ?? "No claims, chat or reviews and idle past the prune window"}>abandoned</span>
+          <span class="tag idle-badge" title={g.abandonedReason ?? "No claims, chat or reviews and idle past the prune window"}>abandoned</span>
         {/if}
         {#if g.paused}
-          <span class="paused-badge" title="Claims kept; new claims blocked until resumed">paused</span>
+          <span class="tag paused-badge" title="Claims kept; new claims blocked until resumed">paused</span>
         {:else if g.stale > 0}
-          <span class="stale-badge" title="No heartbeat for a while; these claims may be abandoned">
+          <span class="tag stale-badge" title="No heartbeat for a while; these claims may be abandoned">
             <svg class="clock" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" stroke-width="1.4" /><path d="M8 4.8V8l2.2 1.4" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" /></svg>
             {g.stale}
           </span>
         {:else if g.presence === "stale"}
-          <span class="idle-badge" title="No recent heartbeat">stale</span>
+          <span class="tag idle-badge" title="No recent heartbeat">stale</span>
         {/if}
-        {#if g.intents.length}<span class="queued-badge" title="Queued intents">{g.intents.length} queued</span>{/if}
+        {#if g.intents.length}<span class="tag queued-badge" title="Queued intents">{g.intents.length} queued</span>{/if}
       </span>
     </header>
 
@@ -1227,7 +1224,7 @@
             class:intent={c.mode === "intent"}
             class:stale
             title="{c.key} · {c.issue_title} · {c.board_status}{c.mode === 'intent' ? ' (queued)' : ''}{stale ? ' · stale' : ''}"
-          >{shortKey(c.key)}</span>
+          >{c.key}</span>
         {/each}
       </div>
     {:else}
@@ -1353,9 +1350,9 @@
 {#snippet hiddenGroup(g: Group)}
   {@const kids = childrenById.get(g.id) ?? []}
   <div class="hidden-group" data-hidden-group={g.id} data-reason={g.hidden ? "hidden" : "stale"}>
-    <span class="role-badge orch">orchestrator</span>
+    <span class="tag role-badge orch">orchestrator</span>
     <b class="group-name">{g.name}</b>
-    <span class="hidden-badge">{g.hidden ? "hidden" : "stale"}</span>
+    <span class="tag hidden-badge">{g.hidden ? "hidden" : "stale"}</span>
     <span class="group-meta">{kids.length} subagent{kids.length === 1 ? "" : "s"} still shown</span>
     <span class="grow"></span>
     <button class="btn ghost sm" onclick={() => focusOn(g.name)}>Focus</button>
@@ -1390,27 +1387,17 @@
   </div>
 {/snippet}
 
-<div class="wrap">
-  <header class="summary">
-    <div class="progress">
-      <div class="ptop">
-        <span class="plabel">{tallies.done} of {work.length} done</span>
-        <span class="plive" class:off={!store.connected || !!store.agentsError}>
-          <i></i>{store.agentsError ? "roster offline" : store.connected ? "live" : "reconnecting"}
-        </span>
-      </div>
-      <div class="track" role="progressbar" aria-valuenow={tallies.done} aria-valuemin={0} aria-valuemax={work.length}>
-        {#if work.length}
-          <span class="fill" style="width:{(tallies.done / work.length) * 100}%"></span>
-        {/if}
-      </div>
-      <span class="widget-line" title="Server roll-up, same shape as the opencode bb-status widget">{store.agentLine || "No active agent claims"}</span>
-    </div>
-
-    <!-- Zero-agent roster: no stat tiles at all. A dashboard of zeros above
-         the empty message is noise; the empty state below says it plainly. -->
-    {#if allGroups.length}
-      <div class="stats">
+<div class="pad wide wrap">
+  <div class="row">
+    <b class="plabel">{tallies.done} of {work.length} done</b>
+    <span class="tag plive" class:off={!store.connected || !!store.agentsError} style="--c:{!store.connected || store.agentsError ? "var(--danger)" : "var(--ok)"}">{store.agentsError ? "roster offline" : store.connected ? "live" : "reconnecting"}</span>
+    <span class="faint widget-line" title="Server roll-up, same shape as the opencode bb-status widget">{store.agentLine || "No active agent claims"}</span>
+  </div>
+  <div class="bar progress" role="progressbar" aria-valuenow={tallies.done} aria-valuemin={0} aria-valuemax={work.length}>
+    <i style="width:{work.length ? (tallies.done / work.length) * 100 : 0}%;background:var(--done)"></i>
+  </div>
+  {#if allGroups.length}
+    <div class="tallies mini stats">
         <div class="stat"><b>{shownCount}</b><span>shown</span></div>
         <div class="stat" class:live={liveSessions > 0}><b>{liveSessions}</b><span>live</span></div>
         <div class="stat" class:warn={staleAgentCount > 0}><b>{staleAgentCount}</b><span>stale</span></div>
@@ -1425,12 +1412,11 @@
         <div class="stat"><b>{tallies.review}</b><span>review</span></div>
         <div class="stat" class:bad={tallies.blocked > 0}><b>{tallies.blocked}</b><span>blocked</span></div>
         <div class="stat" class:warn={pausedCount > 0}><b>{pausedCount}</b><span>paused</span></div>
-      </div>
-    {/if}
-    {#if dragReason}
-      <p class="drag-reason" role="status" aria-live="polite">{dragReason}</p>
-    {/if}
-  </header>
+    </div>
+  {/if}
+  {#if dragReason}
+    <p class="drag-reason" role="status" aria-live="polite">{dragReason}</p>
+  {/if}
 
   {#if store.agentsError}
     <div class="roster-error" role="alert" data-roster-error>
@@ -1441,15 +1427,13 @@
     </div>
   {/if}
 
-  <div class="bar">
-    <div class="seg">
+  <div class="row toolbar">
       <button class:on={!staleOnly} onclick={() => (staleOnly = false)}>
-        All <span>{shownCount} shown</span>
+        All
       </button>
       <button class:on={staleOnly} onclick={() => (staleOnly = true)}>
-        Stale claims <span class:bad={staleCount > 0}>{staleCount}</span>
+        Stale claims {staleCount}
       </button>
-    </div>
     <button
       class="hidden-toggle"
       class:on={showHidden}
@@ -1459,7 +1443,7 @@
         : "No hidden agents"}
       onclick={() => (showHidden = !showHidden)}
     >
-      {showHidden ? "Showing hidden" : "Show hidden"} <span>{hiddenCount}</span>
+      {showHidden ? "Showing hidden" : "Show hidden"} {hiddenCount}
     </button>
     <button
       class="hidden-toggle stale-toggle"
@@ -1470,7 +1454,7 @@
         : "No stale agents"}
       onclick={() => (showStale = !showStale)}
     >
-      {showStale ? "Showing stale" : "Show stale"} <span>{staleToggleCount}</span>
+      {showStale ? "Showing stale" : "Show stale"} {staleToggleCount}
     </button>
     <button
       class="hidden-toggle abandoned-toggle"
@@ -1481,7 +1465,7 @@
         : "No abandoned agents"}
       onclick={() => (showAbandoned = !showAbandoned)}
     >
-      {showAbandoned ? "Showing abandoned" : "Show abandoned"} <span>{abandonedToggleCount}</span>
+      {showAbandoned ? "Showing abandoned" : "Show abandoned"} {abandonedToggleCount}
     </button>
     {#if focus}
       <span class="focus-banner">
@@ -1492,25 +1476,22 @@
         <button class="btn ghost sm" onclick={clearFocus}>Clear</button>
       </span>
     {/if}
-    <span class="legend" aria-label="Issue status colours">
-      {#each STATUSES as s (s)}
-        <span class="lg"><i class="dot t-{s}"></i>{statusName(s)}</span>
-      {/each}
-      <span class="lg"><i class="dot intent-dot"></i>queued</span>
-    </span>
     <span class="grow"></span>
-    <span class="live-note">
-      {shownCount} shown · {staleAgentCount} stale · {hiddenCount} hidden{#if hiddenWithClaims}{' '}({hiddenWithClaims} still hold{hiddenWithClaims === 1 ? "s" : ""} claims){/if}
-      · {pinnedCount} pinned · {liveSessions} live · {liveCount} claims heartbeating · {idleSessions} idle
-    </span>
-    <button class="btn ghost sm" onclick={() => void store.loadAgents()}>Refresh</button>
+    <span class="live-note live-sum">{shownCount} shown · {staleAgentCount} stale · {hiddenCount} hidden{#if hiddenWithClaims}{' '}({hiddenWithClaims} still hold{hiddenWithClaims === 1 ? "s" : ""} claims){/if} · {pinnedCount} pinned · {liveSessions} live · {liveCount} claims heartbeating · {idleSessions} idle</span>
+    <button onclick={() => void store.loadAgents()}>Refresh</button>
     <button
-      class="btn ghost sm"
+      class="primary"
       aria-expanded={showLaunchForm}
       onclick={() => void toggleLaunchForm()}
     >New agent</button>
   </div>
 
+    <span class="row faint legend" aria-label="Issue status colours">
+      {#each STATUSES as s (s)}
+        <span class="lg"><span class="dot" style="--c:var(--{s})"></span>{statusName(s)}</span>
+      {/each}
+      <span class="lg">dashed = queued</span>
+    </span>
   {#if launchDone}
     <p class="launch-done" role="status">
       {launchDone}
@@ -1662,10 +1643,10 @@
           <header class="group-head">
             {#if section.kind === "orchestrator" && section.root}
               {@const root = section.root}
-              <span class="role-badge orch">orchestrator</span>
+              <span class="tag role-badge orch">orchestrator</span>
               <b class="group-name" title={root.name}>{root.name}</b>
-              {#if !section.rootRendered}<span class="hidden-badge">{root.hidden ? "hidden" : "stale"}</span>{/if}
-              {#if root.paused}<span class="paused-badge" title="Claims kept; new claims blocked until resumed">paused</span>{/if}
+              {#if !section.rootRendered}<span class="tag hidden-badge">{root.hidden ? "hidden" : "stale"}</span>{/if}
+              {#if root.paused}<span class="tag paused-badge" title="Claims kept; new claims blocked until resumed">paused</span>{/if}
               <span class="group-meta">
                 {section.directTotal} subagent{section.directTotal === 1 ? "" : "s"} · {section.directLive} live
               </span>
@@ -1683,7 +1664,7 @@
               {/if}
               <button class="btn ghost sm" onclick={() => focusOn(root.name)}>Focus</button>
             {:else if section.kind === "unlinked"}
-              <span class="role-badge unlinked">unlinked</span>
+              <span class="tag role-badge unlinked">unlinked</span>
               <b class="group-name">No registered parent</b>
               <code class="raw-parent" title="Parent session {section.rawParent}">{section.rawParent}</code>
               <span class="group-meta">
@@ -1742,9 +1723,9 @@
           <div class="mname">
             {selected.name}
             {#if selected.login != null && selected.login !== store.me?.login}<span class="alogin">{selected.login}</span>{/if}
-            {#if selected.hidden}<span class="hidden-badge">hidden</span>{/if}
-            {#if selected.pinned}<span class="pinned-badge">pinned</span>{/if}
-            {#if selected.paused}<span class="paused-badge">paused</span>{/if}
+            {#if selected.hidden}<span class="tag hidden-badge">hidden</span>{/if}
+            {#if selected.pinned}<span class="tag pinned-badge">pinned</span>{/if}
+            {#if selected.paused}<span class="tag paused-badge">paused</span>{/if}
           </div>
           {#if selected.message}<p class="mmessage">{selected.message}</p>{/if}
           <div class="msub">
@@ -3383,4 +3364,15 @@
     height: auto;
     padding-block: 7px;
   }
+
+  /* Sit on top of the roster styles above so the mockup look wins. */
+  .wrap { height: auto; overflow: visible; }
+  .stats.mini { gap: 0; }
+  .progress { flex-direction: row; gap: 0; }
+  .toolbar button.on { color: var(--accent); }
+  .tag { border: 0; text-transform: none; letter-spacing: 0; font: 500 11.5px/1 var(--font); }
+  .role-badge.orch, .role-badge.sub, .role-badge.unlinked { background: #d8cfc021; color: var(--dim); }
+  .aid { flex-direction: row; align-items: center; flex-wrap: wrap; gap: 8px; }
+
+  .tile { width: auto; min-width: 0; height: auto; padding: 4px 8px; white-space: nowrap; }
 </style>

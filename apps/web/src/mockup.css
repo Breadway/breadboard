@@ -1,0 +1,2218 @@
+/* Generated from the approved interactive mockup. App-specific rules live in redesign.css. */
+:root {
+        color-scheme: dark;
+        --bg: #14110e;
+        --sunk: #0f0d0b;
+        --surface: #1c1815;
+        --raise: #25201b;
+        --hover: #ffffff0a;
+        --line: #ffffff0f;
+        --line2: #ffffff1c;
+        --ink: #f6efe4;
+        --dim: #bcb1a2;
+        --faint: #877d70;
+        --accent: #f0a154;
+        --accent2: #e4853a;
+        --soft: #f0a15418;
+        --on: #241204;
+        --danger: #f2796b;
+        --ok: #74cd96;
+        --warn: #eac35f;
+        --backlog: #948a7e;
+        --todo: #7eaef2;
+        --doing: #eac35f;
+        --review: #bd9df0;
+        --done: #74cd96;
+        --font: "Instrument Sans", system-ui, sans-serif;
+        --display: "Bricolage Grotesque", "Instrument Sans", system-ui, sans-serif;
+        --mono: "JetBrains Mono", ui-monospace, monospace;
+        --r: 10px;
+        --r2: 14px;
+        --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+        --shadow: 0 1px 0 #ffffff08 inset, 0 1px 2px #0006, 0 4px 14px -8px #000a;
+        --pop: 0 1px 0 #ffffff0d inset, 0 24px 60px -12px #000c, 0 8px 20px -8px #000a;
+      }
+* {
+        box-sizing: border-box;
+        scrollbar-width: thin;
+        scrollbar-color: #ffffff1a transparent;
+      }
+html, body {
+        margin: 0;
+        height: 100%;
+      }
+body {
+        background: var(--bg);
+        color: var(--ink);
+        font: 13.5px/1.5 var(--font);
+        overflow: hidden;
+        -webkit-font-smoothing: antialiased;
+      }
+::selection {
+        background: #f0a15455;
+      }
+:where(#app) button, :where(#app) input, :where(#app) select, :where(#app) textarea {
+        font: inherit;
+        color: inherit;
+      }
+:where(#app) button, :where(#app) select, :where(#app) summary {
+        cursor: pointer;
+      }
+:where(#app) h1, :where(#app) h2, :where(#app) h3, :where(#app) h4, :where(#app) h5, :where(#app) p {
+        margin: 0;
+      }
+:where(#app) h1, :where(#app) h2 {
+        font-family: var(--display);
+        letter-spacing: -0.02em;
+        line-height: 1.25;
+      }
+:where(#app) h1 {
+        font-size: 19px;
+        font-weight: 700;
+      }
+:where(#app) h2 {
+        font-size: 17px;
+        font-weight: 650;
+      }
+:where(#app) h3 {
+        font-size: 13px;
+        font-weight: 600;
+        display: flex;
+        align-items: center;
+        gap: 8px;
+      }
+:where(#app) h4, :where(#app) h5, :where(#app) .sh {
+        font-size: 11.5px;
+        font-weight: 600;
+        color: var(--faint);
+        line-height: 1.3;
+      }
+:where(#app) a {
+        color: var(--accent);
+        text-underline-offset: 3px;
+      }
+:where(#app) svg {
+        flex: none;
+        vertical-align: -0.15em;
+      }
+:where(#app) button {
+        background: #ffffff09;
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        padding: 5px 11px;
+        display: inline-flex;
+        align-items: center;
+        gap: 7px;
+        font-weight: 500;
+        line-height: 1.45;
+        transition:
+          background 0.14s,
+          border-color 0.14s,
+          color 0.14s,
+          transform 0.14s var(--ease);
+      }
+:where(#app) button:hover {
+        background: #ffffff12;
+        border-color: var(--line2);
+      }
+:where(#app) button:active {
+        transform: translateY(1px);
+      }
+:where(#app) button:disabled {
+        opacity: 0.38;
+        cursor: default;
+        transform: none;
+      }
+:where(#app) .ghost {
+        background: transparent;
+        border-color: transparent;
+        color: var(--dim);
+      }
+:where(#app) .ghost:hover {
+        color: var(--ink);
+      }
+:where(#app) .primary {
+        background: linear-gradient(180deg, #f7b26a, var(--accent2));
+        border-color: #ffffff14;
+        color: var(--on);
+        font-weight: 600;
+        box-shadow:
+          0 1px 0 #ffffff55 inset,
+          0 6px 18px -8px #f0a154aa;
+      }
+:where(#app) .primary:hover {
+        background: linear-gradient(180deg, #fdbf7c, #ec9147);
+        border-color: #ffffff24;
+      }
+:where(#app) .primary kbd {
+        color: var(--on);
+        background: #0000001a;
+        border-color: #0000001f;
+      }
+:where(#app) .danger {
+        color: var(--danger);
+      }
+:where(#app) .on {
+        background: var(--soft) !important;
+        border-color: #f0a15455 !important;
+        color: var(--accent) !important;
+      }
+:where(#app) .tiny {
+        font-size: 12px;
+        padding: 2px 9px;
+        border-radius: 7px;
+      }
+:where(#app) input, :where(#app) select, :where(#app) textarea {
+        background: var(--sunk);
+        border: 1px solid var(--line2);
+        border-radius: 8px;
+        padding: 6px 11px;
+        max-width: 100%;
+        transition:
+          border-color 0.14s,
+          box-shadow 0.14s;
+      }
+:where(#app) input:hover, :where(#app) select:hover, :where(#app) textarea:hover {
+        border-color: #ffffff30;
+      }
+:where(#app) input:focus, :where(#app) select:focus, :where(#app) textarea:focus {
+        outline: 0;
+        border-color: var(--accent);
+        box-shadow: 0 0 0 3px var(--soft);
+      }
+::placeholder {
+        color: var(--faint);
+      }
+:where(#app) select:not([multiple]) {
+        appearance: none;
+        padding-right: 28px;
+        background: var(--sunk)
+          url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='10' fill='none' stroke='%23877d70' stroke-width='1.6'%3E%3Cpath d='m2 3.5 3 3 3-3'/%3E%3C/svg%3E")
+          no-repeat right 10px center;
+      }
+:where(#app) textarea {
+        resize: vertical;
+        width: 100%;
+      }
+:where(#app) input[type="checkbox"] {
+        appearance: none;
+        width: 30px;
+        height: 18px;
+        padding: 0;
+        border-radius: 20px;
+        background: #ffffff17;
+        border: 0;
+        position: relative;
+        flex: none;
+        cursor: pointer;
+        transition: background 0.18s;
+      }
+:where(#app) input[type="checkbox"]::after {
+        content: "";
+        position: absolute;
+        width: 14px;
+        height: 14px;
+        left: 2px;
+        top: 2px;
+        border-radius: 50%;
+        background: #e9e1d6;
+        box-shadow: 0 1px 3px #0008;
+        transition: transform 0.18s var(--ease);
+      }
+:where(#app) input[type="checkbox"]:checked {
+        background: var(--accent2);
+      }
+:where(#app) input[type="checkbox"]:checked::after {
+        transform: translateX(12px);
+        background: #fff;
+      }
+:where(#app) input[type="file"] {
+        font-size: 12px;
+        color: var(--faint);
+      }
+:where(#app) :focus-visible {
+        outline: 2px solid var(--accent);
+        outline-offset: 2px;
+      }
+:where(#app) kbd {
+        font: 500 10px/1.5 var(--mono);
+        color: var(--faint);
+        background: #ffffff0a;
+        border: 1px solid var(--line);
+        border-radius: 5px;
+        padding: 0 5px;
+      }
+:where(#app) code {
+        font: 0.92em var(--mono);
+        background: #ffffff0c;
+        border-radius: 4px;
+        padding: 1px 4px;
+      }
+:where(#app) .row {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        flex-wrap: wrap;
+      }
+:where(#app) .col {
+        display: flex;
+        flex-direction: column;
+        gap: 9px;
+      }
+:where(#app) .grow {
+        flex: 1;
+      }
+:where(#app) .dim {
+        color: var(--dim);
+      }
+:where(#app) .faint {
+        color: var(--faint);
+        font-size: 12px;
+      }
+:where(#app) .mono {
+        font-family: var(--mono);
+        font-size: 11.5px;
+      }
+:where(#app) .clip {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        min-width: 0;
+      }
+:where(#app) .dot {
+        width: 7px;
+        height: 7px;
+        border-radius: 50%;
+        display: inline-block;
+        flex: none;
+        background: var(--c, var(--faint));
+      }
+:where(#app) .tag {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        font-size: 11.5px;
+        font-weight: 500;
+        line-height: 1;
+        padding: 4px 8px;
+        border-radius: 20px;
+        background: color-mix(in srgb, var(--c, #d8cfc0) 13%, transparent);
+        color: var(--c, var(--dim));
+        white-space: nowrap;
+      }
+:where(#app) .tag button {
+        padding: 0 2px;
+        line-height: 1;
+        background: none;
+        border: 0;
+      }
+:where(#app) .label {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        font-size: 11.5px;
+        line-height: 1;
+        padding: 4px 8px;
+        border-radius: 20px;
+        border: 1px solid var(--line2);
+        color: var(--dim);
+        white-space: nowrap;
+      }
+:where(#app) .av {
+        width: 22px;
+        height: 22px;
+        border-radius: 50%;
+        display: inline-grid;
+        place-items: center;
+        font: 600 9.5px var(--font);
+        letter-spacing: 0.02em;
+        flex: none;
+        background: color-mix(in srgb, var(--c, #bcb1a2) 24%, var(--surface));
+        color: color-mix(in srgb, var(--c, #bcb1a2) 80%, #fff);
+        box-shadow: 0 0 0 1px color-mix(in srgb, var(--c, #bcb1a2) 35%, transparent) inset;
+      }
+:where(#app) .av.none {
+        background: transparent;
+        border: 1px dashed var(--line2);
+        box-shadow: none;
+      }
+:where(#app) .card-box {
+        background: var(--surface);
+        border: 1px solid var(--line);
+        border-radius: var(--r2);
+        padding: 15px;
+        box-shadow: var(--shadow);
+      }
+:where(#app) .bar {
+        display: flex;
+        height: 5px;
+        border-radius: 9px;
+        overflow: hidden;
+        background: #ffffff0d;
+        gap: 2px;
+        flex: none;
+      }
+:where(#app) .bar i {
+        display: block;
+        height: 100%;
+      }
+:where(#app) .note {
+        background: #ffffff07;
+        border: 1px solid var(--line);
+        border-radius: var(--r);
+        padding: 11px 13px;
+      }
+:where(#app) .empty {
+        border: 1px dashed var(--line2);
+        border-radius: var(--r2);
+        color: var(--faint);
+        padding: 22px;
+        text-align: center;
+      }
+:where(#app) .md {
+        overflow-wrap: anywhere;
+      }
+:where(#app) pre {
+        background: var(--sunk);
+        border: 1px solid var(--line);
+        border-radius: var(--r);
+        padding: 11px;
+        overflow: auto;
+        margin: 6px 0;
+        font: 12px/1.6 var(--mono);
+      }
+:where(#app) .app {
+        display: grid;
+        grid-template-columns: 232px minmax(0, 1fr);
+        height: 100%;
+      }
+:where(#app) aside.side {
+        background: var(--sunk);
+        border-right: 1px solid var(--line);
+        padding: 14px 12px;
+        overflow-y: auto;
+        display: flex;
+        flex-direction: column;
+        gap: 1px;
+      }
+:where(#app) .side > *, :where(#app) .side .nav {
+        flex: none;
+      }
+:where(#app) .brand {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        font: 750 19px/1 var(--display);
+        letter-spacing: -0.035em;
+        padding: 3px 8px 14px;
+      }
+:where(#app) .brand .live {
+        margin-left: auto;
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        font: 500 11px var(--font);
+        color: var(--faint);
+        letter-spacing: 0;
+      }
+:where(#app) .find {
+        background: var(--surface);
+        border-color: var(--line2);
+        color: var(--faint);
+        padding: 7px 10px;
+        margin-bottom: 4px;
+        box-shadow: var(--shadow);
+      }
+:where(#app) .side .sh {
+        padding: 14px 10px 5px;
+      }
+:where(#app) .nav {
+        background: transparent;
+        border-color: transparent;
+        width: 100%;
+        color: var(--dim);
+        text-align: left;
+        gap: 10px;
+        padding: 5px 10px;
+        position: relative;
+      }
+:where(#app) .nav:hover {
+        color: var(--ink);
+        background: var(--hover);
+        border-color: transparent;
+      }
+:where(#app) .nav svg {
+        opacity: 0.65;
+      }
+:where(#app) .nav.sel {
+        background: linear-gradient(90deg, #f0a15422, #f0a15408);
+        color: var(--ink);
+      }
+:where(#app) .nav.sel svg {
+        opacity: 1;
+        color: var(--accent);
+      }
+:where(#app) .nav .n {
+        margin-left: auto;
+        font: 500 10.5px var(--mono);
+        color: var(--faint);
+      }
+:where(#app) .nav .badge {
+        margin-left: auto;
+      }
+:where(#app) .pj {
+        width: 17px;
+        height: 17px;
+        border-radius: 5px;
+        display: grid;
+        place-items: center;
+        font: 700 10px var(--display);
+        color: #17100a;
+        background: var(--c);
+        flex: none;
+      }
+:where(#app) .badge {
+        min-width: 18px;
+        height: 18px;
+        border-radius: 9px;
+        background: var(--soft);
+        color: var(--accent);
+        font: 600 10.5px/18px var(--mono);
+        text-align: center;
+        padding: 0 5px;
+      }
+:where(#app) .badge.g {
+        background: #74cd961c;
+        color: var(--ok);
+      }
+:where(#app) main {
+        display: flex;
+        flex-direction: column;
+        min-width: 0;
+        min-height: 0;
+        background: radial-gradient(900px 340px at 70% -120px, #f0a15412, transparent 70%), var(--bg);
+      }
+:where(#app) .top {
+        display: flex;
+        gap: 10px;
+        align-items: center;
+        flex-wrap: wrap;
+        padding: 12px 22px;
+        min-height: 60px;
+      }
+:where(#app) .top h1 {
+        margin-right: 6px;
+      }
+:where(#app) .filters {
+        display: flex;
+        gap: 4px;
+        align-items: center;
+        flex-wrap: wrap;
+      }
+:where(#app) .filters > button {
+        background: transparent;
+        border-color: transparent;
+        color: var(--dim);
+        border-radius: 20px;
+        padding: 4px 12px;
+      }
+:where(#app) .filters > button:hover {
+        background: var(--hover);
+        color: var(--ink);
+      }
+:where(#app) .filters > button:first-child {
+        border-color: var(--line2);
+        color: var(--ink);
+      }
+:where(#app) .view {
+        flex: 1;
+        min-height: 0;
+        overflow: auto;
+      }
+:where(#app) .pad {
+        padding: 8px 22px 28px;
+        display: flex;
+        flex-direction: column;
+        gap: 16px;
+      }
+:where(#app) .pad.narrow {
+        width: 100%;
+        max-width: 900px;
+        margin: 0 auto;
+      }
+:where(#app) .pad.wide {
+        width: 100%;
+        max-width: 1180px;
+        margin: 0 auto;
+      }
+:where(#app) .boardwrap {
+        display: flex;
+        flex-direction: column;
+        height: 100%;
+      }
+:where(#app) .strip {
+        margin: 0 22px;
+        display: flex;
+        align-items: center;
+        gap: 20px;
+        flex-wrap: wrap;
+        padding: 11px 16px;
+        flex: none;
+      }
+:where(#app) .strip .bar {
+        height: 6px;
+      }
+:where(#app) .strip .legend {
+        display: flex;
+        gap: 14px;
+        flex-wrap: wrap;
+        margin-top: 8px;
+        font-size: 11.5px;
+        color: var(--faint);
+      }
+:where(#app) .legend span {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+      }
+:where(#app) .strip h2 {
+        font-size: 14.5px;
+      }
+:where(#app) .big {
+        font: 700 20px/1.1 var(--display);
+        letter-spacing: -0.03em;
+      }
+:where(#app) .big small {
+        font-size: 13px;
+        color: var(--faint);
+        font-weight: 500;
+      }
+:where(#app) .board {
+        flex: 1;
+        min-height: 0;
+        display: grid;
+        grid-template-columns: repeat(5, minmax(178px, 1fr));
+        gap: 12px;
+        padding: 14px 22px 14px;
+        overflow-x: auto;
+      }
+:where(#app) .lane {
+        display: flex;
+        flex-direction: column;
+        min-height: 0;
+        min-width: 0;
+        border-radius: var(--r2);
+        background: linear-gradient(180deg, color-mix(in srgb, var(--c) 7%, #ffffff04), #ffffff03 140px);
+        border: 1px solid var(--line);
+      }
+:where(#app) .lane.over, :where(#app) .over {
+        outline: 2px dashed var(--accent);
+        outline-offset: -2px;
+        background: var(--soft);
+      }
+:where(#app) .lh {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        padding: 10px 8px 8px 12px;
+        font-weight: 600;
+        font-size: 13px;
+      }
+:where(#app) .lh .ct {
+        font: 500 11px var(--mono);
+        color: var(--faint);
+      }
+:where(#app) .lh button {
+        padding: 3px;
+        color: var(--faint);
+      }
+:where(#app) .cards {
+        flex: 1;
+        overflow-y: auto;
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+        padding: 2px 8px 12px;
+        scrollbar-width: none;
+      }
+:where(#app) .lane .empty {
+        padding: 18px 8px;
+        font-size: 12px;
+      }
+:where(#app) .card {
+        flex: none;
+        display: flex;
+        flex-direction: column;
+        align-items: stretch;
+        gap: 9px;
+        text-align: left;
+        background: linear-gradient(180deg, #221d19, #1d1916);
+        border: 1px solid var(--line);
+        border-radius: 12px;
+        padding: 11px 12px;
+        cursor: grab;
+        box-shadow: var(--shadow);
+        position: relative;
+        font-weight: 400;
+      }
+:where(#app) .card:hover {
+        background: linear-gradient(180deg, #2a241f, #231e1a);
+        border-color: var(--line2);
+        transform: translateY(-2px);
+        box-shadow: 0 14px 26px -14px #000d;
+      }
+:where(#app) .card > * {
+        min-width: 0;
+      }
+:where(#app) .card strong {
+        font-weight: 550;
+        font-size: 13.5px;
+        line-height: 1.4;
+        overflow-wrap: anywhere;
+        text-wrap: pretty;
+      }
+:where(#app) .card .row {
+        gap: 6px;
+      }
+:where(#app) .card .key {
+        font: 500 11px var(--mono);
+        color: var(--faint);
+      }
+:where(#app) .card.claimed {
+        border-color: color-mix(in srgb, var(--agent) 40%, transparent);
+        box-shadow:
+          0 0 0 1px color-mix(in srgb, var(--agent) 12%, transparent),
+          0 8px 24px -14px var(--agent);
+      }
+:where(#app) .card.stale {
+        border-color: #f2796b77;
+        --agent: var(--danger);
+      }
+:where(#app) .card.kb {
+        outline: 2px solid var(--accent);
+        outline-offset: 1px;
+      }
+:where(#app) .card.donec {
+        background: #ffffff05;
+        box-shadow: none;
+      }
+:where(#app) .card.donec strong {
+        color: var(--dim);
+      }
+:where(#app) .flag {
+        display: flex;
+        align-items: center;
+        gap: 7px;
+        font-size: 11.5px;
+        line-height: 1.35;
+        padding: 5px 8px;
+        border-radius: 8px;
+        background: color-mix(in srgb, var(--c) 11%, transparent);
+        color: var(--c);
+      }
+:where(#app) .flag .av {
+        width: 17px;
+        height: 17px;
+        font-size: 8px;
+      }
+:where(#app) .quiet {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        font-size: 11.5px;
+        color: var(--faint);
+      }
+:where(#app) .meta {
+        font: 500 11px var(--mono);
+        color: var(--faint);
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+      }
+:where(#app) .jump {
+        display: none;
+      }
+:where(#app) .scrim {
+        position: fixed;
+        inset: 0;
+        background: #0806049e;
+        backdrop-filter: blur(6px);
+        z-index: 30;
+        display: flex;
+        justify-content: center;
+        align-items: flex-start;
+        padding: 9vh 14px;
+      }
+:where(#app) .dialog {
+        background: var(--surface);
+        border: 1px solid var(--line2);
+        border-radius: 18px;
+        width: min(640px, 100%);
+        max-height: 82vh;
+        overflow: auto;
+        padding: 20px;
+        display: flex;
+        flex-direction: column;
+        gap: 13px;
+        box-shadow: var(--pop);
+      }
+:where(#app) .dialog > * {
+        flex: none;
+      }
+:where(#app) .palette {
+        padding: 0;
+        gap: 0;
+      }
+:where(#app) .palette > input {
+        border: 0;
+        border-bottom: 1px solid var(--line);
+        border-radius: 0;
+        background: transparent;
+        box-shadow: none !important;
+        font-size: 16px;
+        padding: 17px 20px;
+      }
+:where(#app) .palette > .row, :where(#app) .palette > div, :where(#app) .palette > textarea, :where(#app) .palette > input + div {
+        padding: 10px 16px;
+      }
+:where(#app) .palette > textarea {
+        margin: 0 16px;
+        width: auto;
+        padding: 10px;
+      }
+:where(#app) .palette > input:not(:first-child) {
+        margin: 0 16px;
+        border: 1px solid var(--line2);
+        border-radius: 8px;
+        font-size: 13.5px;
+        padding: 7px 11px;
+      }
+:where(#app) .palette .results {
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+        border-top: 1px solid var(--line);
+      }
+:where(#app) .palette .results button {
+        justify-content: flex-start;
+        text-align: left;
+      }
+:where(#app) .palette .results h4 {
+        padding: 8px 10px 3px;
+      }
+:where(#app) .drawer {
+        position: fixed;
+        top: 8px;
+        right: 8px;
+        bottom: 8px;
+        width: min(580px, calc(100% - 16px));
+        background: var(--surface);
+        border: 1px solid var(--line2);
+        border-radius: 18px;
+        box-shadow: var(--pop);
+        z-index: 20;
+        display: flex;
+        flex-direction: column;
+        overflow: hidden;
+      }
+:where(#app) .drawer > header {
+        display: flex;
+        gap: 9px;
+        align-items: center;
+        padding: 10px 12px 10px 18px;
+        border-bottom: 1px solid var(--line);
+      }
+:where(#app) .dbody {
+        overflow: auto;
+        padding: 16px 20px 30px;
+        display: flex;
+        flex-direction: column;
+        gap: 18px;
+      }
+:where(#app) .dbody > * {
+        flex: none;
+      }
+:where(#app) .dbody > section {
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+        border-top: 1px solid var(--line);
+        padding-top: 16px;
+      }
+:where(#app) .dbody > section:first-of-type {
+        border: 0;
+        padding: 0;
+      }
+:where(#app) .title-in {
+        font: 700 21px/1.3 var(--display);
+        letter-spacing: -0.025em;
+        background: transparent;
+        border-color: transparent;
+        padding: 4px 8px;
+        margin: 0 -8px;
+        width: calc(100% + 16px);
+        resize: none;
+        field-sizing: content;
+      }
+:where(#app) .props {
+        display: grid;
+        grid-template-columns: 92px minmax(0, 1fr);
+        gap: 3px 12px;
+        align-items: center;
+        color: var(--faint);
+        font-size: 12.5px;
+      }
+:where(#app) .props > div {
+        color: var(--ink);
+        min-width: 0;
+      }
+:where(#app) .drawer .props {
+        background: #ffffff05;
+        border: 1px solid var(--line);
+        border-radius: var(--r2);
+        padding: 10px 14px;
+      }
+:where(#app) .props .menuw > button {
+        background: transparent;
+        border-color: transparent;
+        padding: 3px 8px;
+        margin-left: -8px;
+      }
+:where(#app) .props .menuw > button:hover {
+        background: #ffffff10;
+      }
+:where(#app) .menuw {
+        position: relative;
+        display: inline-block;
+        max-width: 100%;
+      }
+:where(#app) .menu {
+        position: absolute;
+        z-index: 40;
+        top: calc(100% + 5px);
+        left: 0;
+        min-width: 220px;
+        max-height: 270px;
+        overflow: auto;
+        background: #2a241f;
+        border: 1px solid var(--line2);
+        border-radius: 12px;
+        padding: 5px;
+        display: flex;
+        flex-direction: column;
+        gap: 1px;
+        box-shadow: var(--pop);
+      }
+:where(#app) .menu > * {
+        flex: none;
+      }
+:where(#app) .menu button {
+        border: 0;
+        background: transparent;
+        width: 100%;
+        text-align: left;
+        color: var(--ink);
+        font-weight: 450;
+        justify-content: flex-start;
+      }
+:where(#app) .menu button:hover {
+        background: #ffffff12;
+      }
+:where(#app) .menu button.danger {
+        color: var(--danger);
+      }
+:where(#app) .menu.right {
+        left: auto;
+        right: 0;
+      }
+:where(#app) .ev {
+        font-size: 12px;
+        color: var(--faint);
+        position: relative;
+        padding: 1px 0 1px 18px;
+      }
+:where(#app) .ev b {
+        color: var(--dim);
+        font-weight: 550;
+      }
+:where(#app) .ev::before {
+        content: "";
+        position: absolute;
+        left: 3px;
+        top: 7px;
+        width: 5px;
+        height: 5px;
+        border-radius: 50%;
+        background: var(--line2);
+        box-shadow: 0 0 0 3px var(--surface);
+      }
+:where(#app) .row.ev {
+        padding-left: 18px;
+      }
+:where(#app) .toast {
+        position: fixed;
+        bottom: 22px;
+        left: 50%;
+        transform: translateX(-50%);
+        z-index: 60;
+        background: #2d2721;
+        border: 1px solid var(--line2);
+        border-radius: 30px;
+        padding: 9px 10px 9px 18px;
+        display: flex;
+        gap: 14px;
+        align-items: center;
+        width: max-content;
+        max-width: 94vw;
+        box-shadow: var(--pop);
+      }
+:where(#app) .toast:not(:has(button)) {
+        padding-right: 18px;
+      }
+:where(#app) .toast button {
+        border-radius: 20px;
+      }
+:where(#app) .toast.err {
+        border-color: #f2796b88;
+        background: #341f1b;
+      }
+:where(#app) .splash {
+        height: 100%;
+        display: flex;
+        flex-direction: column;
+        gap: 13px;
+        align-items: center;
+        justify-content: center;
+        text-align: center;
+        padding: 20px;
+        background: radial-gradient(600px 420px at 50% 100%, #f0a1541f, transparent 70%);
+      }
+:where(#app) .splash h1 {
+        font-size: 42px;
+        font-weight: 800;
+      }
+:where(#app) .grid2 {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 11px;
+      }
+:where(#app) .tallies {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+      }
+:where(#app) .tallies div {
+        background: #ffffff06;
+        border: 1px solid var(--line);
+        border-radius: var(--r);
+        padding: 8px 13px;
+        min-width: 82px;
+      }
+:where(#app) .tallies b {
+        display: block;
+        font: 700 18px/1.2 var(--display);
+      }
+:where(#app) .tallies span {
+        font-size: 11px;
+        color: var(--faint);
+      }
+:where(#app) .tallies.mini {
+        gap: 0;
+        border: 1px solid var(--line);
+        border-radius: var(--r2);
+        background: var(--surface);
+        padding: 6px 4px;
+      }
+:where(#app) .tallies.mini div {
+        background: none;
+        border: 0;
+        min-width: 0;
+        padding: 2px 11px;
+        display: flex;
+        gap: 6px;
+        align-items: baseline;
+      }
+:where(#app) .tallies.mini b {
+        display: inline;
+        font-size: 14px;
+      }
+:where(#app) .agrid {
+        display: grid;
+        grid-template-columns: repeat(auto-fill, minmax(310px, 1fr));
+        gap: 12px;
+        align-items: start;
+      }
+:where(#app) .agent {
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+        cursor: pointer;
+        transition:
+          border-color 0.14s,
+          transform 0.14s var(--ease);
+      }
+:where(#app) .agent:hover {
+        border-color: color-mix(in srgb, var(--agent) 45%, transparent);
+        transform: translateY(-1px);
+      }
+:where(#app) .agent .av {
+        width: 30px;
+        height: 30px;
+        font-size: 11.5px;
+        --c: var(--agent);
+      }
+:where(#app) .agent b {
+        font: 650 14.5px var(--display);
+      }
+:where(#app) .tile {
+        font: 500 10.5px var(--mono);
+        padding: 4px 8px;
+        border-radius: 7px;
+        background: color-mix(in srgb, var(--c) 16%, transparent);
+        color: var(--c);
+      }
+:where(#app) .tile.intent {
+        border: 1px dashed var(--c);
+        background: none;
+      }
+:where(#app) .indent {
+        margin-left: 15px;
+        border-left: 1.5px solid var(--line2);
+        padding-left: 18px;
+        margin-top: 10px;
+      }
+:where(#app) .split {
+        display: grid;
+        grid-template-columns: 350px minmax(0, 1fr);
+        height: 100%;
+        border-top: 1px solid var(--line);
+      }
+:where(#app) .split > .pane {
+        overflow: auto;
+        min-height: 0;
+      }
+:where(#app) .split > .pane:first-child {
+        border-right: 1px solid var(--line);
+        padding: 13px;
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+        background: #00000018;
+      }
+:where(#app) .pane > * {
+        flex: none;
+      }
+:where(#app) .pane > article {
+        width: 100%;
+        max-width: 780px;
+        margin: 0 auto;
+        padding-top: 18px;
+      }
+:where(#app) .item {
+        flex: none;
+        width: 100%;
+        display: flex;
+        flex-direction: column;
+        align-items: stretch;
+        gap: 5px;
+        text-align: left;
+        background: var(--surface);
+        border-color: var(--line);
+        border-radius: 12px;
+        padding: 11px 13px;
+        font-weight: 400;
+      }
+:where(#app) .item b {
+        font-weight: 600;
+      }
+:where(#app) .item:hover {
+        background: var(--raise);
+      }
+:where(#app) .chat {
+        display: flex;
+        flex-direction: column;
+        height: 100%;
+      }
+:where(#app) .chatsplit .pane > .item {
+        background: transparent;
+        border-color: transparent;
+        padding: 8px 10px;
+        gap: 1px;
+      }
+:where(#app) .chatsplit .pane > .item:hover {
+        background: var(--hover);
+      }
+:where(#app) .split > .pane.chat {
+        overflow: hidden;
+      }
+:where(#app) .msgs {
+        flex: 1 !important;
+        overflow: auto;
+        padding: 20px;
+        display: flex;
+        flex-direction: column;
+        gap: 14px;
+        min-height: 0;
+      }
+:where(#app) .msgs > * {
+        flex: none;
+      }
+:where(#app) .msg {
+        max-width: min(72%, 620px);
+        align-self: flex-start;
+        display: flex;
+        flex-direction: column;
+        gap: 3px;
+      }
+:where(#app) .msg.me {
+        align-self: flex-end;
+        align-items: flex-end;
+      }
+:where(#app) .msg .bubble {
+        background: var(--surface);
+        border: 1px solid var(--line);
+        border-radius: 4px 14px 14px 14px;
+        padding: 9px 13px;
+        overflow-wrap: anywhere;
+      }
+:where(#app) .msg.me .bubble {
+        background: #f0a15416;
+        border-color: #f0a15430;
+        border-radius: 14px 4px 14px 14px;
+      }
+:where(#app) .msg > .faint > button {
+        opacity: 0;
+      }
+:where(#app) .msg:hover > .faint > button, :where(#app) .msg > .faint > button:focus-visible {
+        opacity: 1;
+      }
+:where(#app) .composer {
+        background: var(--sunk);
+        border: 1px solid var(--line2);
+        border-radius: 14px;
+        padding: 5px;
+        margin: 0 16px 14px;
+      }
+:where(#app) .composer textarea {
+        border: 0;
+        background: transparent;
+        box-shadow: none;
+        resize: none;
+      }
+:where(#app) .tbl {
+        overflow-x: auto;
+        flex: none;
+      }
+:where(#app) table {
+        border-collapse: collapse;
+        width: 100%;
+      }
+:where(#app) th, :where(#app) td {
+        text-align: left;
+        padding: 8px 9px;
+        border-bottom: 1px solid var(--line);
+        vertical-align: middle;
+      }
+:where(#app) th {
+        font-size: 11.5px;
+        font-weight: 600;
+        color: var(--faint);
+      }
+:where(#app) td .row {
+        flex-wrap: nowrap;
+      }
+:where(#app) tr:last-child td {
+        border: 0;
+      }
+:where(#app) td input:not([type="checkbox"]), :where(#app) td select:not([multiple]) {
+        background-color: transparent;
+        border-color: transparent;
+      }
+:where(#app) td input:hover, :where(#app) td select:hover {
+        border-color: var(--line2);
+      }
+:where(#app) .cal {
+        display: grid;
+        grid-template-columns: 48px repeat(7, minmax(84px, 1fr));
+        min-width: 650px;
+      }
+:where(#app) .day {
+        position: relative;
+        height: 576px;
+        border-left: 1px solid var(--line);
+        background: repeating-linear-gradient(to bottom, transparent 0 47px, var(--line) 47px 48px);
+      }
+:where(#app) .win {
+        position: absolute;
+        left: 4px;
+        right: 4px;
+        border-radius: 9px;
+        padding: 5px 7px;
+        font-size: 11px;
+        line-height: 1.35;
+        overflow: hidden;
+        background: #213a2b;
+        border: 1px solid #74cd9677;
+        cursor: pointer;
+        touch-action: none;
+        user-select: none;
+      }
+:where(#app) .win.proposed {
+        background: #3a301a;
+        border: 1px dashed var(--warn);
+        cursor: grab;
+      }
+:where(#app) .win.conflict {
+        border-color: var(--danger);
+        border-width: 2px;
+      }
+:where(#app) .freeze {
+        position: absolute;
+        inset: 0;
+        background: repeating-linear-gradient(45deg, #7eaef217 0 7px, transparent 7px 15px);
+        font-size: 10px;
+        color: var(--todo);
+        padding: 4px;
+      }
+:where(#app) .hd {
+        position: absolute;
+        left: 0;
+        right: 0;
+        height: 7px;
+        cursor: ns-resize;
+      }
+:where(#app) .web {
+        position: relative;
+        height: 50px;
+        background: var(--sunk);
+        border: 1px solid var(--line);
+        border-radius: var(--r);
+        touch-action: none;
+      }
+:where(#app) .webar {
+        position: absolute;
+        top: 5px;
+        bottom: 5px;
+        background: #4a3a1c;
+        border: 1px solid var(--warn);
+        border-radius: 7px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        font: 500 11px var(--mono);
+        cursor: grab;
+        white-space: nowrap;
+      }
+:where(#app) .wh {
+        position: absolute;
+        top: 0;
+        bottom: 0;
+        width: 9px;
+        cursor: ew-resize;
+        background: var(--warn);
+        opacity: 0.6;
+      }
+@keyframes slide {
+        from {
+          opacity: 0;
+          transform: translateX(56px);
+        }
+      }
+@keyframes rise {
+        from {
+          opacity: 0;
+          transform: translateY(16px) scale(0.96);
+        }
+      }
+@keyframes fade {
+        from {
+          opacity: 0;
+        }
+      }
+@keyframes breathe {
+        50% {
+          box-shadow: 0 0 0 4px transparent;
+          opacity: 0.55;
+        }
+      }
+:where(#app) .enter-drawer .drawer {
+        animation: slide 0.34s cubic-bezier(0.2, 0.85, 0.25, 1.04);
+      }
+:where(#app) .enter-dialog .scrim {
+        animation: fade 0.2s;
+      }
+:where(#app) .enter-dialog .dialog {
+        animation: rise 0.32s cubic-bezier(0.2, 0.85, 0.25, 1.1);
+      }
+:where(#app) .brand .dot, :where(#app) .flag .av, :where(#app) .pill .av {
+        animation: breathe 2.4s ease-in-out infinite;
+        box-shadow: 0 0 0 0 color-mix(in srgb, var(--c, var(--ok)) 50%, transparent);
+      }
+:where(#app) .card.stale .flag svg {
+        animation: breathe 1.6s ease-in-out infinite;
+      }
+:where(#app) .card {
+        transition:
+          transform 0.2s var(--ease),
+          box-shadow 0.2s,
+          border-color 0.2s,
+          background 0.2s;
+      }
+:where(#app) .nav svg, :where(#app) .card .tag, :where(#app) .primary svg {
+        transition:
+          transform 0.25s var(--ease),
+          opacity 0.2s;
+      }
+:where(#app) .nav:hover svg {
+        transform: scale(1.18);
+      }
+:where(#app) .primary:hover svg {
+        transform: rotate(90deg);
+      }
+:where(#app) .flying {
+        position: fixed !important;
+        z-index: 50;
+        margin: 0;
+        pointer-events: none;
+        box-shadow: 0 26px 40px -16px #000 !important;
+      }
+:where(#app) .leaving {
+        pointer-events: none;
+        animation: none !important;
+      }
+:where(#app) .leaving * {
+        animation: none !important;
+      }
+:where(#app) .ripples {
+        position: fixed;
+        overflow: hidden;
+        pointer-events: none;
+        z-index: 70;
+      }
+:where(#app) .ripple {
+        position: absolute;
+        border-radius: 50%;
+        background: #fff;
+      }
+@media (prefers-reduced-motion: reduce) {
+* {
+          animation: none !important;
+          transition: none !important;
+        }
+}
+:where(#app) .tabbar {
+        display: none;
+      }
+:where(#app) .menu-btn {
+        display: none;
+      }
+@media (max-height: 900px) {
+:where(#app) .side .nav {
+          padding: 3px 10px;
+        }
+:where(#app) .side .sh {
+          padding-top: 9px;
+        }
+:where(#app) .brand {
+          padding-bottom: 10px;
+        }
+}
+@media (max-width: 1150px) {
+:where(#app) .app {
+          grid-template-columns: 200px minmax(0, 1fr);
+        }
+:where(#app) .board {
+          grid-template-columns: repeat(5, minmax(218px, 1fr));
+        }
+:where(#app) .top {
+          padding: 10px 16px;
+        }
+}
+@media (max-width: 860px) {
+:where(#app) .app {
+          grid-template-columns: minmax(0, 1fr);
+        }
+:where(#app) aside.side {
+          display: none;
+        }
+body.nav-open :where(#app) aside.side {
+          display: flex;
+          position: fixed;
+          inset: 0 22% 52px 0;
+          z-index: 25;
+          box-shadow: 20px 0 60px #000;
+        }
+:where(#app) .menu-btn {
+          display: inline-flex;
+        }
+:where(#app) .tabbar {
+          display: flex;
+          border-top: 1px solid var(--line);
+          background: var(--sunk);
+          overflow-x: auto;
+          padding: 3px;
+        }
+:where(#app) .tabbar button {
+          flex: 1 1 0;
+          min-width: 0;
+          min-height: 46px;
+          border: 0;
+          background: none;
+          color: var(--faint);
+          flex-direction: column;
+          justify-content: center;
+          gap: 3px;
+          font-size: 8.5px;
+          padding: 4px 0;
+          position: relative;
+          white-space: nowrap;
+        }
+:where(#app) .tabbar button.on {
+          background: var(--soft) !important;
+        }
+:where(#app) .tabbar .badge {
+          position: absolute;
+          top: 1px;
+          right: 1px;
+          min-width: 13px;
+          height: 13px;
+          line-height: 13px;
+          font-size: 8px;
+          padding: 0 2px;
+          background: var(--raise);
+        }
+:where(#app) .top {
+          padding: 10px 12px;
+          gap: 8px;
+          min-height: 0;
+        }
+:where(#app) .top kbd {
+          display: none;
+        }
+:where(#app) .filters {
+          order: 9;
+          flex: 0 0 100%;
+          flex-wrap: nowrap;
+          overflow-x: auto;
+          scrollbar-width: none;
+        }
+:where(#app) .filters > * {
+          flex: none;
+        }
+:where(#app) .strip {
+          margin: 0 12px;
+          gap: 10px;
+        }
+:where(#app) .board {
+          display: flex;
+          scroll-snap-type: x mandatory;
+          padding: 10px 12px;
+          gap: 10px;
+        }
+:where(#app) .lane {
+          flex: 0 0 86%;
+          scroll-snap-align: start;
+        }
+:where(#app) .jump {
+          display: flex;
+          gap: 6px;
+          padding: 10px 12px 0;
+          overflow-x: auto;
+          flex: none;
+        }
+:where(#app) .pad {
+          padding: 8px 12px 20px;
+        }
+:where(#app) .split {
+          grid-template-columns: minmax(0, 1fr);
+        }
+:where(#app) .split > .pane.hide-n {
+          display: none;
+        }
+:where(#app) .split:not(.chatsplit) > .pane:first-child {
+          border: 0;
+        }
+:where(#app) .grid2 {
+          grid-template-columns: 1fr;
+        }
+:where(#app) .msg {
+          max-width: 92%;
+        }
+:where(#app) .toast {
+          bottom: 68px;
+        }
+:where(#app) .drawer {
+          inset: 0;
+          width: 100%;
+          border-radius: 0;
+        }
+:where(#app) .indent {
+          margin-left: 6px;
+          padding-left: 11px;
+        }
+}
+:where(#app) .rootdrop {
+        padding: 8px 12px;
+        font-size: 12px;
+      }
+:where(#app) .webar {
+        min-width: 14px;
+        overflow: visible;
+        text-shadow:
+          0 1px 3px #000,
+          0 0 6px #000;
+        z-index: 1;
+      }
+:where(#app) .wh {
+        width: 5px;
+        border-radius: 5px;
+      }
+@media (max-width: 860px) {
+:where(#app) .strip > button {
+          display: none;
+        }
+}
+:where(#app) .app {
+        grid-template-rows: minmax(0, 1fr);
+      }
+:where(#app) aside.side {
+        overflow: hidden;
+        min-height: 0;
+        padding-bottom: 8px;
+      }
+:where(#app) .side .side-scroll {
+        flex: 1 1 0;
+        min-height: 0;
+        overflow-y: auto;
+        display: flex;
+        flex-direction: column;
+        gap: 1px;
+        scrollbar-width: none;
+      }
+:where(#app) .side-scroll > * {
+        flex: none;
+      }
+:where(#app) .side-foot {
+        border-top: 1px solid var(--line);
+        padding-top: 8px;
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+      }
+:where(#app) .side-foot .me {
+        padding: 6px 8px;
+        flex-wrap: nowrap;
+      }
+:where(#app) .settings {
+        display: grid;
+        grid-template-columns: 190px minmax(0, 1fr);
+        height: 100%;
+        border-top: 1px solid var(--line);
+      }
+:where(#app) .stabs {
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+        padding: 16px 10px;
+        border-right: 1px solid var(--line);
+        overflow: auto;
+      }
+:where(#app) .stabs button {
+        flex: none;
+        background: transparent;
+        border-color: transparent;
+        color: var(--dim);
+        justify-content: flex-start;
+        padding: 7px 12px;
+        white-space: nowrap;
+      }
+:where(#app) .spane {
+        overflow: auto;
+        min-width: 0;
+        padding: 22px 28px 40px;
+      }
+:where(#app) .scol {
+        max-width: 880px;
+        margin: 0 auto;
+        display: flex;
+        flex-direction: column;
+        gap: 18px;
+      }
+:where(#app) .scol h2 {
+        font-size: 22px;
+      }
+:where(#app) .sbox {
+        background: var(--surface);
+        border: 1px solid var(--line);
+        border-radius: var(--r2);
+        box-shadow: var(--shadow);
+      }
+:where(#app) .sbox > header {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        padding: 10px 14px 10px 18px;
+        border-bottom: 1px solid var(--line);
+        flex-wrap: wrap;
+      }
+:where(#app) .srow {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        padding: 13px 18px;
+        flex-wrap: wrap;
+      }
+:where(#app) .sbox > .srow + .srow, :where(#app) .sauto + .sauto {
+        border-top: 1px solid var(--line);
+      }
+:where(#app) .srow b {
+        font-weight: 600;
+      }
+:where(#app) .srow.off > :not(button) {
+        opacity: 0.55;
+      }
+:where(#app) .sname {
+        display: flex;
+        flex-direction: column;
+        flex: 1 1 150px;
+        min-width: 0;
+      }
+:where(#app) .srow input.repo {
+        flex: 1 1 180px;
+        min-width: 0;
+        font-family: var(--mono);
+        font-size: 12px;
+      }
+:where(#app) input.bare {
+        background: transparent;
+        border-color: transparent;
+        padding: 1px 7px;
+        margin: 0 -7px;
+        width: calc(100% + 14px);
+        max-width: none;
+      }
+:where(#app) input.strong {
+        font-weight: 600;
+      }
+:where(#app) .sname > .faint {
+        padding-left: 1px;
+      }
+:where(#app) .pj.lg {
+        width: 30px;
+        height: 30px;
+        border-radius: 9px;
+        font-size: 14px;
+      }
+:where(#app) .logo-tile {
+        width: 34px;
+        height: 34px;
+        border-radius: 10px;
+        display: grid;
+        place-items: center;
+        font: 700 12px var(--display);
+        flex: none;
+        color: var(--c, var(--ink));
+        background: color-mix(in srgb, var(--c, #d8cfc0) 14%, transparent);
+      }
+:where(#app) .sform {
+        padding: 16px 18px;
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+      }
+:where(#app) .fields {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+        gap: 12px;
+      }
+:where(#app) .sform.fields {
+        display: grid;
+        padding-top: 0;
+      }
+:where(#app) .field {
+        display: flex;
+        flex-direction: column;
+        gap: 5px;
+        font-size: 12px;
+        font-weight: 500;
+        color: var(--faint);
+        min-width: 0;
+      }
+:where(#app) .field > input, :where(#app) .field > select {
+        width: 100%;
+        color: var(--ink);
+        font-size: 13.5px;
+        font-weight: 400;
+      }
+:where(#app) .meter {
+        width: 120px;
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+      }
+@media (max-width: 860px) {
+:where(#app) .settings {
+          display: flex;
+          flex-direction: column;
+        }
+:where(#app) .stabs {
+          flex-direction: row;
+          border: 0;
+          border-bottom: 1px solid var(--line);
+          padding: 6px 10px;
+          flex: none;
+          overflow-x: auto;
+          scrollbar-width: none;
+        }
+:where(#app) .spane {
+          flex: 1;
+          min-height: 0;
+          padding: 16px 12px 30px;
+        }
+:where(#app) .tabbar button {
+          font-size: 10px;
+        }
+}
+:where(#app) .drop {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        padding: 11px 13px;
+        border: 1px dashed var(--line2);
+        border-radius: var(--r);
+        background: #ffffff05;
+        cursor: pointer;
+        transition:
+          border-color 0.14s,
+          background 0.14s;
+      }
+:where(#app) .drop:hover, :where(#app) .drop:focus-within {
+        border-color: var(--accent);
+        background: var(--soft);
+      }
+:where(#app) .drop input {
+        position: absolute;
+        opacity: 0;
+        width: 1px;
+        height: 1px;
+      }
+:where(#app) .drop > .clip {
+        display: flex;
+        flex-direction: column;
+        line-height: 1.35;
+      }
+:where(#app) .drop b {
+        font-weight: 550;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+:where(#app) .drop-ic {
+        width: 34px;
+        height: 34px;
+        border-radius: 9px;
+        display: grid;
+        place-items: center;
+        background: var(--soft);
+        color: var(--accent);
+        flex: none;
+      }
+:where(#app) .dhead {
+        padding: 14px 20px 12px;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+        flex: none;
+      }
+:where(#app) .chips {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+        align-items: center;
+      }
+:where(#app) .chips .menuw > button, :where(#app) .chips .label {
+        height: 27px;
+        border-radius: 20px;
+        font-size: 12px;
+        font-weight: 500;
+        padding: 0 11px;
+        background: #ffffff08;
+        border: 1px solid var(--line);
+      }
+:where(#app) .chips .menuw > button:hover {
+        background: #ffffff14;
+        border-color: var(--line2);
+      }
+:where(#app) .chips .unset .menuw > button {
+        border: 1px dashed var(--line2);
+        background: transparent;
+        color: var(--faint);
+      }
+:where(#app) .chips .av {
+        width: 17px;
+        height: 17px;
+        font-size: 8px;
+        margin-left: -5px;
+      }
+:where(#app) .chips .label {
+        display: inline-flex;
+        gap: 4px;
+        padding-right: 5px;
+      }
+:where(#app) .rm {
+        padding: 2px;
+        border: 0;
+        background: transparent;
+        color: var(--faint);
+        border-radius: 20px;
+      }
+:where(#app) input.addlabel {
+        width: 74px;
+        height: 27px;
+        border-radius: 20px;
+        border: 1px dashed transparent;
+        background: transparent;
+        padding: 0 10px;
+        font-size: 12px;
+      }
+:where(#app) input.addlabel:hover {
+        border-color: var(--line2);
+      }
+:where(#app) input.addlabel:focus {
+        width: 150px;
+      }
+:where(#app) .dtabs {
+        position: relative;
+        display: flex;
+        gap: 2px;
+        padding: 0 14px;
+        border-bottom: 1px solid var(--line);
+        flex: none;
+        overflow-x: auto;
+        scrollbar-width: none;
+      }
+:where(#app) .dtabs button {
+        background: transparent;
+        border: 0;
+        border-radius: 8px 8px 0 0;
+        color: var(--faint);
+        padding: 8px 11px 10px;
+        gap: 6px;
+      }
+:where(#app) .dtabs button:hover {
+        color: var(--ink);
+        background: var(--hover);
+      }
+:where(#app) .dtabs button.sel {
+        color: var(--ink);
+      }
+:where(#app) .dtabs .ct {
+        font: 600 10px/16px var(--mono);
+        min-width: 16px;
+        padding: 0 4px;
+        border-radius: 8px;
+        background: #ffffff0f;
+        text-align: center;
+      }
+:where(#app) .dtabs .sel .ct {
+        background: var(--soft);
+        color: var(--accent);
+      }
+:where(#app) .dtabs .ink {
+        position: absolute;
+        bottom: 0;
+        height: 2px;
+        border-radius: 2px;
+        background: var(--accent);
+        transition: none;
+      }
+:where(#app) .drawer .dbody {
+        flex: 1;
+        min-height: 0;
+        gap: 22px;
+        padding: 16px 20px 28px;
+      }
+:where(#app) .drawer .dbody > section {
+        border: 0;
+        padding: 0;
+      }
+:where(#app) .drawer .dbody h3 {
+        color: var(--faint);
+        font-size: 12px;
+      }
+:where(#app) .nowbar {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 7px;
+      }
+:where(#app) .pill {
+        border-radius: 20px;
+        height: 30px;
+        font-size: 12px;
+        background: color-mix(in srgb, var(--c, #d8cfc0) 11%, transparent);
+        color: var(--c, var(--dim));
+        border-color: transparent;
+      }
+:where(#app) .pill b {
+        font-weight: 600;
+      }
+:where(#app) .pill .av {
+        width: 19px;
+        height: 19px;
+        font-size: 8.5px;
+        margin-left: -6px;
+      }
+:where(#app) .pill.bad {
+        --c: var(--danger);
+      }
+:where(#app) .pill.warn {
+        --c: var(--warn);
+      }
+:where(#app) .pill.idle {
+        background: transparent;
+        border: 1px dashed var(--line2);
+      }
+:where(#app) .prose {
+        font-size: 14px;
+        line-height: 1.65;
+        color: var(--dim);
+      }
+:where(#app) .prose b {
+        color: var(--ink);
+      }
+:where(#app) .rel {
+        display: flex;
+        gap: 4px;
+        align-items: center;
+      }
+:where(#app) .rel .grow {
+        justify-content: flex-start;
+        min-width: 0;
+        font-weight: 400;
+      }
+:where(#app) .comment {
+        display: flex;
+        gap: 10px;
+      }
+:where(#app) .comment > div {
+        min-width: 0;
+      }
+:where(#app) .comment b {
+        font-weight: 600;
+      }
+:where(#app) .reply {
+        display: flex;
+        flex-direction: column;
+        align-items: flex-end;
+        gap: 8px;
+      }
+:where(#app) .reply textarea {
+        field-sizing: content;
+        min-height: 56px;
+      }
+:where(#app) .kv {
+        display: grid;
+        grid-template-columns: 100px minmax(0, 1fr);
+        gap: 6px 12px;
+        margin: 0;
+        font-size: 12.5px;
+      }
+:where(#app) .kv dt {
+        color: var(--faint);
+      }
+:where(#app) .kv dd {
+        margin: 0;
+      }
+:where(#app) .card .open-card {
+        background: transparent;
+        border: none;
+        padding: 0;
+        text-align: left;
+        font: inherit;
+        color: inherit;
+        display: block;
+        overflow-wrap: anywhere;
+        cursor: grab;
+        transform: none;
+      }
+:where(#app) .open-card:after {
+        content: "";
+        position: absolute;
+        inset: 0;
+        border-radius: 12px;
+      }
+:where(#app) .card:focus-within {
+        outline: 2px solid var(--accent);
+      }
+:where(#app) .pull {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        background: #bd9df017;
+        color: #d5bbff;
+        border: 1px solid #bd9df02b;
+        border-radius: 7px;
+        padding: 3px 7px;
+        text-decoration: none;
+        font: 500 11px var(--mono);
+        white-space: nowrap;
+        position: relative;
+        z-index: 1;
+        transition: background 0.15s;
+      }
+:where(#app) .pull:hover {
+        background: #bd9df035;
+        text-decoration: underline;
+      }
+:where(#app) .drawer > header {
+        flex-wrap: wrap;
+        flex: none;
+      }
+:where(#app) .drawer > header .clip {
+        max-width: 36%;
+      }
+:where(#app) .filterrow, :where(#app) .board-search, :where(#app) .chosen, :where(#app) .option, :where(#app) .facets header, :where(#app) .facets footer {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+      }
+:where(#app) .filterrow {
+        padding: 0 22px 12px;
+        flex: none;
+      }
+:where(#app) .chosen {
+        flex: 1;
+        overflow: auto;
+        min-width: 0;
+        scrollbar-width: thin;
+      }
+:where(#app) .chosen button {
+        flex: none;
+        white-space: nowrap;
+      }
+:where(#app) .board-search {
+        padding: 0 10px;
+        border: 1px solid var(--line2);
+        background: var(--sunk);
+        border-radius: 9px;
+        color: var(--dim);
+        min-width: 0;
+      }
+:where(#app) .board-search:focus-within {
+        border-color: var(--accent);
+      }
+:where(#app) .board-search input {
+        background: transparent;
+        border: none;
+        box-shadow: none;
+        padding: 7px 0;
+        color: var(--ink);
+        min-width: 0;
+        flex: 1;
+      }
+:where(#app) .filterrow .board-search {
+        width: 240px;
+      }
+:where(#app) .filterrow .meta {
+        white-space: nowrap;
+      }
+:where(#app) .dialog.facets {
+        width: min(610px, 100%);
+        padding: 0;
+        gap: 0;
+        overflow: hidden;
+      }
+:where(#app) .facets header, :where(#app) .facets footer {
+        padding: 13px 18px;
+      }
+:where(#app) .facets .board-search {
+        margin: 0 18px 14px;
+      }
+:where(#app) .facetgrid {
+        display: grid;
+        grid-template-columns: 175px minmax(0, 1fr);
+        min-height: 0;
+        flex: 1 1 auto;
+        height: min(420px, 48vh);
+        border-block: 1px solid var(--line2);
+      }
+:where(#app) .facetgrid nav, :where(#app) .choices {
+        overflow: auto;
+        padding: 10px;
+      }
+:where(#app) .facetgrid nav {
+        border-right: 1px solid var(--line);
+        background: var(--sunk);
+      }
+:where(#app) .facetgrid nav button {
+        width: 100%;
+        justify-content: space-between;
+      }
+:where(#app) .choices h3 {
+        padding: 7px 8px;
+        color: var(--dim);
+      }
+:where(#app) .option {
+        gap: 1px;
+        border-radius: 8px;
+        padding-right: 5px;
+      }
+:where(#app) .option button:first-child {
+        min-width: 0;
+        flex: 1;
+        text-align: left;
+      }
+:where(#app) .option button:last-child {
+        color: var(--faint);
+      }
+:where(#app) .option.positive {
+        background: var(--soft);
+      }
+:where(#app) .option.positive button {
+        color: var(--accent);
+      }
+:where(#app) .option.negative {
+        background: #f2796b14;
+      }
+:where(#app) .option.negative button {
+        color: var(--danger);
+      }
+:where(#app) .facets small {
+        padding: 10px 18px 0;
+        color: var(--dim);
+      }
+@media (max-width: 860px) {
+:where(#app) .filterrow {
+          padding: 0 12px 8px;
+          flex-wrap: wrap;
+        }
+:where(#app) .chosen {
+          order: 4;
+          flex-basis: 100%;
+        }
+:where(#app) .chosen:empty {
+          display: none;
+        }
+:where(#app) .filterrow .board-search {
+          width: auto;
+          flex: 1;
+        }
+:where(#app) .facetgrid {
+          grid-template-columns: 118px minmax(0, 1fr);
+        }
+:where(#app) .facetgrid nav, :where(#app) .choices {
+          padding: 4px;
+        }
+:where(#app) .facetgrid button {
+          padding: 7px 5px;
+          font-size: 12px;
+        }
+:where(#app) .option {
+          flex-wrap: wrap;
+        }
+:where(#app) .option button:last-child {
+          font-size: 11px;
+        }
+:where(#app) .drawer > header .clip {
+          max-width: 25%;
+        }
+}

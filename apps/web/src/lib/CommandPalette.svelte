@@ -112,8 +112,7 @@
     const v = (label: string, view: View): Item => ({ kind: "view", label, go: () => (store.view = view) });
     return [
       v("Board", "board"),
-      v("Backlog", "backlog"),
-      v("Roadmap", "roadmap"),
+      v("Reviews", "reviews"),
       ...(store.isOwner ? [v("Approvals", "approvals")] : []),
       v("Agents", "agents"),
       v("Chat", "chat"),

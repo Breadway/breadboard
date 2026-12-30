@@ -62,7 +62,9 @@ try {
   await page.keyboard.press('Enter');
   await page.locator('.drawer textarea.title').waitFor();
   assert.equal(await page.locator('.drawer textarea.title').inputValue(), 'Task 2');
+  await page.locator('.drawer .dtabs button', { hasText: 'Code' }).click();
   await page.getByText('demo/example').waitFor();
+  await page.locator('.drawer .dtabs button', { hasText: 'Overview' }).click();
   await page.locator('.drawer h3 button').filter({ hasText: 'Edit' }).click();
   const desc = page.locator('textarea.desc');
   await desc.fill('Keep me');
@@ -86,7 +88,7 @@ try {
   await page.waitForFunction(() => document.querySelector('.compose textarea')?.value === 'Other thread');
   assert.equal(await page.getByText('Late response').count(), 0);
   await close();
-  await page.locator('.col .add').nth(1).focus();
+  await page.locator('.lane .add').nth(1).focus();
   await page.keyboard.press('Enter');
   await page.locator('.pal').waitFor();
   for (const label of ['Approvals','Chat']) await page.locator('.pal').getByText(label, { exact: true }).waitFor();

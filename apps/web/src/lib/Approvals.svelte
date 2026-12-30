@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Avatar from "./ui/Avatar.svelte";
   import { onMount } from "svelte";
   import { api, store } from "./store.svelte";
   import { renderMarkdown } from "./markdown";
@@ -112,9 +113,9 @@
     detailLoading = true;
     decidingError = "";
     showDetail = true;
+    note = "";
     try {
       selected = await api.getApproval(id);
-      note = "";
       if (selected.window) {
         editStart = new Date(selected.window.starts_at);
         editEnd = new Date(selected.window.ends_at);
@@ -326,12 +327,7 @@
 <div class="page" data-approval-page>
   <header class="page-head">
     <div>
-      <h1>Approvals</h1>
-      <p>
-        Decisions, context and maintenance windows from your agents. Approve, decline, send work
-        back, or answer with instructions. Requests gone back for changes stay out of your inbox
-        until the agent resubmits.
-      </p>
+      <p>Decisions, context and maintenance windows from your agents.</p>
     </div>
     <div class="seg" role="tablist" aria-label="Approvals views">
       <button
@@ -341,7 +337,7 @@
         data-view="inbox"
         onclick={() => cycleView("inbox")}
       >
-        Inbox <span class="count">{counts?.needs ?? 0}</span>
+        Inbox {counts?.needs ?? 0}
       </button>
       <button
         class:on={view === "calendar"}
@@ -434,7 +430,7 @@
                 onclick={() => open(ask.id)}
               >
                 <div class="ask-top">
-                  <span class="avatar" data-agent={ask.agent_name}>{ask.agent_name.slice(0, 1).toUpperCase()}</span>
+                  <span data-agent={ask.agent_name}><Avatar name={ask.agent_name} /></span>
                   <span class="ask-agent"><b>{ask.agent_name}</b></span>
                   <span class="ask-age">{relAge(ask.created_at)}</span>
                 </div>
@@ -1661,4 +1657,19 @@
       padding: 14px 14px 10px;
     }
   }
+
+  /* Mockup look. */
+  .page-head { padding: 0 22px 12px; align-items: center; }
+  .seg { background: none; border: 0; padding: 0; gap: 8px; }
+  .seg button { border: 1px solid var(--line); background: #ffffff09; padding: 5px 11px; border-radius: 8px; font-size: 13.5px; }
+  .seg button.on { color: var(--accent); border-color: #f0a15455; }
+  .list-pane { background: transparent; }
+  .list-controls { border: 0; }
+  .selects { display: flex; flex-wrap: wrap; gap: 8px; }
+  .selects select { font-size: 13.5px; color: var(--ink); padding: 6px 28px 6px 11px; }
+  .chip { border-radius: 7px; font-size: 12px; padding: 2px 9px; }
+  .ask-card { background: var(--surface); border-color: var(--line); border-radius: 12px; }
+  .ask-card.on { background: var(--soft); border-color: #f0a15455; }
+  .ask-card.on::before { display: none; }
+  .tag { font: 500 11.5px/1 var(--font); text-transform: lowercase; letter-spacing: 0; padding: 4px 8px; border-radius: 20px; border: 0; }
 </style>

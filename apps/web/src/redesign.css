@@ -1,0 +1,103 @@
+:root {
+  --line-2: var(--line2);
+  --ink-dim: var(--dim);
+  --ink-3: var(--faint);
+  --accent-soft: var(--soft);
+  --on-accent: var(--on);
+  --font-display: "Bricolage Grotesque Variable", "Instrument Sans", system-ui, sans-serif;
+  --display: var(--font-display);
+  --font-ui: var(--font);
+  --font-mono: var(--mono);
+  --shadow-pop: var(--pop);
+  --status-backlog: var(--backlog);
+  --status-todo: var(--todo);
+  --status-doing: var(--doing);
+  --status-review: var(--review);
+  --status-done: var(--done);
+}
+@media(max-width:860px){#app .filterrow{padding:0 12px 10px}#app .filterrow .board-search{width:auto;flex:1;min-width:180px}}
+@keyframes livepulse{50%{box-shadow:0 0 0 5px transparent;opacity:.5}}
+#app .chat{display:grid!important;grid-template-columns:260px minmax(0,1fr);height:100%;border-top:1px solid var(--line);flex-direction:row;gap:0}
+#app .chat.narrow{grid-template-columns:minmax(0,1fr)}
+#app .chat>.rooms{overflow:auto;border-right:1px solid var(--line);background:#00000018;padding:12px;display:flex;flex-direction:column;gap:4px;min-width:0}
+#app .chat>.rooms.open{display:flex}
+#app .chat>.main{display:flex;flex-direction:column;min-width:0;min-height:0;overflow:hidden}
+#app .chat>.main>header{padding:10px 16px;border-bottom:1px solid var(--line);display:flex;gap:8px;align-items:center;flex-wrap:wrap;background:transparent}
+#app .chat .messages{flex:1;overflow:auto;padding:18px;display:flex;flex-direction:column;gap:12px;background:transparent}
+#app .chat .msg{padding:0;border:0;background:transparent;max-width:72%;display:flex;flex-direction:column;gap:3px}
+#app .chat .msg .bubble{border:1px solid var(--line);background:var(--surface);border-radius:4px 14px 14px 14px;padding:9px 12px;color:var(--ink);font-size:13.5px}
+#app .chat .composer{margin:0 14px 14px;border:1px solid var(--line2);background:var(--sunk);border-radius:14px;padding:5px;display:flex;gap:6px;align-items:flex-end}
+#app .chat .composer textarea{border:0;background:transparent;box-shadow:none;resize:none;min-height:34px;max-height:180px;flex:1;padding:7px 8px}
+#app .chat .composer textarea:focus{outline:0}
+#app [data-approval-page]>.page-head{padding:0 22px 12px!important}
+#app [data-approval-page]>.page-head h1{display:none}
+#app [data-approval-page]>.page-head p{font-size:12px;color:var(--faint);margin:0;max-width:none}
+#app [data-approval-page] .inbox{height:calc(100% - 44px)}
+#app[data-x] .agent-card{background:var(--surface);border:1px solid var(--line);border-radius:14px;box-shadow:var(--shadow)}
+#app .agent-card{background:var(--surface)!important;border:1px solid var(--line)!important;border-radius:14px!important;box-shadow:var(--shadow);color:var(--ink)!important}
+#app .agent-card .name{font:650 15px var(--font-display)}
+#app .agent-card .tiles .tile{border-radius:7px}
+
+@media(max-width:860px){
+#app .chat{grid-template-columns:minmax(0,1fr)!important}
+#app .chat>.rooms{display:none}
+#app .chat>.rooms.open{display:flex}
+}
+/* motion layer */
+@keyframes bb-rise{from{opacity:0;transform:translateY(10px) scale(.975)}}
+@keyframes bb-fade{from{opacity:0}}
+@keyframes bb-bar{from{transform:scaleX(0)}}
+@keyframes bb-ring{from{stroke-dasharray:0 100}}
+@keyframes bb-breathe{50%{opacity:.55;box-shadow:0 0 0 4px transparent}}
+@keyframes bb-pop{0%{transform:scale(1)}45%{transform:scale(1.35)}100%{transform:scale(1)}}
+#app .view>*{animation:bb-fade .22s cubic-bezier(.2,.8,.2,1)}
+#app .board .lane{animation:bb-rise .36s cubic-bezier(.2,.8,.2,1) both}
+#app .board .lane:nth-child(2){animation-delay:.05s}#app .board .lane:nth-child(3){animation-delay:.1s}#app .board .lane:nth-child(4){animation-delay:.15s}#app .board .lane:nth-child(5){animation-delay:.2s}
+#app .badge{animation:bb-pop .4s cubic-bezier(.2,.85,.25,1.1)}
+#app .nav svg,#app .primary svg{transition:transform .22s cubic-bezier(.2,.8,.2,1)}
+#app .primary:hover svg{transform:rotate(90deg)}
+#app .agent-card:hover{transform:translateY(-2px);border-color:color-mix(in srgb,var(--accent,#f0a154) 40%,transparent)!important}
+#app .agent-card .agent-avatar,#app .agent-card .dot,#app .flag .av{animation:bb-breathe 2.4s ease-in-out infinite}
+#app .ripples{position:fixed;overflow:hidden;pointer-events:none;z-index:70}
+#app body .ripples,.ripples{position:fixed;overflow:hidden;pointer-events:none;z-index:70;display:block}
+.ripple{position:absolute;border-radius:50%;background:#fff;display:block}
+#app .empty,#app .notice{animation:bb-fade .25s}
+@media(prefers-reduced-motion:reduce){#app *{animation:none!important;transition:none!important}}
+@media(max-width:860px){#app .main>.bar{min-height:0;padding:10px 12px!important}#app .main>.filterrow{padding:0 12px 10px!important}}
+@media(max-width:860px){
+}
+#app .modal .mbody{flex:1 1 auto;min-height:0;overflow-y:auto}
+#app .modal .usage{flex:none}
+#app .view>.wrap{max-width:none;width:100%;padding:0;margin:0}
+
+/* App-only additions on top of the mockup. */
+#app { height: 100%; }
+#app .card.selected { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+#app .card.dragging { opacity: .4; }
+#app .card .pull { position: relative; z-index: 2; }
+#app .card strong.title { display: -webkit-box; -webkit-line-clamp: 3; line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+#app .card .ci-dot.ok { background: var(--ok); }
+#app .card .ci-dot.fail { background: var(--danger); }
+#app .side-scroll { flex: 1 !important; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 1px; }
+#app .side-scroll > * { flex: none; }
+#app .navgroup { display: flex; flex-direction: column; gap: 1px; }
+#app .side .nav .clip { flex: 1; }
+#app .top-tools { display: contents; }
+#app .facets .option button.opt { justify-content: flex-start; }
+#app .card-slot { display: flex; flex-direction: column; flex: none; min-width: 0; }
+@media (max-width: 860px) {
+  #app .top-tools { display: flex; order: 5; flex: 1 1 100%; overflow-x: auto; scrollbar-width: none; }
+  #app .filters { flex-wrap: nowrap; }
+  #app .filters > button { white-space: nowrap; flex: none; }
+}
+#app .drawer .dbody > * { animation: bb-rise .3s cubic-bezier(.2,.85,.25,1.05) both; }
+#app .drawer .dtabs .ink { transition: left .22s var(--ease), width .22s var(--ease); }
+#app .drawer .title-in { overflow: hidden; }
+#app .drawer .up-row.optional > * { flex: 1; min-width: 0; }
+#app .drop .file-input { position: absolute; opacity: 0; width: 1px; height: 1px; }
+#app label.field { background: none; border: 0; border-radius: 0; padding: 0; }
+@media (max-width: 860px) {
+  #app .modal { max-height: calc(100dvh - 16px); }
+}
+#app a.btn, #app a.btn:hover { text-decoration: none; }
+#app [data-approval-detail] .detail-title { font-size: 17px; letter-spacing: -0.02em; }
