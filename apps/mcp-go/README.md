@@ -58,6 +58,7 @@ Protocol details that differ because the SDKs differ:
 ## Memory
 
 A large upload costs more here than in Node. With 8 concurrent 66 MiB
-`attach_artifact` calls, peak RSS was about 1.9 GiB (Node: 1.1 GiB), or about
-1.5 GiB with `GOMEMLIMIT=900MiB`. Size a hosted deployment accordingly, or lower
+`attach_artifact` calls, peak RSS was about 2.1 GiB when built with Go 1.25 or
+1.26 and 1.9 GiB with Go 1.27 (Node: 1.1 GiB). `GOMEMLIMIT=900MiB` brought the
+1.27 build to about 1.5 GiB. Size a hosted deployment accordingly, or lower
 `BREADBOARD_MCP_MAX_BODY_BYTES` / `BREADBOARD_MCP_MAX_CONCURRENT`.

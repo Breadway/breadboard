@@ -38,7 +38,8 @@ func TestLargeUploadAllocations(t *testing.T) {
 	}
 	ratio := float64(after.TotalAlloc-before.TotalAlloc) / float64(len(body))
 	t.Logf("allocated %.1fx the request size", ratio)
-	if ratio > 8 {
+	// About 4x on Go 1.27 and 5x before it; -race on the older ones reaches 8x.
+	if ratio > 10 {
 		t.Errorf("allocated %.1fx the request size", ratio)
 	}
 }
