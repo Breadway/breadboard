@@ -138,7 +138,11 @@ async fn sharing_applies_to_a_stream_that_is_already_open() {
     let project = w.project("TEAM").await;
     let mut events = w.stream(&w.friend).await;
 
+    // Access is read at delivery, so let the stream pass this card before
+    // sharing. Otherwise it could arrive once the share allows it.
     w.issue("TEAM").await;
+    w.mark().await;
+    assert_eq!(events.next_type().await, "notified");
     w.share(project).await;
     let event = events.next_event().await;
     assert_eq!(event["type"], "access.changed");
@@ -165,6 +169,7 @@ async fn visibility_changes_reach_the_people_they_affect() {
     let project = w.project("OPEN").await;
     let path = format!("/api/projects/{project}");
     let mut events = w.stream(&w.friend).await;
+    let mut owner_events = w.stream(&w.owner).await;
 
     for visibility in ["public", "private"] {
         w.call(
@@ -181,6 +186,8 @@ async fn visibility_changes_reach_the_people_they_affect() {
     w.issue("OPEN").await;
     w.mark().await;
     assert_eq!(events.next_type().await, "notified");
+    // The owner could read it throughout, so only the new card reaches them.
+    assert_eq!(owner_events.next_type().await, "card.created");
 }
 
 #[tokio::test]

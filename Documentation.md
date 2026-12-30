@@ -940,7 +940,10 @@ their access when it is sent:
 - `approval.updated` stays with the instance owner.
 
 A share that is added, changed or removed applies to streams that are already
-open, and that user receives `access.changed`. A stream ends when its session or
+open, and that user receives `access.changed`. A visibility change sends it to
+everyone who gained or lost access. Access is read when an event is sent, not
+when it happened, so someone who has just been given access may also receive an
+event from moments before. A stream ends when its session or
 token is no longer valid.
 
 `GET /events` emits one JSON object per change, tagged by `type`. Each maps to a
@@ -972,7 +975,7 @@ after reconnecting to recover missed changes.
 | `notified` | `bread.board.notified` | `user_id` (clients filter by their own id) |
 | `review.updated` | `bread.board.review.updated` | `id`, `issue_id`, `key`, `reviewer`, `state`, `escalated` |
 | `approval.updated` | `bread.board.approval.updated` | `id`, `status` (refetch the inbox, counts and open ask) |
-| `access.changed` | `bread.board.access.changed` | `project_id`; sent only to users whose access changed, and never emitted on the bread bus (reload the snapshot) |
+| `access.changed` | `bread.board.access.changed` | `project_id`; sent to the user whose share was added, changed or removed, or to users who gained or lost access through a visibility change, and never emitted on the bread bus (reload the snapshot) |
 
 ---
 

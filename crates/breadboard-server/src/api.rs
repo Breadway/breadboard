@@ -74,10 +74,17 @@ pub async fn update_project(
     }
     access::require_owner_project(&app.db, user.0.id, id).await?;
     let before = store::get_project(&app.db, id).await?;
-    let mut affected = live::project_readers(&app.db, id).await?;
+    let readers_before = live::project_readers(&app.db, id).await?;
     let project = store::update_project(&app.db, id, &patch).await?;
     if project.visibility != before.visibility {
-        affected.extend(live::project_readers(&app.db, id).await?);
+        let readers_after = live::project_readers(&app.db, id).await?;
+        // Only people who gained or lost access need to reload.
+        let affected = readers_before
+            .iter()
+            .filter(|user| !readers_after.contains(user))
+            .chain(readers_after.iter().filter(|user| !readers_before.contains(user)))
+            .copied()
+            .collect();
         app.bus
             .publish_to(BoardEvent::AccessChanged { project_id: id }, affected);
     }
