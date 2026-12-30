@@ -25,7 +25,7 @@ const agents = read("src/lib/Agents.svelte");
 const commits = read("src/lib/Commits.svelte");
 
 assert.ok(
-  agents.includes("{#if allGroups.length}") && agents.includes('<div class="stats">'),
+  agents.includes("{#if allGroups.length}") && agents.includes('<div class="tallies mini stats">'),
   "stat tiles render only when the roster has agents",
 );
 assert.ok(
@@ -63,7 +63,7 @@ assert.ok(
   "the commits header no longer repeats the unknown-model chip",
 );
 assert.ok(
-  commits.includes('class="model unknown" title={sourceTitle("unknown")}>unknown<'),
+  commits.includes('class="tag model unknown" title={sourceTitle("unknown")}>unknown<'),
   "an unknown model is still marked once per affected row",
 );
 

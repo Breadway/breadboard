@@ -40,7 +40,7 @@ assert.ok(
   "the toggle count derives from roster presence and excludes always-visible pinned cards",
 );
 assert.ok(
-  agents.includes('{showStale ? "Showing stale" : "Show stale"} <span>{staleToggleCount}</span>'),
+  agents.includes('{showStale ? "Showing stale" : "Show stale"} {staleToggleCount}'),
   "the toggle is labelled Show stale with its count",
 );
 assert.ok(
@@ -48,7 +48,7 @@ assert.ok(
   "the stale toggle exposes its pressed state",
 );
 assert.ok(
-  agents.includes("Stale claims <span"),
+  agents.includes("Stale claims {staleCount}"),
   "the segment is labelled Stale claims to distinguish it from Show stale",
 );
 assert.ok(

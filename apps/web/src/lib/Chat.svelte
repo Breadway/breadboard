@@ -1535,4 +1535,20 @@
       max-width: min(260px, 70vw);
     }
   }
+
+  /* Mockup look. */
+  .sect { background: transparent; }
+  .sect .sh { font: 600 11.5px var(--font); text-transform: none; letter-spacing: 0; color: var(--faint); }
+  .mini { background: #ffffff09; border: 1px solid var(--line); border-radius: 7px; padding: 2px 9px; }
+  .room { border: 1px solid transparent; border-radius: 10px; padding: 9px 11px; }
+  .room.on { background: var(--soft); border-color: #f0a15455; box-shadow: none; color: var(--accent); }
+  .compact, .push { font: 500 12px var(--font); padding: 2px 9px; border-radius: 7px; }
+  .mhead .compact { margin-left: auto; }
+
+  .msg { display: flex; flex-direction: column; align-items: flex-start; gap: 3px; max-width: 72%; padding: 0; }
+  .msg:hover { background: none; }
+  .msg .content { border: 1px solid var(--line); background: var(--surface); border-radius: 4px 14px 14px 14px; padding: 9px 12px; max-width: 100%; min-width: 0; }
+  .msg.me { align-self: flex-end; align-items: flex-end; }
+  .msg.me .content { background: var(--soft); border-color: #f0a15430; border-radius: 14px 4px 14px 14px; }
+  .msg .who { font: 500 12px var(--font); }
 </style>

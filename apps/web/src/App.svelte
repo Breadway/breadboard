@@ -5,9 +5,8 @@
   import Sidebar from "./lib/Sidebar.svelte";
   import TopBar from "./lib/TopBar.svelte";
   import Board from "./lib/Board.svelte";
-  import Backlog from "./lib/Backlog.svelte";
-  import Roadmap from "./lib/Roadmap.svelte";
   import Approvals from "./lib/Approvals.svelte";
+  import Reviews from "./lib/Reviews.svelte";
   import Agents from "./lib/Agents.svelte";
   import Chat from "./lib/Chat.svelte";
   import Inbox from "./lib/Inbox.svelte";
@@ -84,6 +83,11 @@
         if (store.selectedKey) store.selectedKey = null;
         return;
       }
+      if (e.key === "/" && bare(e) && !isTyping(e) && !store.paletteOpen && !store.selectedKey && store.view === "board") {
+        const input = document.getElementById("board-query") as HTMLInputElement | null;
+        if (input) { e.preventDefault(); input.focus(); input.select(); }
+        return;
+      }
       // Bare C only, so Ctrl+C still copies.
       if (e.key === "c" && bare(e) && !store.paletteOpen && !isTyping(e)) {
         e.preventDefault();
@@ -91,16 +95,35 @@
       }
     };
     window.addEventListener("keydown", onKey);
+    const calm = window.matchMedia("(prefers-reduced-motion: reduce)");
+    const ripple = (e: PointerEvent) => {
+      if (calm.matches) return;
+      const b = (e.target as HTMLElement | null)?.closest?.("button");
+      if (!b || b.matches(".card,.nav")) return;
+      const r = b.getBoundingClientRect();
+      if (!r.width) return;
+      const size = Math.max(r.width, r.height) * 2;
+      const host = document.createElement("span");
+      host.className = "ripples";
+      Object.assign(host.style, { left: r.left + "px", top: r.top + "px", width: r.width + "px", height: r.height + "px", borderRadius: getComputedStyle(b).borderRadius });
+      const dot = document.createElement("span");
+      dot.className = "ripple";
+      Object.assign(dot.style, { width: size + "px", height: size + "px", left: e.clientX - r.left - size / 2 + "px", top: e.clientY - r.top - size / 2 + "px" });
+      host.append(dot);
+      document.body.append(host);
+      dot.animate([{ transform: "scale(0)", opacity: 0.22 }, { transform: "scale(1)", opacity: 0 }], { duration: 520, easing: "cubic-bezier(.2,.8,.2,1)" }).finished.finally(() => host.remove());
+    };
+    window.addEventListener("pointerdown", ripple);
     return () => {
       window.removeEventListener("keydown", onKey);
       window.removeEventListener("hashchange", onHash);
+      window.removeEventListener("pointerdown", ripple);
     };
   });
 
   const tabs: { v: View; label: string }[] = [
     { v: "board", label: "Board" },
-    { v: "backlog", label: "Backlog" },
-    { v: "roadmap", label: "Roadmap" },
+    { v: "reviews", label: "Reviews" },
     { v: "approvals", label: "Approvals" },
     { v: "agents", label: "Agents" },
     { v: "chat", label: "Chat" },
@@ -171,10 +194,8 @@
       <div class="view">
         {#if store.view === "board"}
           <Board />
-        {:else if store.view === "backlog"}
-          <Backlog />
-        {:else if store.view === "roadmap"}
-          <Roadmap />
+        {:else if store.view === "reviews"}
+          <Reviews />
         {:else if store.view === "approvals"}
           <Approvals />
         {:else if store.view === "agents"}
@@ -228,21 +249,6 @@
 {/if}
 
 <style>
-  .app {
-    height: 100%;
-    display: grid;
-    grid-template-columns: 236px minmax(0, 1fr);
-  }
-  .main {
-    display: flex;
-    flex-direction: column;
-    min-width: 0;
-    min-height: 0;
-  }
-  .view {
-    flex: 1;
-    min-height: 0;
-  }
   .tabbar {
     display: none;
   }

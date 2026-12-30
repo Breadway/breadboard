@@ -16,8 +16,8 @@ const cliRoot = join(root, "..", "..", "crates", "breadboard-cli", "src");
 const readCli = (p) => readFileSync(join(cliRoot, p), "utf8");
 
 const card = read("src/lib/Card.svelte");
-assert.ok(card.includes("<div class=\"title\" title={issue.title}>"), "Card title exposes full text via title attribute");
-assert.ok(card.includes("-webkit-line-clamp: 3;"), "Card title clamps at 3 lines instead of growing unbounded");
+assert.ok(card.includes("<strong class=\"title\" title={issue.title}>"), "Card title exposes full text via title attribute");
+assert.ok(read("src/redesign.css").includes("-webkit-line-clamp: 3;"), "Card title clamps at 3 lines instead of growing unbounded");
 
 const backlog = read("src/lib/Backlog.svelte");
 assert.ok(backlog.includes("<span class=\"t\" title={issue.title}>"), "Backlog row exposes full title via tooltip");
@@ -30,10 +30,10 @@ assert.ok(agents.includes("title={c.issue_title}"), "Agents claim rows expose fu
 assert.ok(agents.includes("<span class=\"aname\" title={g.name}>"), "Agents card exposes the full agent name via tooltip when it truncates (BB-208)");
 
 const filters = read("src/lib/Filters.svelte");
-assert.ok(filters.includes("title={e.title}"), "Epic filter exposes full epic title via tooltip");
+assert.ok(filters.includes("title={o.label}"), "Epic filter exposes full epic title via tooltip");
 
 const drawer = read("src/lib/IssueDrawer.svelte");
-assert.ok(drawer.includes("class=\"rel-main\" title={t ?"), "Issue drawer relation rows expose key plus full title via tooltip");
+assert.ok(drawer.includes("rel-main\" title={t ?"), "Issue drawer relation rows expose key plus full title via tooltip");
 
 const roadmap = read("src/lib/Roadmap.svelte");
 assert.ok(roadmap.includes("title=\"{i.key}: {i.title}\""), "Roadmap mini cards keep full key plus title tooltip");
