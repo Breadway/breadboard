@@ -54,6 +54,7 @@
   let cursor = $state(0);
   let root: HTMLElement | undefined = $state();
   let filterEl: HTMLInputElement | undefined = $state();
+  let menuEl: HTMLElement | undefined = $state();
 
   const shown = $derived(
     q.trim() ? items.filter((i) => i.label.toLowerCase().includes(q.trim().toLowerCase())) : items,
@@ -98,6 +99,15 @@
     if (filter) queueMicrotask(() => filterEl?.focus());
   }
 
+  // Keep the menu on screen: a trigger near the right edge of a phone would
+  // otherwise push it past the side.
+  $effect(() => {
+    if (!menuEl) return;
+    const r = menuEl.getBoundingClientRect();
+    const past = r.right - (window.innerWidth - 8);
+    if (past > 0) menuEl.style.marginLeft = `${-Math.min(past, r.left - 8)}px`;
+  });
+
   $effect(() => {
     if (!open) return;
     const onDoc = (e: MouseEvent) => {
@@ -114,7 +124,7 @@
   </button>
   {#if open}
     <!-- svelte-ignore a11y_interactive_supports_focus -->
-    <div class="menu {align}" role="menu" tabindex="-1" onkeydown={onKey} transition:fly={{ y: -4, duration: 110 }}>
+    <div bind:this={menuEl} class="menu {align}" role="menu" tabindex="-1" onkeydown={onKey} transition:fly={{ y: -4, duration: 110 }}>
       {#if filter}
         <input class="mf" bind:this={filterEl} bind:value={q} placeholder="Filter…" oninput={() => (cursor = 0)} />
       {/if}

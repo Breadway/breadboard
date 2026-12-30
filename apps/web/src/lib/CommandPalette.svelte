@@ -383,7 +383,9 @@
     background: var(--surface);
     border: 1px solid var(--line-2);
     box-shadow: 0 30px 90px rgba(0, 0, 0, 0.6);
-    overflow: hidden;
+    max-height: 100%;
+    overflow-x: hidden;
+    overflow-y: auto;
     outline: none;
   }
   .pin {
@@ -561,6 +563,16 @@
   @media (max-width: 860px) {
     .scrim {
       padding-top: 24px;
+    }
+    .foot {
+      display: none;
+    }
+  }
+  /* A phone on its side: use the height for results. */
+  @media (max-height: 500px) {
+    .scrim {
+      padding-top: 8px;
+      padding-bottom: 8px;
     }
     .foot {
       display: none;
