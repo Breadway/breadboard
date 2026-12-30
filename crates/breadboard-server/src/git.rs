@@ -217,13 +217,31 @@ impl GitClient {
         owner: &str,
         repo: &str,
         number: i64,
+        current_name: &str,
     ) -> anyhow::Result<bool> {
         match self {
-            GitClient::Forgejo(f) => f.issue_is_gone(owner, repo, number).await,
+            GitClient::Forgejo(f) => f.issue_is_gone(owner, repo, number, current_name).await,
             GitClient::GitHub {
                 app,
                 installation_id,
-            } => app.issue_is_gone(*installation_id, owner, repo, number).await,
+            } => {
+                app.issue_is_gone(*installation_id, owner, repo, number, current_name)
+                    .await
+            }
+        }
+    }
+
+    pub async fn repo_info(
+        &self,
+        owner: &str,
+        repo: &str,
+    ) -> anyhow::Result<crate::forgejo::RemoteRepoInfo> {
+        match self {
+            GitClient::Forgejo(f) => f.repo_info(owner, repo).await,
+            GitClient::GitHub {
+                app,
+                installation_id,
+            } => app.repo_info(*installation_id, owner, repo).await,
         }
     }
 

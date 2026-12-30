@@ -1746,7 +1746,8 @@ pub async fn reconcile_once(state: &AppState) -> anyhow::Result<()> {
                 // only a complete full snapshot can suggest absence, and only
                 // synced local cards need checking. A list can lag behind a
                 // new issue, so each missing one is looked up directly and
-                // removed only when the remote says it is gone (BB-421).
+                // removed only when the remote says it is gone (BB-421). A
+                // repository with issues turned off proves nothing either.
                 // Absence on a mirror proves nothing about the primary card.
                 let mut lookup_failed = false;
                 match if role == RemoteRole::Primary {
@@ -1759,11 +1760,27 @@ pub async fn reconcile_once(state: &AppState) -> anyhow::Result<()> {
                             Ok((snapshot, true)) => {
                                 let on_remote: HashSet<i64> =
                                     snapshot.iter().map(|issue| issue.number).collect();
-                                for (id, key, number) in local {
-                                    if on_remote.contains(&number) {
-                                        continue;
+                                let mut missing: Vec<_> = local
+                                    .into_iter()
+                                    .filter(|(_, _, number)| !on_remote.contains(number))
+                                    .collect();
+                                let mut current_name = String::new();
+                                if !missing.is_empty() {
+                                    let info = client.repo_info(owner, name).await.and_then(|info| {
+                                        anyhow::ensure!(info.tracks_issues(), "issues are turned off");
+                                        Ok(info)
+                                    });
+                                    match info {
+                                        Ok(info) => current_name = info.full_name,
+                                        Err(e) => {
+                                            lookup_failed = true;
+                                            tracing::warn!(%repo, missing = missing.len(), error = %e, "could not confirm missing issues; keeping their cards");
+                                            missing.clear();
+                                        }
                                     }
-                                    match client.issue_is_gone(owner, name, number).await {
+                                }
+                                for (id, key, number) in missing {
+                                    match client.issue_is_gone(owner, name, number, &current_name).await {
                                         Ok(true) => {}
                                         Ok(false) => {
                                             tracing::info!(%repo, number, key = %key, "issue missing from the remote list still exists; keeping its card");

@@ -128,26 +128,70 @@ const ISSUE_PAGE_SIZE: usize = 50;
 const LABEL_PAGE_SIZE: usize = 50;
 const MAX_PAGES: u32 = 1000;
 
-/// Look one issue up directly. Gone means `404`, `410`, or a redirect that ends
-/// at a different number, which is how a transferred issue answers.
+/// What a repository says about itself, read before trusting that an issue is
+/// missing from it. Both providers use these field names.
+#[derive(Debug, Clone, Deserialize)]
+pub struct RemoteRepoInfo {
+    /// Current name. Differs from the one we asked for after a rename.
+    pub full_name: String,
+    pub has_issues: bool,
+    #[serde(default)]
+    external_tracker: Option<serde_json::Value>,
+}
+
+impl RemoteRepoInfo {
+    /// With issues turned off or kept elsewhere, the list is empty and every
+    /// lookup fails although nothing was deleted.
+    pub fn tracks_issues(&self) -> bool {
+        self.has_issues && self.external_tracker.is_none()
+    }
+}
+
+/// Look one issue up directly. Gone means `404`, `410`, or an answer that
+/// belongs to another repository or number, which is how a transferred issue
+/// answers. `repo` is the repository's current full name.
 pub(crate) async fn issue_is_gone(
     request: reqwest::RequestBuilder,
+    repo: &str,
     number: i64,
 ) -> anyhow::Result<bool> {
     #[derive(Deserialize)]
+    struct Repository {
+        full_name: String,
+    }
+    #[derive(Deserialize)]
     struct Found {
         number: i64,
+        /// GitHub: `https://api.github.com/repos/{owner}/{name}`.
+        #[serde(default)]
+        repository_url: Option<String>,
+        /// Forgejo.
+        #[serde(default)]
+        repository: Option<Repository>,
     }
     let resp = request.send().await.context("issue lookup failed")?;
     let status = resp.status();
-    if status == reqwest::StatusCode::NOT_FOUND || status == reqwest::StatusCode::GONE {
+    if status == reqwest::StatusCode::NOT_FOUND {
+        return Ok(true);
+    }
+    if status == reqwest::StatusCode::GONE {
+        // GitHub also answers 410 when a repository has issues turned off.
+        let body = resp.text().await.context("reading issue lookup")?;
+        if body.to_lowercase().contains("disabled") {
+            return Err(anyhow!("issues are turned off for {repo}"));
+        }
         return Ok(true);
     }
     if !status.is_success() {
         return Err(anyhow!("issue lookup returned {status}"));
     }
     let found: Found = resp.json().await.context("decoding issue lookup")?;
-    Ok(found.number != number)
+    let home = found.repository.map(|r| r.full_name).or_else(|| {
+        let url = found.repository_url?;
+        url.split_once("/repos/").map(|(_, name)| name.to_string())
+    });
+    let moved = home.is_some_and(|home| !home.eq_ignore_ascii_case(repo));
+    Ok(moved || found.number != number)
 }
 
 impl Forgejo {
@@ -277,10 +321,16 @@ impl Forgejo {
         owner: &str,
         repo: &str,
         number: i64,
+        current_name: &str,
     ) -> anyhow::Result<bool> {
         let base = Self::repo_base(owner, repo)?;
         let request = self.req(reqwest::Method::GET, &format!("{base}/issues/{number}"));
-        issue_is_gone(request, number).await
+        issue_is_gone(request, current_name, number).await
+    }
+
+    pub async fn repo_info(&self, owner: &str, repo: &str) -> anyhow::Result<RemoteRepoInfo> {
+        let base = Self::repo_base(owner, repo)?;
+        self.json(self.req(reqwest::Method::GET, &base)).await
     }
 
     pub async fn find_import_issue(

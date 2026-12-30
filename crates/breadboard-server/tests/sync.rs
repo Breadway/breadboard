@@ -1868,6 +1868,14 @@ async fn reconcile_removes_vanished_remote_issue() {
             "/api/v1/repos/Breadway/test/issues",
             axum::routing::get(list_issues),
         )
+        .route(
+            "/api/v1/repos/Breadway/test",
+            axum::routing::get(|| async {
+                axum::Json(json!({
+                    "full_name": "Breadway/test", "has_issues": true, "external_tracker": null
+                }))
+            }),
+        )
         .with_state(fake.clone());
     tokio::spawn(async move {
         axum::serve(listener, router).await.unwrap();

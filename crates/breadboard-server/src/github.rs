@@ -719,11 +719,24 @@ impl GitHubApp {
         owner: &str,
         repo: &str,
         number: i64,
+        current_name: &str,
     ) -> anyhow::Result<bool> {
         let token = self.installation_token(installation_id).await?;
         let url = format!("{}/{number}", self.issue_url(owner, repo));
         let request = self.with_token(self.req(reqwest::Method::GET, url), &token);
-        crate::forgejo::issue_is_gone(request, number).await
+        crate::forgejo::issue_is_gone(request, current_name, number).await
+    }
+
+    pub async fn repo_info(
+        &self,
+        installation_id: i64,
+        owner: &str,
+        repo: &str,
+    ) -> anyhow::Result<crate::forgejo::RemoteRepoInfo> {
+        let token = self.installation_token(installation_id).await?;
+        let url = format!("{}/repos/{owner}/{repo}", self.api());
+        self.json(self.with_token(self.req(reqwest::Method::GET, url), &token))
+            .await
     }
 
     pub async fn find_import_issue(
