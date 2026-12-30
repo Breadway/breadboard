@@ -143,6 +143,10 @@ pub enum BoardEvent {
     /// or expired. Clients refetch the inbox, counts and the open ask.
     #[serde(rename = "approval.updated")]
     ApprovalUpdated { id: i64, status: String },
+    /// The receiver's access to a project changed: a share was added, changed
+    /// or removed, or its visibility changed. Clients reload their snapshot.
+    #[serde(rename = "access.changed")]
+    AccessChanged { project_id: i64 },
 }
 
 fn default_drift_provider() -> String {
@@ -175,6 +179,7 @@ impl BoardEvent {
             BoardEvent::ChatRoomDeleted { .. } => "bread.board.chat.room.deleted",
             BoardEvent::ReviewUpdated { .. } => "bread.board.review.updated",
             BoardEvent::ApprovalUpdated { .. } => "bread.board.approval.updated",
+            BoardEvent::AccessChanged { .. } => "bread.board.access.changed",
         }
     }
 }

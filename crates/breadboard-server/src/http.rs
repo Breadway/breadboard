@@ -4,6 +4,7 @@ use std::convert::Infallible;
 use std::time::Duration;
 
 use axum::extract::State;
+use axum::http::HeaderMap;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::IntoResponse;
 use axum::routing::{get, patch, post, put};
@@ -16,7 +17,8 @@ use tower::ServiceExt;
 use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
 
-use crate::{api, approvals, artifacts, auth, device, reviews, usage, webhook, AppState};
+use crate::bus::Published;
+use crate::{api, approvals, artifacts, auth, device, live, reviews, usage, webhook, AppState};
 
 pub fn router(state: AppState) -> Router {
     let api_routes = Router::new()
@@ -349,10 +351,12 @@ async fn healthz(State(state): State<AppState>) -> impl IntoResponse {
     )
 }
 
-/// Server-sent events: every [`breadboard_core::BoardEvent`] as it is published.
+/// Server-sent events: each [`breadboard_core::BoardEvent`] the caller may see,
+/// as it is published. See [`crate::live`] for the access rules.
 async fn events(
     State(state): State<AppState>,
     _user: auth::AuthUser,
+    headers: HeaderMap,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let mut shutdown = state.shutdown.subscribe();
     let shutdown = async move {
@@ -360,45 +364,61 @@ async fn events(
             let _ = shutdown.changed().await;
         }
     };
-    let stream = futures::StreamExt::take_until(event_stream(state.bus.subscribe()), shutdown);
+    let visible = published(state.bus.subscribe())
+        .then(move |item| {
+            let state = state.clone();
+            let headers = headers.clone();
+            async move {
+                match live::may_deliver(&state, &headers, &item).await {
+                    Ok(true) => Ok(Some(
+                        Event::default().json_data(&item.event).unwrap_or_default(),
+                    )),
+                    Ok(false) => Ok(None),
+                    Err(error) => {
+                        tracing::debug!(%error, "ending event stream");
+                        Err(())
+                    }
+                }
+            }
+        })
+        .take_while(Result::is_ok)
+        .filter_map(|item| item.ok().flatten())
+        .map(Ok);
+    let stream = futures::StreamExt::take_until(visible, shutdown);
 
     Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
 }
 
-fn event_stream(
-    receiver: tokio::sync::broadcast::Receiver<breadboard_core::BoardEvent>,
-) -> impl Stream<Item = Result<Event, Infallible>> {
+/// Bus items until the receiver lags. A lagged receiver has missed board
+/// changes, so the response ends: EventSource reconnects and the client can
+/// fetch a fresh snapshot.
+fn published(
+    receiver: tokio::sync::broadcast::Receiver<Published>,
+) -> impl Stream<Item = Published> {
     BroadcastStream::new(receiver)
-        // A lagged receiver has missed board changes. End the response so
-        // EventSource reconnects and the client can fetch a fresh snapshot.
-        .take_while(|msg| msg.is_ok())
-        .map(|msg| match msg {
-            Ok(event) => Ok(Event::default().json_data(&event).unwrap_or_default()),
-            Err(_) => unreachable!("broadcast errors end the event stream"),
-        })
+        .take_while(Result::is_ok)
+        .filter_map(Result::ok)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::event_stream;
+    use super::published;
+    use crate::bus::Bus;
     use breadboard_core::BoardEvent;
     use futures::StreamExt;
 
     #[tokio::test]
     async fn broadcast_lag_ends_event_stream_for_resync() {
-        let (tx, receiver) = tokio::sync::broadcast::channel(1);
-        tx.send(BoardEvent::CardCreated {
-            id: 1,
-            key: "BREAD-1".into(),
-        })
-        .unwrap();
-        tx.send(BoardEvent::CardCreated {
-            id: 2,
-            key: "BREAD-2".into(),
-        })
-        .unwrap();
+        let bus = Bus::new();
+        let receiver = bus.subscribe();
+        for id in 0..300 {
+            bus.publish(BoardEvent::CardCreated {
+                id,
+                key: format!("BREAD-{id}"),
+            });
+        }
 
-        let mut stream = Box::pin(event_stream(receiver));
+        let mut stream = Box::pin(published(receiver));
         assert!(stream.next().await.is_none());
     }
 }

@@ -18,7 +18,7 @@ use crate::dto::{
     NewProject, ProjectPatch,
 };
 use crate::error::{AppError, AppResult};
-use crate::{access, notify, store, sync, AppState};
+use crate::{access, live, notify, store, sync, AppState};
 
 // --- projects --------------------------------------------------------------
 
@@ -73,7 +73,15 @@ pub async fn update_project(
         other => patch.forgejo_repo = other,
     }
     access::require_owner_project(&app.db, user.0.id, id).await?;
-    Ok(Json(store::update_project(&app.db, id, &patch).await?))
+    let before = store::get_project(&app.db, id).await?;
+    let mut affected = live::project_readers(&app.db, id).await?;
+    let project = store::update_project(&app.db, id, &patch).await?;
+    if project.visibility != before.visibility {
+        affected.extend(live::project_readers(&app.db, id).await?);
+        app.bus
+            .publish_to(BoardEvent::AccessChanged { project_id: id }, affected);
+    }
+    Ok(Json(project))
 }
 
 // --- project remotes + flip tooling (BB-366 §1/§9/§10) ----------------------
@@ -900,7 +908,22 @@ pub async fn move_issue_project(
     let issue = access::require_issue_edit(&app.db, user.0.id, &key).await?;
     let project = store::find_project(&app.db, &body.project).await?;
     access::require_edit_project(&app.db, user.0.id, project.id).await?;
+    let old_key = issue.key.clone();
+    let mut lost = live::project_readers(&app.db, issue.project_id).await?;
     let issue = sync::move_project(&app, &issue.key, &project).await?;
+    // Anyone who could read the old project but not the new one sees the card
+    // leave their board.
+    let kept = live::project_readers(&app.db, issue.project_id).await?;
+    lost.retain(|id| !kept.contains(id));
+    if !lost.is_empty() {
+        app.bus.publish_to(
+            BoardEvent::CardDeleted {
+                id: issue.id,
+                key: old_key,
+            },
+            lost,
+        );
+    }
     app.bus.publish(BoardEvent::CardUpdated {
         id: issue.id,
         key: issue.key.clone(),
@@ -1106,6 +1129,10 @@ pub async fn add_share(
     }
     let role = body.role.as_deref().unwrap_or("viewer");
     store::upsert_project_share(&app.db, id, target.id, role).await?;
+    app.bus.publish_to(
+        BoardEvent::AccessChanged { project_id: id },
+        vec![target.id],
+    );
     Ok((
         StatusCode::CREATED,
         Json(store::ProjectShareView {
@@ -1126,6 +1153,10 @@ pub async fn update_share(
 ) -> AppResult<StatusCode> {
     access::require_owner_project(&app.db, user.0.id, id).await?;
     store::upsert_project_share(&app.db, id, target_id, &body.role).await?;
+    app.bus.publish_to(
+        BoardEvent::AccessChanged { project_id: id },
+        vec![target_id],
+    );
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1136,6 +1167,10 @@ pub async fn remove_share(
 ) -> AppResult<StatusCode> {
     access::require_owner_project(&app.db, user.0.id, id).await?;
     store::remove_project_share(&app.db, id, target_id).await?;
+    app.bus.publish_to(
+        BoardEvent::AccessChanged { project_id: id },
+        vec![target_id],
+    );
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1577,7 +1612,7 @@ fn agent_key(name: &str) -> String {
     name.trim().replace('-', " ").to_lowercase()
 }
 
-async fn require_chat_room_access(
+pub(crate) async fn require_chat_room_access(
     app: &AppState,
     user: &breadboard_core::User,
     room: &breadboard_core::ChatRoom,
@@ -1872,11 +1907,13 @@ pub async fn delete_chat_room(
             "the lobby cannot be deleted",
         ));
     }
+    let event = BoardEvent::ChatRoomDeleted { id };
+    let audience = live::audience(&app, &event).await?;
     let Some(paths) = store::delete_chat_room(&app.db, id).await? else {
         return Err(crate::error::AppError::NotFound);
     };
     crate::uploads::remove_stored(&app.config.uploads_dir(), &paths).await;
-    app.bus.publish(BoardEvent::ChatRoomDeleted { id });
+    app.bus.publish_to(event, audience);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -2510,13 +2547,22 @@ pub async fn kill_agent(
 ) -> AppResult<Json<breadboard_core::dto::AgentRemoval>> {
     user.enforce_agent_name(&name)?;
     require_agent_owner(&app, &user.user, &name).await?;
+    let audience = live::audience(
+        &app,
+        &BoardEvent::AgentRemoved {
+            agent: name.clone(),
+            removed_by: None,
+            claims_released: 0,
+        },
+    )
+    .await?;
     let removal = store::remove_agent(&app.db, user.user.id, &name).await?;
     let event = BoardEvent::AgentRemoved {
         agent: removal.agent_name.clone(),
         removed_by: Some(user.user.id),
         claims_released: removal.claims_released,
     };
-    app.bus.publish(event.clone());
+    app.bus.publish_to(event.clone(), audience);
     notify::emit_bread(&app, &event);
     Ok(Json(removal))
 }

@@ -1198,6 +1198,9 @@ class Store {
         this.approvalTick++;
         void this.loadApprovalCounts();
         break;
+      case "access.changed":
+        await this.#accessChanged();
+        break;
       case "chat.message":
         this.chatRoom = ev.room_id;
         this.chatTick++;
@@ -1233,6 +1236,21 @@ class Store {
           }
         }
         break;
+    }
+  }
+
+  /** A project was shared with us, unshared, or changed visibility: reload
+   *  everything, and close an issue we can no longer open. */
+  async #accessChanged() {
+    await Promise.all([this.loadAll().catch(() => {}), this.loadInbox(), this.loadAgents()]);
+    this.chatTick++;
+    const key = this.selectedKey;
+    if (!key) return;
+    try {
+      await api.getIssue(key);
+    } catch (e) {
+      const gone = e instanceof ApiError && (e.status === 403 || e.status === 404);
+      if (gone && this.selectedKey === key) this.selectedKey = null;
     }
   }
 

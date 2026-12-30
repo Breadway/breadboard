@@ -249,7 +249,7 @@ async fn chat_agents_and_roadmap_are_scoped_to_the_caller() {
     assert_eq!(created["actor"], "tester");
 
     // Operator surfaces stay owner-only.
-    for path in ["/api/approvals", "/api/maintenance/windows", "/events"] {
+    for path in ["/api/approvals", "/api/maintenance/windows"] {
         assert_eq!(
             c.get(format!("{base}{path}"))
                 .header("authorization", &friend)
