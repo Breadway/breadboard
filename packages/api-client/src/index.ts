@@ -1558,6 +1558,12 @@ export class BreadboardClient {
     this.req<Issue>("PUT", `/api/issues/${key}/project`, { project });
   addComment = (key: string, body: string) =>
     this.req<Comment>("POST", `/api/issues/${key}/comments`, { body });
+  /** Text that stays on breadboard. Refused unless you can edit the project. */
+  getPrivateNote = (key: string) =>
+    this.req<{ body: string; updated_at: string }>(
+      "GET",
+      `/api/issues/${encodeURIComponent(key)}/private`,
+    );
   getActivity = (key: string) =>
     this.req<ActivityEntry[]>("GET", `/api/issues/${key}/activity`);
   listIssueCommits = (key: string) =>

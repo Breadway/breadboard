@@ -28,6 +28,7 @@ pub mod launch;
 pub mod live;
 pub mod names;
 pub mod notify;
+pub mod private_notes;
 pub mod reviews;
 pub mod shutdown;
 pub mod store;
