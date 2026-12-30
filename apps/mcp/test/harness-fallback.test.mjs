@@ -14,7 +14,8 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { LoggingMessageNotificationSchema } from "@modelcontextprotocol/sdk/types.js";
 import {
-  MCP_SERVER,
+  MCP_ARGS,
+  MCP_COMMAND,
   cleanEnv,
   devLogin,
   mintToken,
@@ -54,8 +55,8 @@ after(async () => {
 async function withStdio(extraEnv, run) {
   const configDir = mkdtempSync(join(tmpdir(), "bb271-harness-"));
   const transport = new StdioClientTransport({
-    command: process.execPath,
-    args: [MCP_SERVER],
+    command: MCP_COMMAND,
+    args: MCP_ARGS,
     env: cleanEnv({
       BREADBOARD_SERVER: scratch.base,
       BREADBOARD_TOKEN: friendToken,

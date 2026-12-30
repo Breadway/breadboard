@@ -1,5 +1,8 @@
 # breadboard MCP server
 
+A Go port with the same tools and configuration lives in
+[`apps/mcp-go`](../mcp-go/README.md).
+
 Exposes the board to any MCP client. Two transports share one tool set:
 
 - **stdio** (default): one local client, token from env or `cli.toml`.

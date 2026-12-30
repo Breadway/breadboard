@@ -17,7 +17,8 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import {
-  MCP_SERVER,
+  MCP_ARGS,
+  MCP_COMMAND,
   cleanEnv,
   devLogin,
   mintToken,
@@ -31,8 +32,8 @@ import {
 async function startMcpHttp(apiBase, extraEnv = {}) {
   const configDir = mkdtempSync(join(tmpdir(), "bb271-mcp-"));
   const child = spawn(
-    process.execPath,
-    [MCP_SERVER, "--http", "--host", "127.0.0.1", "--port", "0"],
+    MCP_COMMAND,
+    [...MCP_ARGS, "--http", "--host", "127.0.0.1", "--port", "0"],
     {
       env: cleanEnv({
         BREADBOARD_SERVER: apiBase,
@@ -519,8 +520,8 @@ test("chat_wait is bounded in HTTP mode and can be re-issued", async () => {
 test("stdio mode still works with a single configured token", async () => {
   const configDir = mkdtempSync(join(tmpdir(), "bb271-stdio-"));
   const transport = new StdioClientTransport({
-    command: process.execPath,
-    args: [MCP_SERVER],
+    command: MCP_COMMAND,
+    args: MCP_ARGS,
     env: cleanEnv({
       BREADBOARD_SERVER: scratch.base,
       BREADBOARD_TOKEN: ownerToken,

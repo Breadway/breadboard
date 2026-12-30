@@ -14,11 +14,9 @@ import { mkdtempSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { MCP_ARGS, MCP_COMMAND } from "./support.mjs";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-
-const SERVER = fileURLToPath(new URL("../dist/index.js", import.meta.url));
 
 function sendJson(res, status, body) {
   res.writeHead(status, { "content-type": "application/json" });
@@ -114,8 +112,8 @@ test("resume_claims retries transient heartbeat failures and fails fast on 409",
     XDG_CONFIG_HOME: configDir,
   };
   const transport = new StdioClientTransport({
-    command: process.execPath,
-    args: [SERVER],
+    command: MCP_COMMAND,
+    args: MCP_ARGS,
     env,
     stderr: "ignore",
   });

@@ -12,6 +12,10 @@ import { once } from "node:events";
 
 export const REPO_ROOT = fileURLToPath(new URL("../../..", import.meta.url));
 export const MCP_SERVER = fileURLToPath(new URL("../dist/index.js", import.meta.url));
+/** How to start the MCP under test. BREADBOARD_MCP_BIN runs the same suites
+ *  against another implementation, such as the Go binary. */
+export const MCP_COMMAND = process.env.BREADBOARD_MCP_BIN || process.execPath;
+export const MCP_ARGS = process.env.BREADBOARD_MCP_BIN ? [] : [MCP_SERVER];
 export const SERVER_BIN =
   process.env.BREADBOARD_SERVER_BIN ?? join(REPO_ROOT, "target", "debug", "breadboard-server");
 

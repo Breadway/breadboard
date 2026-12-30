@@ -1,5 +1,6 @@
 # Rust build artifacts
 /target/
+/apps/mcp-go/bin/
 **/*.pdb
 
 # Node / frontend

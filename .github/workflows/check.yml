@@ -74,6 +74,12 @@ jobs:
           cargo build -p breadboard-server --locked
           npm test -w breadboard-mcp
 
+      - name: mcp-go tests
+        run: |
+          set -euo pipefail
+          (cd apps/mcp-go && go vet ./... && go test -race ./... && CGO_ENABLED=0 go build -o bin/breadboard-mcp .)
+          BREADBOARD_MCP_BIN="$PWD/apps/mcp-go/bin/breadboard-mcp" npm test -w breadboard-mcp
+
       - name: web static tests
         run: |
           set -euo pipefail

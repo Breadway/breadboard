@@ -11,7 +11,7 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { MCP_ARGS, MCP_COMMAND } from "./support.mjs";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 
@@ -22,8 +22,6 @@ const GIT_ENV = {
   GIT_COMMITTER_NAME: "BB-163 test",
   GIT_COMMITTER_EMAIL: "bb163@example.com",
 };
-
-const SERVER = fileURLToPath(new URL("../dist/index.js", import.meta.url));
 
 function git(cwd, args) {
   return execFileSync("git", args, { cwd, encoding: "utf8", env: GIT_ENV }).trim();
@@ -102,8 +100,8 @@ async function withClient(run) {
     XDG_CONFIG_HOME: configDir,
   };
   const transport = new StdioClientTransport({
-    command: process.execPath,
-    args: [SERVER],
+    command: MCP_COMMAND,
+    args: MCP_ARGS,
     env,
     stderr: "ignore",
   });
