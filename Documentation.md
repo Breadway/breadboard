@@ -386,7 +386,7 @@ neither is valid.
 | Method | Path | Notes |
 | --- | --- | --- |
 | `GET` | `/healthz` | `{ status, version, db, dev_login, github_login, forgejo_login }`; `503` if the DB is unreachable. The two login flags say whether that provider has credentials configured |
-| `GET` | `/events` | Authenticated SSE stream of `BoardEvent` (see below); browser EventSource sends the session cookie, CLI/TUI clients use a bearer token |
+| `GET` | `/events` | Authenticated SSE stream of the `BoardEvent`s the caller may see (see below); browser EventSource sends the session cookie, CLI/TUI clients use a bearer token |
 | `GET` | `/auth/login` | redirect to Forgejo OAuth2 authorize (sets a state cookie). When already signed in, links the Forgejo identity to the current user |
 | `GET` | `/auth/callback` | exchange code, resolve or link the identity, set session, redirect to `/` |
 | `GET` | `/auth/github/login` | redirect to GitHub OAuth2 authorize (sets a state cookie). When already signed in, links GitHub to the current user |
@@ -929,6 +929,23 @@ exactly one digest.
 
 ## SSE events
 
+Every signed-in user can open the stream, and each event is checked against
+their access when it is sent:
+
+- Card, review and sync events need read access to the issue.
+- Chat events need access to the room. `notified` reaches only its user.
+- Agent events reach the agent's owner and the instance owner.
+  `agent.released` also reaches anyone who can read the issue.
+- Cycle events need access to one of the cycle's projects.
+- `approval.updated` stays with the instance owner.
+
+A share that is added, changed or removed applies to streams that are already
+open, and that user receives `access.changed`. A visibility change sends it to
+everyone who gained or lost access. Access is read when an event is sent, not
+when it happened, so someone who has just been given access may also receive an
+event from moments before. A stream ends when its session or
+token is no longer valid.
+
 `GET /events` emits one JSON object per change, tagged by `type`. Each maps to a
 `bread.board.*` event on the bread bus (milestone 7).
 If a client falls behind the broadcast buffer, the server closes that SSE
@@ -958,6 +975,7 @@ after reconnecting to recover missed changes.
 | `notified` | `bread.board.notified` | `user_id` (clients filter by their own id) |
 | `review.updated` | `bread.board.review.updated` | `id`, `issue_id`, `key`, `reviewer`, `state`, `escalated` |
 | `approval.updated` | `bread.board.approval.updated` | `id`, `status` (refetch the inbox, counts and open ask) |
+| `access.changed` | `bread.board.access.changed` | `project_id`; sent to the user whose share was added, changed or removed, or to users who gained or lost access through a visibility change, and never emitted on the bread bus (reload the snapshot) |
 
 ---
 
@@ -1331,8 +1349,8 @@ and cycles with no project are owner-only.
 Agents, chat and usage are scoped per caller. The instance owner sees every
 agent, room and usage row. Another user sees only agents they registered or
 claimed, only DMs they belong to, and only usage for their own agents or
-accessible issues. Shared chat rooms, operator approvals, maintenance windows
-and the live `/events` stream remain owner-only.
+accessible issues. Shared chat rooms, operator approvals and maintenance windows
+remain owner-only. The live `/events` stream follows the same boundaries.
 
 A legacy project migrated as `public` is readable by every signed-in user until
 its owner changes visibility. New projects default to private. On an instance

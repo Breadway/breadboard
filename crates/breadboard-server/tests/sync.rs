@@ -772,7 +772,7 @@ fn status_boundary_mapping() {
 /// Every `SyncDrift` sitting in the broadcast channel, as
 /// `(field, winner, breadboard_value, forgejo_value)`.
 fn drain_drift(
-    rx: &mut tokio::sync::broadcast::Receiver<BoardEvent>,
+    rx: &mut tokio::sync::broadcast::Receiver<breadboard_server::bus::Published>,
 ) -> Vec<(String, String, String, String)> {
     let mut out = Vec::new();
     while let Ok(ev) = rx.try_recv() {
@@ -782,7 +782,7 @@ fn drain_drift(
             breadboard_value,
             forgejo_value,
             ..
-        } = ev
+        } = ev.event
         {
             out.push((field, winner, breadboard_value, forgejo_value));
         }
@@ -1950,7 +1950,7 @@ async fn reconcile_removes_vanished_remote_issue() {
     );
     let mut deleted_key = None;
     while let Ok(event) = rx.try_recv() {
-        if let BoardEvent::CardDeleted { key, .. } = event {
+        if let BoardEvent::CardDeleted { key, .. } = event.event {
             deleted_key = Some(key);
         }
     }

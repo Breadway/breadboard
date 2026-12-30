@@ -1346,6 +1346,7 @@ export type BoardEvent =
   | { type: "chat.message"; room_id: number; id: number }
   | { type: "chat.room.deleted"; id: number }
   | { type: "approval.updated"; id: number; status: string }
+  | { type: "access.changed"; project_id: number }
   | {
       type: "review.updated";
       id: number;

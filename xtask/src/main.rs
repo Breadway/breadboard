@@ -187,6 +187,7 @@ fn all_event_names() -> Vec<&'static str> {
             id: 0,
             status: String::new(),
         },
+        AccessChanged { project_id: 0 },
     ];
     samples.iter().map(|e| e.bread_event_name()).collect()
 }

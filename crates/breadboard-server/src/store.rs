@@ -9971,6 +9971,24 @@ pub async fn owned_agent_names(
     Ok(rows.into_iter().collect())
 }
 
+/// Whether this user's agent holds a claim on the issue right now.
+pub async fn user_claims_issue(
+    db: &SqlitePool,
+    user_id: i64,
+    issue_id: i64,
+    agent: &str,
+) -> AppResult<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM agent_claims
+          WHERE issue_id = ?1 AND claimed_by = ?2 AND lower(agent_name) = lower(?3))",
+    )
+    .bind(issue_id)
+    .bind(user_id)
+    .bind(agent.trim())
+    .fetch_one(db)
+    .await?)
+}
+
 pub async fn user_has_agent(db: &SqlitePool, user_id: i64, name: &str) -> AppResult<bool> {
     let name = name.trim().to_lowercase();
     let n: i64 = sqlx::query_scalar(
