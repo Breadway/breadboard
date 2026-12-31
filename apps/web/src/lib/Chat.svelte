@@ -114,14 +114,16 @@
 
     return list
       .map((item) => {
-        const tier = mentionMatchTier(item.slug, current.query);
+        // Usernames keep their capitals; the query and lookup keys are lowercase.
+        const slug = item.slug.toLowerCase();
+        const tier = mentionMatchTier(slug, current.query);
         if (tier === null) return null;
-        let score = recency(latestAuthorAt.get(item.slug), 100) + recency(latestMentionAt.get(item.slug), 60);
-        const roster = rosterBySlug.get(item.slug);
+        let score = recency(latestAuthorAt.get(slug), 100) + recency(latestMentionAt.get(slug), 60);
+        const roster = rosterBySlug.get(slug);
         if (roster) {
           if (roster.live) score += 15;
           if (roster.exclusive_count > 0) score += 10 + Math.min(roster.exclusive_count, 10);
-          if (orchestrators.has(item.slug)) score += 20;
+          if (orchestrators.has(slug)) score += 20;
           if (roster.paused) score -= 15;
           if (roster.hidden) score -= 10;
           if (roster.abandoned) score -= 10;

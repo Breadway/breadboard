@@ -52,7 +52,7 @@ try {
   const project = await owner.call("POST", "/api/projects", { key: "BOS", name: "Bread OS" });
 
   for (const [login, viewport] of [
-    ["sam", { width: 1280, height: 900 }],
+    ["SamRivers", { width: 1280, height: 900 }],
     ["kim", { width: 390, height: 844 }],
   ]) {
     const friend = await person(login, viewport);
@@ -85,6 +85,16 @@ try {
     assert.equal(await list.getByText("@stranger").count(), 0, "outsiders are not suggested");
     if (shots) await theirs.screenshot({ path: `${shots}/channel-${login}.png` });
     await box.fill("");
+
+    // Usernames can have capitals, and typing in lowercase must still find them (BB-431).
+    const ownerBox = mine.locator(".composer textarea");
+    for (const typed of [login.slice(0, 3).toLowerCase(), login.slice(0, 3).toUpperCase()]) {
+      await ownerBox.fill("");
+      await ownerBox.pressSequentially(`@${typed}`);
+      await mine.locator(".mentions").getByText(`@${login}`, { exact: true }).click();
+      assert.equal(await ownerBox.inputValue(), `@${login} `, "the username keeps its own capitals");
+    }
+    await ownerBox.fill("");
 
     await owner.call("DELETE", `/api/projects/${project.id}/shares/${friend.me.id}`);
     await theirs.locator(".messages").getByText(`Welcome ${login}`).waitFor({ state: "detached", timeout: LIVE });
