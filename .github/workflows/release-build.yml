@@ -75,7 +75,7 @@ jobs:
           (cd apps/desktop && cargo tauri build --ci --bundles deb --config "{\"version\":\"${VERSION}\"}" -- --locked)
 
       - name: install cargo-about
-        run: cargo install cargo-about --locked --version 0.9.3
+        run: cargo install cargo-about --locked --version 0.9.3 --features cli
 
       - name: generate third-party notices
         run: |
