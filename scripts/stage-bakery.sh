@@ -31,4 +31,5 @@ for kind in cli desktop; do
     sha256sum "$pkg_dir/$binary-x86_64" | awk '{print $1}' > "$pkg_dir/$binary-x86_64.sha256"
     cp "$ROOT/packaging/bakery/$kind.toml" "$pkg_dir/bakery.toml"
     cp "$ROOT/LICENSE" "$pkg_dir/"
+    cp "$ROOT/THIRD_PARTY_NOTICES.txt" "$pkg_dir/"
 done

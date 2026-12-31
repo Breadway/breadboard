@@ -80,3 +80,8 @@ CLI is distributed through bakery. See `Documentation.md` for the API and event
 contract.
 
 Part of the [bread ecosystem](https://git.breadway.dev/Breadway). MIT licensed.
+
+## License
+
+The source code in this repository is licensed under the MIT License; see
+[LICENSE](LICENSE).

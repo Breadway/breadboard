@@ -62,6 +62,17 @@ jobs:
           cargo build --release --locked -p breadboard-cli --target-dir target
           (cd apps/desktop && cargo tauri build --ci --bundles deb --config "{\"version\":\"${VERSION}\"}" -- --locked)
 
+      - name: install cargo-about
+        run: cargo install cargo-about --locked --version 0.9.3
+
+      - name: generate third-party notices
+        run: |
+          set -euo pipefail
+          cargo about generate --locked --config about.toml --output-file THIRD_PARTY_NOTICES.txt about.hbs
+          python3 scripts/generate-npm-notices.py /tmp/npm-notices.txt .
+          printf '\n' >> THIRD_PARTY_NOTICES.txt
+          cat /tmp/npm-notices.txt >> THIRD_PARTY_NOTICES.txt
+
       - name: stage bakery artifacts
         run: |
           set -euo pipefail
