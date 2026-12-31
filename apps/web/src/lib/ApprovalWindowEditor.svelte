@@ -539,6 +539,8 @@
   .we-step button {
     width: 27px;
     height: 27px;
+    padding: 0;
+    justify-content: center;
     border-radius: 6px;
     border: 1px solid var(--line);
     background: var(--surface);

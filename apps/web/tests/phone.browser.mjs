@@ -36,8 +36,8 @@ async function person(login) {
   return { login, context, call };
 }
 
-async function check(page, where) {
-  const found = await page.evaluate(() => {
+async function check(page, where, touch = true) {
+  const found = await page.evaluate((touch) => {
     // Content inside a sideways scroller, such as board columns, may overflow.
     const scrolls = (el) => {
       for (let p = el.parentElement; p; p = p.parentElement) {
@@ -47,20 +47,32 @@ async function check(page, where) {
     };
     const off = [];
     const small = [];
+    const lopsided = [];
     for (const el of document.querySelectorAll("button, select, input, textarea")) {
       const r = el.getBoundingClientRect();
       if (!r.width || !r.height || el.type === "checkbox" || el.type === "radio" || el.type === "file") continue;
       const name = (el.ariaLabel || el.innerText || el.placeholder || el.className).trim().slice(0, 40);
       if ((r.right > innerWidth + 1 || r.left < -1) && !scrolls(el)) off.push(name);
+      // A lone symbol such as + sits in the middle of its button (BB-434).
+      if (/^[+×−–-]$/.test(el.textContent.trim())) {
+        const range = document.createRange();
+        range.selectNodeContents(el);
+        const g = range.getBoundingClientRect();
+        const dx = g.x + g.width / 2 - (r.x + r.width / 2);
+        const dy = g.y + g.height / 2 - (r.y + r.height / 2);
+        if (Math.abs(dx) > 1 || Math.abs(dy) > 1.5) lopsided.push(`${name} ${dx.toFixed(1)},${dy.toFixed(1)}`);
+      }
+      if (!touch) continue;
       // Message actions stay inline and extend their tap area with ::after.
       if (el.matches(".msgdel")) continue;
       if (r.height < 39.5 || r.width < 30) small.push(`${name} ${Math.round(r.width)}x${Math.round(r.height)}`);
     }
-    return { sideways: document.documentElement.scrollWidth - innerWidth, off, small };
-  });
+    return { sideways: document.documentElement.scrollWidth - innerWidth, off, small, lopsided };
+  }, touch);
   assert.ok(found.sideways <= 0, `${where}: the page scrolls sideways by ${found.sideways}px`);
   assert.deepEqual(found.off, [], `${where}: off screen`);
   assert.deepEqual(found.small, [], `${where}: too small to tap`);
+  assert.deepEqual(found.lopsided, [], `${where}: symbol off center`);
 }
 
 try {
@@ -197,6 +209,17 @@ try {
   await mine.waitFor();
   assert.equal(await mine.evaluate((el) => getComputedStyle(el).opacity), "1", "delete is visible on a touch tablet");
   await tablet.close();
+
+  const desktop = await browser.newContext({ viewport: { width: 1440, height: 900 }, reducedMotion: "reduce" });
+  await desktop.request.post(`${base}/auth/dev-login`, { data: { login: "owner" } });
+  const wide = await desktop.newPage();
+  await wide.goto(`${base}/chat`);
+  await wide.locator(".room", { hasText: "bos" }).click();
+  await wide.locator(".composer .attach").waitFor();
+  await wide.waitForTimeout(300);
+  if (shots) await wide.screenshot({ path: `${shots}/desktop-chat.png` });
+  await check(wide, "chat on a desktop", false);
+  await desktop.close();
   console.log("phone: every page passed for the owner and a member at 390px and 320px");
 } finally {
   await browser.close();

@@ -1211,6 +1211,7 @@
   .attach {
     width: 30px;
     padding: 0;
+    justify-content: center;
     font-size: 16px;
     flex: none;
   }
@@ -1562,7 +1563,7 @@
   /* Mockup look. */
   .sect { background: transparent; }
   .sect .sh { font: 600 11.5px var(--font); text-transform: none; letter-spacing: 0; color: var(--faint); }
-  .mini { background: #ffffff09; border: 1px solid var(--line); border-radius: 7px; padding: 2px 9px; }
+  .mini { background: #ffffff09; border: 1px solid var(--line); border-radius: 7px; padding: 0; justify-content: center; }
   .room { border: 1px solid transparent; border-radius: 10px; padding: 9px 11px; }
   .room.on { background: var(--soft); border-color: #f0a15455; box-shadow: none; color: var(--accent); }
   .compact, .push { font: 500 12px var(--font); padding: 2px 9px; border-radius: 7px; }
