@@ -95,6 +95,12 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/issues/{key}/handoffs", get(api::get_issue_handoffs))
         .route(
+            "/issues/{key}/private",
+            get(crate::private_notes::get)
+                .put(crate::private_notes::put)
+                .delete(crate::private_notes::delete),
+        )
+        .route(
             "/sessions/{session_id}/issues",
             get(api::get_session_issues),
         )

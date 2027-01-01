@@ -40,6 +40,7 @@
 
   let comments = $state<Comment[]>([]);
   let activity = $state<ActivityEntry[]>([]);
+  let privateNote = $state<string | null>(null);
   let loadedKey = $state<string | null>(null);
   let loading = $state(false);
 
@@ -98,11 +99,12 @@
   async function load(key: string) {
     loading = true;
     try {
-      const [d, a, disp, rv] = await Promise.all([
+      const [d, a, disp, rv, note] = await Promise.all([
         api.getIssue(key),
         api.getActivity(key).catch(() => [] as ActivityEntry[]),
         api.getIssueDispatch(key).catch(() => ({ dispatch: null })),
         api.listIssueReviews(key).catch(() => [] as ReviewRequest[]),
+        api.getPrivateNote(key).catch(() => null),
       ]);
       // A slower response for an issue you've already left must not land
       // in this panel.
@@ -112,6 +114,7 @@
       activity = a;
       dispatchRecord = disp.dispatch;
       reviewRequests = rv;
+      privateNote = note?.body ?? null;
       loadedKey = key;
     } catch {
       if (store.selectedKey === key) store.flash(`Couldn't load ${key}`);
@@ -128,6 +131,7 @@
     dispatching = false;
     dispatchError = null;
     labelDraft = "";
+    if (loadedKey !== key) privateNote = null;
     if (!key) {
       comments = [];
       activity = [];
@@ -671,6 +675,15 @@
           {/if}
         </section>
 
+        {#if privateNote}
+          <section class="sec" aria-label="Private notes">
+            <h3>Private notes</h3>
+            <p class="dim small">Only on breadboard, for people who can edit this project. Never copied to {providerName(issue.provider)}.</p>
+            <!-- Written by strangers: shown as it is, never as Markdown. -->
+            <pre class="private">{privateNote}</pre>
+          </section>
+        {/if}
+
         <section class="sec">
           <h3>Relations<span class="grow"></span><button class="tiny ghost" onclick={() => (addingLink = !addingLink)}>{addingLink ? "Cancel" : "+ Add"}</button></h3>
           {#each issue.links as l (l.kind + l.target_id)}
@@ -965,6 +978,7 @@
   .ev { font-size: 12.5px; color: var(--dim); overflow-wrap: anywhere; }
   .tl-more pre { max-height: 180px; overflow: auto; white-space: pre-wrap; }
   .desc { width: 100%; resize: vertical; }
+  .private { margin: 0; max-height: 360px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
   .confirm { padding: 12px 18px; border-top: 1px solid var(--line); }
   .sec { display: flex; flex-direction: column; gap: 10px; }
 </style>
