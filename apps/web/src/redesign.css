@@ -105,6 +105,7 @@
    and isolate the scrolling list from the board's paint work. */
 #app .scrim.facets-scrim { backdrop-filter: none; background: #080604d9; }
 #app .dialog.facets .choices { overscroll-behavior: contain; contain: layout paint style; }
+#app .boardwrap.behind-filter { visibility: hidden; }
 /* BB-416: comfortable targets on touch screens. A mouse keeps the compact
    sizes. 16px fields stop iOS zooming the page when one is focused. */
 @media(pointer:coarse){

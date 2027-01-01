@@ -112,7 +112,7 @@
   });
 </script>
 
-<div class="boardwrap">
+<div class="boardwrap" class:behind-filter={store.filtersOpen}>
   {#if stripCycle}<CycleStrip cycle={stripCycle} />{/if}
   <div class="jump" aria-label="Jump to stage">
     {#each STATUSES as s (s)}<button class="tiny" onclick={() => jump(s)}>{statusName(s)}</button>{/each}
