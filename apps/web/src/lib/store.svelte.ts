@@ -176,6 +176,14 @@ interface MatchCtx {
   issueById: Map<number, Issue>;
 }
 
+/** Derived facts available while counting one relaxed facet. */
+export interface PoolInfo {
+  projectKey: string;
+  claim: AgentClaim | undefined;
+  hasPr: boolean;
+  blocked: boolean;
+}
+
 const NO_ISSUES: Issue[] = [];
 
 class Store {
@@ -350,10 +358,41 @@ class Store {
     return this.issues.filter((i) => this.#matches(i, ctx));
   }
 
-  #prepareFilters(ignoreCycles: boolean, f: Filters = this.filters): MatchCtx {
+  /** One pass over the relaxed pool with the match context's derived state,
+   *  so a facet can count all of its values without re-walking issues and
+   *  rebuilding the context per option. */
+  poolEach(
+    relax: (f: Filters) => void,
+    visit: (issue: Issue, info: PoolInfo) => void,
+    opts: { keepArchived?: boolean; forceClaims?: boolean } = {},
+  ): void {
+    const f = $state.snapshot(this.filters) as Filters;
+    relax(f);
+    const ctx = this.#prepareFilters(false, f, opts.forceClaims);
+    if (opts.keepArchived) ctx.archivedProjectIds = new Set();
+    const claims =
+      ctx.claims ??
+      new Map(
+        this.agents
+          .filter((a) => a.mode === "exclusive")
+          .map((a) => [a.issue_id, a] as const),
+      );
+    for (const i of this.issues) {
+      if (!this.#matches(i, ctx)) continue;
+      visit(i, {
+        projectKey: ctx.projectKeyById.get(i.project_id) ?? "",
+        claim: claims.get(i.id),
+        hasPr: ctx.prIssueIds.has(i.id),
+        blocked: ctx.blockedIds.has(i.id),
+      });
+    }
+  }
+
+  #prepareFilters(ignoreCycles: boolean, f: Filters = this.filters, forceClaims = false): MatchCtx {
     // Only track claims when a claim facet can actually exclude an issue, so
     // heartbeat updates do not invalidate issue filtering.
     const wantsClaims =
+      forceClaims ||
       f.blocked ||
       f.claimed !== "" ||
       f.agents.length > 0 ||
