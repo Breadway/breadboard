@@ -2,6 +2,7 @@
   import { store } from "./store.svelte";
   import Filters from "./Filters.svelte";
   import Icon from "./ui/Icon.svelte";
+  import ViewIcon from "./ui/ViewIcon.svelte";
   import { filterChips } from "./filterFacets";
 
   const titles: Record<string, string> = { board: "Board", backlog: "Board", roadmap: "Board", reviews: "Reviews", approvals: "Approvals", agents: "Agents", chat: "Chat", inbox: "Inbox", settings: "Settings" };
@@ -20,6 +21,7 @@
 
   <span class="grow"></span>
   <button class="primary" onclick={() => store.openPalette()}><Icon name="plus" />New issue <kbd>C</kbd></button>
+  <button class="ghost gear" class:on={store.view === "settings"} aria-label="Settings" onclick={() => { store.view = "settings"; store.updateChatUrl(null); }}><ViewIcon v="settings" size={20} /></button>
 </div>
 {#if filterable}
   <div class="filterrow">
@@ -36,3 +38,22 @@
     {#if store.hasFilters}<button class="tiny ghost clear-all" onclick={() => store.clearFilters()}>Clear all</button>{/if}
   </div>
 {/if}
+
+<style>
+  .gear {
+    display: none;
+  }
+  @media (max-width: 860px) {
+    .gear {
+      display: inline-grid;
+      place-items: center;
+      width: 40px;
+      height: 40px;
+      padding: 0;
+      flex: none;
+    }
+    .gear.on {
+      color: var(--accent);
+    }
+  }
+</style>

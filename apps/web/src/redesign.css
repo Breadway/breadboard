@@ -20,7 +20,6 @@
 #app .chat{display:grid!important;grid-template-columns:260px minmax(0,1fr);height:100%;border-top:1px solid var(--line);flex-direction:row;gap:0}
 #app .chat.narrow{grid-template-columns:minmax(0,1fr)}
 #app .chat>.rooms{overflow:auto;border-right:1px solid var(--line);background:#00000018;padding:12px;display:flex;flex-direction:column;gap:4px;min-width:0}
-#app .chat>.rooms.open{display:flex}
 #app .chat>.main{display:flex;flex-direction:column;min-width:0;min-height:0;overflow:hidden}
 #app .chat>.main>header{padding:10px 16px;border-bottom:1px solid var(--line);display:flex;gap:8px;align-items:center;flex-wrap:wrap;background:transparent}
 #app .chat .messages{flex:1;overflow:auto;padding:18px;display:flex;flex-direction:column;gap:12px;background:transparent}
@@ -40,8 +39,8 @@
 
 @media(max-width:860px){
 #app .chat{grid-template-columns:minmax(0,1fr)!important}
-#app .chat>.rooms{display:none}
-#app .chat>.rooms.open{display:flex}
+#app .chat:not(.rooms-open)>.rooms{display:none}
+#app .chat.rooms-open>.main{display:none}
 }
 /* motion layer */
 @keyframes bb-rise{from{opacity:0;transform:translateY(10px) scale(.975)}}
@@ -101,3 +100,35 @@
 }
 #app a.btn, #app a.btn:hover { text-decoration: none; }
 #app [data-approval-detail] .detail-title { font-size: 17px; letter-spacing: -0.02em; }
+/* The filter sheet can hold hundreds of options. Blurring the board behind it
+   forces a backdrop re-blur on every scroll frame, so use a flat dim instead
+   and isolate the scrolling list from the board's paint work. */
+#app .scrim.facets-scrim { backdrop-filter: none; background: #080604d9; }
+#app .dialog.facets .choices { overscroll-behavior: contain; contain: layout paint style; }
+#app .boardwrap.behind-filter { visibility: hidden; }
+/* BB-416: comfortable targets on touch screens. A mouse keeps the compact
+   sizes. 16px fields stop iOS zooming the page when one is focused. */
+@media(pointer:coarse){
+#app button,#app .btn,#app select,#app input:not([type=checkbox]):not([type=radio]):not([type=file]),#app textarea{min-height:40px}
+#app input:not([type=checkbox]):not([type=radio]),#app select,#app textarea{font-size:16px}
+#app .mini,#app .rm,#app .lane .add,#app .card-menu-btn,#app .close,#app .modal-close,#app .range button,#app .rng{min-width:40px}
+#app .mini,#app .lane .add{display:inline-grid;place-items:center;padding:0}
+#app .share-add .row{flex-wrap:wrap}
+#app .share-add input{flex:1 1 100%}
+#app .share-add select{flex:1}
+#app .share-add p{margin-top:10px}
+#app .chips .label{min-height:40px;display:inline-flex;align-items:center;padding-right:0}
+#app .chips .rm{display:inline-grid;place-items:center}
+#app .chat .composer textarea{min-height:40px}
+#app .rprev{font-size:12.5px}
+/* Inline actions keep their line height and grow only the area you can tap. */
+#app .msgdel{position:relative;min-height:0;font-size:12px;opacity:1}
+/* Larger controls leave no room for a scrolling box inside the agent panel, so
+   the panel scrolls as one. */
+#app .modal .ranges,#app .uhead{flex-wrap:wrap}
+#app .modal{overflow-y:auto}
+#app .modal .activity{padding-inline:14px}
+#app .modal>*{flex:none}
+#app .modal .mbody{flex:none;overflow:visible}
+#app .msgdel::after{content:"";position:absolute;inset:-14px -12px}
+}

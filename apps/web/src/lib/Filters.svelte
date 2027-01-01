@@ -52,6 +52,15 @@
     }
   }
 
+  // Freeze the board behind the filter dialog so picking values only updates
+  // the dialog instead of re-rendering every card on the board.
+  $effect(() => {
+    store.filtersOpen = open;
+    return () => {
+      if (open) store.filtersOpen = false;
+    };
+  });
+
   // Claim Escape before App's global handler closes something underneath.
   $effect(() => {
     if (!open) return;
@@ -74,7 +83,7 @@
 
 {#if open}
   <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-  <div class="scrim" onclick={(e) => { if (e.target === e.currentTarget) close(); }}>
+  <div class="scrim facets-scrim" onclick={(e) => { if (e.target === e.currentTarget) close(); }}>
     <div class="dialog facets panel" role="dialog" aria-modal="true" aria-label="Filters" bind:this={dialog}>
       <header class="row">
         <h2>Filter board</h2>

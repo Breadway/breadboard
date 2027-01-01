@@ -21,6 +21,7 @@ import {
   type NewIssue,
   type Priority,
   type Project,
+  type ProjectShare,
   type RepoView,
   type Status,
   type User,
@@ -175,12 +176,24 @@ interface MatchCtx {
   issueById: Map<number, Issue>;
 }
 
+/** Derived facts available while counting one relaxed facet. */
+export interface PoolInfo {
+  projectKey: string;
+  claim: AgentClaim | undefined;
+  hasPr: boolean;
+  blocked: boolean;
+}
+
 const NO_ISSUES: Issue[] = [];
 
 class Store {
   me = $state<User | null>(null);
   /** True for the instance owner; hides operator-only navigation. */
   isOwner = $state(false);
+  /** Logins of people on projects we share, by user id. */
+  people = $state<Record<number, string>>({});
+  #peopleGen = 0;
+  #peopleCache = new Map<number, { count: number; list: ProjectShare[] }>();
   auth = $state<AuthState>("loading");
   authError = $state<string | null>(null);
   /** True when the server allows POST /auth/dev-login (local demos). */
@@ -188,7 +201,9 @@ class Store {
   /** Sign-in providers the server has credentials for. */
   githubLoginAllowed = $state(false);
   forgejoLoginAllowed = $state(false);
-  issues = $state<Issue[]>([]);
+  // Raw: thousands of issues do not need deep proxies, and reading their fields
+  // through Svelte's proxy made every filter pass and facet count expensive.
+  issues = $state.raw<Issue[]>([]);
   projects = $state<Project[]>([]);
   cycles = $state<Cycle[]>([]);
   epics = $state<EpicView[]>([]);
@@ -248,6 +263,7 @@ class Store {
    *  room and scroll to this message (when present). */
   chatFocus = $state<{ room: number; message: number | null } | null>(null);
   paletteOpen = $state(false);
+  filtersOpen = $state(false);
   paletteStatus = $state<Status | null>(null);
   /** Every facet is multi-select; facets combine with AND, values within a
    *  facet with OR. */
@@ -282,6 +298,12 @@ class Store {
   #chatRoomsApplied = 0;
   #everLive = false;
   #issuesGen = 0;
+  #issueIndex: {
+    issues: Issue[];
+    ids: Map<number, Issue>;
+    prIssueIds: Set<number>;
+    linkBlockedIds: Set<number>;
+  } | null = null;
   incompleteOffset = $state<number | null>(null);
   #deleting = new Set<string>();
   #retry: ReturnType<typeof setTimeout> | undefined;
@@ -345,10 +367,41 @@ class Store {
     return this.issues.filter((i) => this.#matches(i, ctx));
   }
 
-  #prepareFilters(ignoreCycles: boolean, f: Filters = this.filters): MatchCtx {
+  /** One pass over the relaxed pool with the match context's derived state,
+   *  so a facet can count all of its values without re-walking issues and
+   *  rebuilding the context per option. */
+  poolEach(
+    relax: (f: Filters) => void,
+    visit: (issue: Issue, info: PoolInfo) => void,
+    opts: { keepArchived?: boolean; forceClaims?: boolean } = {},
+  ): void {
+    const f = $state.snapshot(this.filters) as Filters;
+    relax(f);
+    const ctx = this.#prepareFilters(false, f, opts.forceClaims);
+    if (opts.keepArchived) ctx.archivedProjectIds = new Set();
+    const claims =
+      ctx.claims ??
+      new Map(
+        this.agents
+          .filter((a) => a.mode === "exclusive")
+          .map((a) => [a.issue_id, a] as const),
+      );
+    for (const i of this.issues) {
+      if (!this.#matches(i, ctx)) continue;
+      visit(i, {
+        projectKey: ctx.projectKeyById.get(i.project_id) ?? "",
+        claim: claims.get(i.id),
+        hasPr: ctx.prIssueIds.has(i.id),
+        blocked: ctx.blockedIds.has(i.id),
+      });
+    }
+  }
+
+  #prepareFilters(ignoreCycles: boolean, f: Filters = this.filters, forceClaims = false): MatchCtx {
     // Only track claims when a claim facet can actually exclude an issue, so
     // heartbeat updates do not invalidate issue filtering.
     const wantsClaims =
+      forceClaims ||
       f.blocked ||
       f.claimed !== "" ||
       f.agents.length > 0 ||
@@ -361,16 +414,24 @@ class Store {
             .map((a) => [a.issue_id, a] as const),
         )
       : null;
-    const ids = new Map(this.issues.map((i) => [i.id, i] as const));
-    const prIssueIds = new Set<number>();
-    const blockedIds = new Set<number>();
-    for (const i of this.issues) {
-      for (const l of i.links) {
-        const t = ids.get(l.target_id);
-        if (t?.type === "pr") prIssueIds.add(i.id);
-        if (l.kind === "blocked-by" && t && t.status !== "done") blockedIds.add(i.id);
+    let index = this.#issueIndex;
+    if (!index || index.issues !== this.issues) {
+      const ids = new Map(this.issues.map((i) => [i.id, i] as const));
+      const prIssueIds = new Set<number>();
+      const linkBlockedIds = new Set<number>();
+      for (const i of this.issues) {
+        for (const l of i.links) {
+          const t = ids.get(l.target_id);
+          if (t?.type === "pr") prIssueIds.add(i.id);
+          if (l.kind === "blocked-by" && t && t.status !== "done") linkBlockedIds.add(i.id);
+        }
       }
+      index = { issues: this.issues, ids, prIssueIds, linkBlockedIds };
+      this.#issueIndex = index;
     }
+    const ids = index.ids;
+    const prIssueIds = index.prIssueIds;
+    const blockedIds = new Set(index.linkBlockedIds);
     for (const c of this.agents) if (c.state === "blocked") blockedIds.add(c.issue_id);
     return {
       blocked: f.blocked,
@@ -1060,6 +1121,7 @@ class Store {
     this.projects = projects;
     this.cycles = cycles;
     this.epics = epics;
+    void this.#loadPeople(projects);
     if (issues.length === ISSUE_PAGE) void this.#fillIssues(gen, issues.length);
   }
 
@@ -1099,6 +1161,39 @@ class Store {
     }
   }
 
+  /** Names for the people on shared projects, so cards and issues do not have
+   *  to call them "User #5". Each project is asked once, and again only when its
+   *  member count or our access changes. A failure keeps the number and is
+   *  retried on the next load. */
+  async #loadPeople(projects: Project[]) {
+    const gen = ++this.#peopleGen;
+    const cache = this.#peopleCache;
+    const shared = projects.filter((p) => p.member_count > 0 || p.owner_id !== this.me?.id);
+    await Promise.all(
+      shared
+        .filter((p) => cache.get(p.id)?.count !== p.member_count)
+        .map(async (p) => {
+          try {
+            cache.set(p.id, { count: p.member_count, list: await api.listShares(p.id) });
+          } catch {
+            /* keep what we had */
+          }
+        }),
+    );
+    if (gen !== this.#peopleGen) return;
+    const next: Record<number, string> = {};
+    for (const p of shared) {
+      for (const person of cache.get(p.id)?.list ?? []) next[person.user_id] = person.login;
+    }
+    this.people = next;
+  }
+
+  /** How to show a user: their login when we know it. */
+  personName(id: number): string {
+    if (id === this.me?.id) return this.me.login;
+    return this.people[id] ?? `User #${id}`;
+  }
+
   async loadSettings() {
     const [projects, repos, cycles] = await Promise.all([
       api.listProjects(),
@@ -1108,6 +1203,7 @@ class Store {
     this.projects = projects;
     this.repos = repos;
     this.cycles = cycles;
+    void this.#loadPeople(projects);
   }
 
   #connect() {
@@ -1242,6 +1338,7 @@ class Store {
   /** A project was shared with us, unshared, or changed visibility: reload
    *  everything, and close an issue we can no longer open. */
   async #accessChanged() {
+    this.#peopleCache = new Map();
     await Promise.all([this.loadAll().catch(() => {}), this.loadInbox(), this.loadAgents()]);
     this.chatTick++;
     const key = this.selectedKey;
@@ -1257,7 +1354,11 @@ class Store {
   #upsert(issue: Issue) {
     const idx = this.issues.findIndex((i) => i.id === issue.id);
     if (idx === -1) this.issues = [...this.issues, issue];
-    else this.issues[idx] = issue;
+    else {
+      const next = this.issues.slice();
+      next[idx] = issue;
+      this.issues = next;
+    }
   }
 
   /** Coalesce a burst of chat events into one push check. */
@@ -1291,7 +1392,10 @@ class Store {
     const issue = this.issues.find((i) => i.key === key);
     if (!issue || issue.status === status) return;
     const prev = issue.status;
-    issue.status = status; // optimistic
+    const setStatus = (next: Status) => {
+      this.issues = this.issues.map((i) => (i.key === key ? { ...i, status: next } : i));
+    };
+    setStatus(status); // optimistic
     try {
       const updated = await api.patchIssue(key, { status });
       this.#upsert(updated);
@@ -1299,7 +1403,7 @@ class Store {
         this.info(`Moved ${key} to ${statusName(status)}`, () => void this.move(key, prev, { undoable: false }));
       }
     } catch (e) {
-      issue.status = prev; // revert
+      setStatus(prev); // revert
       this.flash(`Couldn't move ${key}: ${errMsg(e)}`);
     }
   }

@@ -34,7 +34,7 @@ assert.ok(
   "ranking uses recent authorship and mentions from this room's history",
 );
 assert.ok(
-  chat.includes("orchestrators.has(item.slug)"),
+  chat.includes("orchestrators.has(slug)"),
   "ranking boosts agents that act as an orchestrator",
 );
 assert.ok(

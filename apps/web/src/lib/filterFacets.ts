@@ -83,7 +83,7 @@ export function facetOptions(key: FacetKey): FacetOption[] {
       const ids = [...new Set(store.issues.map((i) => i.assignee_id).filter((v): v is number => v != null))];
       if (store.me && !ids.includes(store.me.id)) ids.push(store.me.id);
       return [
-        ...ids.map((id) => listed("assignees", "assignee", id, id === store.me?.id ? "Assigned to me" : `User #${id}`)),
+        ...ids.map((id) => listed("assignees", "assignee", id, id === store.me?.id ? "Assigned to me" : store.personName(id))),
         single("none", "Unassigned", f.unassigned, (on) => (store.filters.unassigned = on)),
       ];
     }
@@ -118,24 +118,65 @@ const RELAX: Record<FacetKey, [(keyof Filters)[], string?]> = {
   type: [["types"], "type"],
 };
 
-/** How many issues each value of a facet would show, ignoring that facet. */
-export function facetCounts(key: FacetKey): Map<string | number, number> {
+function relaxFacet(key: FacetKey, f: Filters) {
   const [fields, hidden] = RELAX[key];
   const blank = emptyFilters();
+  for (const field of fields) (f as unknown as Record<string, unknown>)[field] = blank[field];
+  if (hidden) f.excluded = f.excluded.filter((k) => !k.startsWith(`${hidden}:`));
+}
+
+/** How many issues each value of a facet would show, ignoring that facet. */
+export function facetCounts(key: FacetKey): Map<string | number, number> {
   const out = new Map<string | number, number>();
-  for (const o of facetOptions(key)) {
-    const pool = store.pool((f) => {
-      for (const field of fields) (f as unknown as Record<string, unknown>)[field] = blank[field];
-      if (hidden) f.excluded = f.excluded.filter((k) => !k.startsWith(`${hidden}:`));
-      const list = (field: keyof Filters) => ((f as unknown as Record<string, unknown[]>)[field] = [o.value]);
-      if (key === "pr") f.has_pr = true;
-      else if (key === "blocked") f.blocked = true;
-      else if (key === "claimed") f.claimed = o.value as Filters["claimed"];
-      else if (key === "assignee" && o.value === "none") f.unassigned = true;
-      else list(fields[0]);
-    });
-    out.set(o.value, pool.length);
+  for (const o of facetOptions(key)) out.set(o.value, 0);
+  const bump = (value: string | number, by = 1) => {
+    const prev = out.get(value);
+    if (prev !== undefined) out.set(value, prev + by);
+  };
+  const opts = {
+    keepArchived: key === "project",
+    forceClaims: key === "blocked" || key === "claimed" || key === "agent" || key === "state",
+  };
+
+  // Type is the one facet whose candidate changes a default rule: choosing
+  // "pr" disables the closed-PR collapse, so count both candidates directly.
+  if (key === "type") {
+    for (const type of ["issue", "pr"] as const) {
+      if (!out.has(type)) continue;
+      let n = 0;
+      store.poolEach(
+        (f) => {
+          relaxFacet("type", f);
+          f.types = [type];
+        },
+        () => n++,
+        opts,
+      );
+      out.set(type, n);
+    }
+    return out;
   }
+
+  store.poolEach(
+    (f) => relaxFacet(key, f),
+    (issue, info) => {
+      switch (key) {
+        case "project": bump(info.projectKey); break;
+        case "status": bump(issue.status); break;
+        case "priority": bump(issue.priority); break;
+        case "pr": if (info.hasPr) bump("yes"); break;
+        case "blocked": if (info.blocked) bump("yes"); break;
+        case "claimed": bump(info.claim ? "claimed" : "unclaimed"); break;
+        case "assignee": bump(issue.assignee_id ?? "none"); break;
+        case "label": for (const label of issue.labels) bump(label); break;
+        case "agent": if (info.claim) bump(info.claim.agent_name); break;
+        case "state": if (info.claim) bump(info.claim.state); break;
+        case "cycle": if (issue.cycle_id != null) bump(issue.cycle_id); break;
+        case "epic": if (issue.epic_id != null) bump(issue.epic_id); break;
+      }
+    },
+    opts,
+  );
   return out;
 }
 

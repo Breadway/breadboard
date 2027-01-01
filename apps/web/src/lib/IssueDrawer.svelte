@@ -585,7 +585,7 @@
           </Menu>
           <Menu items={assigneeItems} triggerClass="prop-chip">
             {#snippet trigger()}
-              {#if issue.assignee_id == null}<Icon name="plus" size={11} />Assignee{:else}<Avatar userId={issue.assignee_id} size={17} />{issue.assignee_id === store.me?.id ? store.me?.login : `User #${issue.assignee_id}`}{/if}
+              {#if issue.assignee_id == null}<Icon name="plus" size={11} />Assignee{:else}<Avatar userId={issue.assignee_id} size={17} />{store.personName(issue.assignee_id)}{/if}
             {/snippet}
           </Menu>
           <Menu items={projectItems} triggerClass="prop-chip" filter>

@@ -44,6 +44,9 @@ pub enum AppError {
     UnsupportedMediaType(String),
     #[error("expired")]
     Expired,
+    /// Something that existed can no longer be used, with a reason to show.
+    #[error("{0}")]
+    Gone(String),
     #[error("upstream: {0}")]
     Upstream(String),
     #[error(transparent)]
@@ -123,6 +126,7 @@ impl IntoResponse for AppError {
             AppError::TooLarge(m) => (StatusCode::PAYLOAD_TOO_LARGE, m.clone()),
             AppError::UnsupportedMediaType(m) => (StatusCode::UNSUPPORTED_MEDIA_TYPE, m.clone()),
             AppError::Expired => (StatusCode::GONE, "expired".to_string()),
+            AppError::Gone(m) => (StatusCode::GONE, m.clone()),
             AppError::Upstream(m) => (StatusCode::BAD_GATEWAY, m.clone()),
             AppError::Db(sqlx::Error::RowNotFound) => {
                 (StatusCode::NOT_FOUND, "not found".to_string())

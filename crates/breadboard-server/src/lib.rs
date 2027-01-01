@@ -24,6 +24,7 @@ pub mod git;
 pub mod github;
 pub mod http;
 pub mod import;
+pub mod invites;
 pub mod launch;
 pub mod live;
 pub mod names;

@@ -8,7 +8,7 @@ packages published by CI use separate manifests under `packaging/bakery/`:
 | `breadboard-cli` | `breadboard` | CLI and terminal UI, no service or config overwrite |
 | `breadboard-desktop` | `breadboard-desktop` | Desktop entry and runtime dependencies |
 
-Both include LICENSE. The desktop uses a generic system development icon, so
+Both include LICENSE and THIRD_PARTY_NOTICES.txt. The desktop uses a generic system development icon, so
 its desktop entry remains usable without adding an unsigned icon download.
 The server container remains the deployment described in DEPLOY.md.
 

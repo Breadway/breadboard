@@ -102,6 +102,58 @@ fn remote_comment(id: i64, body: &str) -> RemoteComment {
 struct FakeGithub {
     comments: Arc<Mutex<Vec<Value>>>,
     issues: Arc<Mutex<Vec<Value>>>,
+    /// Status for a direct lookup of one issue. Missing numbers are 404. Kept
+    /// apart from `issues` so a test can make the list lag behind.
+    lookups: Arc<Mutex<std::collections::HashMap<i64, u16>>>,
+    /// Issues transferred to `other/garden`: old number to new number.
+    moved: Arc<Mutex<std::collections::HashMap<i64, i64>>>,
+    /// The repository's name now, when it was renamed.
+    renamed: Arc<Mutex<Option<String>>>,
+    issues_off: Arc<Mutex<bool>>,
+}
+
+impl FakeGithub {
+    fn current_name(&self, owner: &str, repo: &str) -> String {
+        let renamed = self.renamed.lock().unwrap().clone();
+        renamed.unwrap_or_else(|| format!("{owner}/{repo}"))
+    }
+}
+
+async fn get_repo(
+    State(fake): State<FakeGithub>,
+    axum::extract::Path((o, r)): axum::extract::Path<(String, String)>,
+) -> axum::Json<Value> {
+    axum::Json(json!({
+        "full_name": fake.current_name(&o, &r),
+        "has_issues": !*fake.issues_off.lock().unwrap(),
+    }))
+}
+
+async fn get_issue(
+    State(fake): State<FakeGithub>,
+    axum::extract::Path((o, r, n)): axum::extract::Path<(String, String, i64)>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    if *fake.issues_off.lock().unwrap() {
+        let body = json!({ "message": "Issues are disabled for this repo" });
+        return (StatusCode::GONE, axum::Json(body)).into_response();
+    }
+    if o == "other" {
+        let body = json!({ "number": n, "repository_url": "https://api.github.com/repos/other/garden" });
+        return axum::Json(body).into_response();
+    }
+    if let Some(to) = fake.moved.lock().unwrap().get(&n) {
+        let to = format!("/repos/other/garden/issues/{to}");
+        return (StatusCode::MOVED_PERMANENTLY, [("location", to)]).into_response();
+    }
+    let status = fake.lookups.lock().unwrap().get(&n).copied().unwrap_or(404);
+    let name = fake.current_name(&o, &r);
+    let body = json!({
+        "number": n,
+        "message": "This issue was deleted",
+        "repository_url": format!("https://api.github.com/repos/{name}"),
+    });
+    (StatusCode::from_u16(status).unwrap(), axum::Json(body)).into_response()
 }
 
 async fn access_token() -> axum::Json<Value> {
@@ -168,6 +220,8 @@ async fn harness() -> (common::TestApp, FakeGithub) {
             axum::routing::post(access_token),
         )
         .route("/repos/{owner}/{repo}/issues", axum::routing::get(list_issues))
+        .route("/repos/{owner}/{repo}", axum::routing::get(get_repo))
+        .route("/repos/{owner}/{repo}/issues/{number}", axum::routing::get(get_issue))
         .route(
             "/repos/{owner}/{repo}/issues/{number}/comments",
             axum::routing::post(create_comment),
@@ -812,6 +866,9 @@ async fn flip_swap_survives_canonical_number_collision() {
 #[tokio::test]
 async fn post_flip_primary_sighting_promotes_and_writeback_follows() {
     let (app, fake) = harness().await;
+    // The flip starts a reconcile in the background. Its list does not have
+    // issue 99 yet, but the issue exists.
+    fake.lookups.lock().unwrap().insert(99, 200);
     // Forgejo-only card flips with NO GitHub counterpart (current_only);
     // the first post-flip GitHub sighting must promote it so comment
     // writeback lands on GitHub, not the demoted Forgejo mirror.
@@ -1360,4 +1417,87 @@ async fn flip_preview_candidate_matches_flip_target() {
     let preview2: Value = resp.json().await.unwrap();
     assert_eq!(preview2["ready"], false, "disabled-only candidate is not flippable");
     assert!(preview2["target_repo"].is_null());
+}
+
+/// Cards 1 to `n` in a GitHub-primary project whose remote list is empty.
+async fn cards_missing_from_the_list(n: i64) -> (common::TestApp, FakeGithub, i64) {
+    let (app, fake) = harness().await;
+    let project = pilot_project(&app).await;
+    for number in 1..=n {
+        let title = format!("card {number}");
+        let issue = remote_issue(number, &title, "", "open", false, false, None, "2026-12-01T00:00:00Z");
+        sync::apply_issue(&app.state, GitProvider::Github, GH_REPO, &issue, SyncSource::GithubWebhook)
+            .await
+            .unwrap();
+    }
+    (app, fake, project.id)
+}
+
+/// Remote numbers still on the board after one pass, and the health error.
+async fn reconcile(app: &common::TestApp, project: i64) -> (Vec<i64>, Option<String>) {
+    sync::reconcile_once(&app.state).await.unwrap();
+    let left = sqlx::query_scalar("SELECT forgejo_number FROM issues WHERE project_id = ?1 ORDER BY id")
+        .bind(project)
+        .fetch_all(&app.db)
+        .await
+        .unwrap();
+    let error = sqlx::query_scalar(
+        "SELECT last_error FROM repo_sync_state WHERE provider = 'github' AND forgejo_repo = ?1",
+    )
+    .bind(GH_REPO)
+    .fetch_one(&app.db)
+    .await
+    .unwrap();
+    (left, error)
+}
+
+/// BB-421: a list that lags behind must not delete a card. Only a direct
+/// lookup that says the issue is gone does.
+#[tokio::test]
+async fn reconcile_only_removes_a_card_when_the_issue_is_really_gone() {
+    // 1 exists, 2 is unclear, 3 answers 404 and 4 answers 410.
+    let (app, fake, project) = cards_missing_from_the_list(4).await;
+    fake.lookups
+        .lock()
+        .unwrap()
+        .extend([(1, 200), (2, 500), (4, 410)]);
+    let (left, error) = reconcile(&app, project).await;
+    assert_eq!(left, [1, 2]);
+    assert!(error.is_some(), "an unclear lookup is retried");
+
+    // The next pass settles the unclear one. The first keeps its key.
+    fake.lookups.lock().unwrap().remove(&2);
+    let (left, error) = reconcile(&app, project).await;
+    assert_eq!(left, [1]);
+    assert!(error.is_none());
+    let card = store::get_issue_by_key(&app.db, "PILOT-1").await.unwrap();
+    assert_eq!(card.title, "card 1");
+}
+
+/// Turning issues off empties the list and makes every lookup a 410.
+#[tokio::test]
+async fn turning_issues_off_keeps_every_card() {
+    let (app, fake, project) = cards_missing_from_the_list(2).await;
+    *fake.issues_off.lock().unwrap() = true;
+    let (left, error) = reconcile(&app, project).await;
+    assert_eq!(left, [1, 2]);
+    assert!(error.is_some());
+
+    // The lookup itself also refuses that 410, in case issues are turned off
+    // between the two requests.
+    let client = app.state.git_for(GitProvider::Github, GH_REPO).await.unwrap();
+    assert!(client.issue_is_gone("acme", "rocket", 1, GH_REPO).await.is_err());
+}
+
+/// A transferred issue leaves, even if it kept its number. A renamed
+/// repository also answers under another name, but its issues stay.
+#[tokio::test]
+async fn transferred_issues_leave_and_renamed_repositories_do_not() {
+    let (app, fake, project) = cards_missing_from_the_list(3).await;
+    fake.moved.lock().unwrap().extend([(1, 1), (2, 9)]);
+    fake.lookups.lock().unwrap().insert(3, 200);
+    *fake.renamed.lock().unwrap() = Some("acme/rocket-two".into());
+    let (left, error) = reconcile(&app, project).await;
+    assert_eq!(left, [3]);
+    assert!(error.is_none());
 }

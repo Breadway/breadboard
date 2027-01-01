@@ -51,6 +51,10 @@ npm run build
 cargo build --release --locked -p breadboard-cli
 # Build the documented headless-safe deb bundle; no app process is launched.
 (cd apps/desktop && cargo tauri build --ci --bundles deb --config "{\"version\":\"$VERSION\"}" -- --locked)
+cargo about generate --locked --config about.toml --output-file THIRD_PARTY_NOTICES.txt about.hbs
+python3 scripts/generate-npm-notices.py /tmp/breadboard-npm-notices.txt .
+printf '\n' >> THIRD_PARTY_NOTICES.txt
+cat /tmp/breadboard-npm-notices.txt >> THIRD_PARTY_NOTICES.txt
 STAGING="$(mktemp -d "$PKG_ROOT/.breadboard-stage.XXXXXX")"
 ECOSYSTEM_CI_DIR="$(mktemp -d)"
 trap 'rm -rf "$STAGING" "$ECOSYSTEM_CI_DIR"' EXIT

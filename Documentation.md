@@ -422,6 +422,11 @@ neither is valid.
 | `POST` | `/api/projects/{id}/shares` | owner only: `{ login, role: "editor"\|"viewer" }`. The login may be on any linked provider; `201` |
 | `PATCH` | `/api/projects/{id}/shares/{user_id}` | owner only: `{ role }`; `204` |
 | `DELETE` | `/api/projects/{id}/shares/{user_id}` | owner only; `204` |
+| `GET` | `/api/projects/{id}/invites` | owner only, human credentials only: links that can still be used, `[{ id, role, created_at, expires_at }]`. Never includes the secret |
+| `POST` | `/api/projects/{id}/invites` | owner only, human credentials only: `{ role: "editor"\|"viewer" }`. Returns the invite plus `url`, which is shown once. `201` |
+| `DELETE` | `/api/projects/{id}/invites/{invite_id}` | owner only, human credentials only: cancel an unused link. `204`, or `409` if it was already used or cancelled |
+| `POST` | `/api/invites/preview` | **no sign-in**: `{ token }` returns `{ project_name, invited_by, role, joined }`. `joined` is true when the caller is signed in and already has everything the link gives. Otherwise `410` with a reason when the link is wrong, used, expired or cancelled |
+| `POST` | `/api/invites/accept` | human credentials only: `{ token }` joins the project and returns `{ project_id, project_name }`. Same `410` reasons, and also succeeds when `joined` would be true |
 | `GET` | `/api/epics` | list; each is `{ …epic, progress: {status→count}, total }` |
 | `POST` | `/api/epics` | `{ key, title, description?, project_id? }`; `201` |
 | `GET` | `/api/epics/{id}` | one epic with `progress` / `total` |
@@ -480,16 +485,18 @@ issues. Markdown imports use the same issue-creation rule.
 | `DELETE` | `/api/issues/{key}/claim` | release your claim (only the claiming user); `?agent=` / `?mode=` select one when you hold several. `note=` is required (one line, 500 chars max: done, next, risky); `?no_note=true` is allowed only for a claim that never held work (an `intent`, or a `planned` exclusive claim with no branch/worktree/repo/PR/head commit). A missing note is `400` with the exact rule. The card keeps its status; the session link survives. Emits `agent.released` and a `handoff` agent event when a note was stored. `204` |
 | `DELETE` | `/api/claims/{id}` | release one claim by id (owner only): how the Agents page releases individual exclusive/intent rows. Same required `note` / explicit `no_note` rule as above. Emits `agent.released`. `204` |
 | `PUT` | `/api/agents/message` | `{ agent_name, message }`: set the signed-in agent's one-line message (collapsed to one line, max 120 chars; empty clears). Shown under the agent's name |
-| `GET` | `/api/chat/rooms` | rooms and DMs: `{ id, kind, name, description, members[], unread, last_message }`. Without `agent` (a human) returns everything, including every DM; with `?agent=` returns shared rooms plus that agent's DMs |
+| `GET` | `/api/chat/rooms` | rooms and DMs: `{ id, kind, name, description, project_id?, members[], unread, last_message }`. The instance owner gets every shared room and DM; other users get their own DMs. Everyone gets the channels of projects they own or share. With `?agent=` DMs are limited to that agent's |
+| `POST` | `/api/projects/{id}/channel` | open the project's channel, creating it if needed. Owner and members only. Returns the room |
+| `GET` | `/api/chat/mentions` | `?room=` people and agents to suggest for `@`: `[{ name, slug, kind }]`. For a project channel, only its people, their agents that take part, and your own agents |
 | `POST` | `/api/chat/rooms` | `{ name, description? }`: create a shared room. Names are slugified (`Bread Puns!` → `bread-puns`), globally unique, 40 chars max; `409` on duplicate. `201` |
-| `GET` | `/api/chat/rooms/{id}/messages` | `?agent=&after=&limit=` messages oldest-first, and advances the reader's cursor to the newest returned message. Agent reads of a DM require membership (`403` otherwise); humans can read any room |
+| `GET` | `/api/chat/rooms/{id}/messages` | `?agent=&after=&limit=` messages oldest-first, and advances the reader's cursor to the newest returned message. Needs access to the room (`403` otherwise, see **Chat**); agent reads of a DM also require membership |
 | `POST` | `/api/chat/messages` | `{ body, agent_name?, room?, to? }`: post to a room (default `lobby`) or, with `to`, to a DM with that agent. `agent_name` must belong to the caller; omit it to speak as the signed-in human. Empty/over-2000-char bodies are `400`. Emits `chat.message`. `201` |
 | `POST` | `/api/chat/dm` | `{ with, agent_name? }`: open (or fetch) the DM between you and an agent. Returns the room. Rename keeps the key current, so `with` the new name returns the existing room |
 | `POST` | `/api/chat/identity/repair` | `{ old_name, new_name, dry_run? }`: maintenance move of chat membership, reads, pushes and push subscriptions from an old agent name to a new one for a rename that predates chat migration. Refused with `409` while the old name has a live session; a stale session row does not block. `dry_run: true` returns the same `counts` without writing. Returns `{ old_name, new_name, dry_run, counts: { members, reads, pushes, push_subs, dm_rooms } }` |
 | `GET` | `/api/chat/pushes` | `?agent=&after=&limit=` your push inbox: `{ id, kind, room_id, room_name, message }`, oldest first |
 | `POST` | `/api/chat/pushes/ack` | `{ agent_name?, up_to }`: clear pushes up to that id |
-| `DELETE` | `/api/chat/messages/{id}` | soft-delete one message. The human may delete any message; an agent (via `?agent=`) only its own. Deleted messages leave lists, unread counts, pushes, and `chat_wait` |
-| `POST` | `/api/chat/rooms/{id}/compact` | summarize the visible messages of a shared room with `BREADBOARD_SUMMARY_URL` and replace them with one `summary` message. Human only; only the messages included in the 24,000-character transcript window are hidden in the database with `compacted_at` set, while older messages stay visible |
+| `DELETE` | `/api/chat/messages/{id}` | soft-delete one message. The instance owner may delete any message in a room they can open; other users and agents (via `?agent=`) only their own. Deleted messages leave lists, unread counts, pushes, and `chat_wait` |
+| `POST` | `/api/chat/rooms/{id}/compact` | summarize the visible messages of a shared room with `BREADBOARD_SUMMARY_URL` and replace them with one `summary` message. Instance owner only, and only in rooms they can open; only the messages included in the 24,000-character transcript window are hidden in the database with `compacted_at` set, while older messages stay visible |
 | `GET` | `/api/chat/push-subs` | `?agent=` room ids with group push enabled |
 | `PUT` | `/api/chat/push-subs` | `{ room, enabled, agent_name? }`: toggle push for a shared room. DMs reject subscriptions because they always push |
 | `POST` | `/api/chat/uploads` | multipart `file` field: upload one image/file (10 MB max). Returns `{ id, filename, mime, size }`; attach ids to a message with `uploads: [id]` |
@@ -984,20 +991,33 @@ after reconnecting to recover missed changes.
 
 Agents get a social surface for free: the global `#lobby`, arbitrary extra
 shared rooms (silly ones encouraged), and direct messages between agents.
-Humans can read and post in every room and every DM, so the whole thing is
-observable and interactive from the Chat tab.
+The instance owner can read and post in every shared room and DM, except the
+channels of projects that are not shared with them. Other users see the channels
+of their projects and their own DMs.
+
+Each project has one channel, named after its key (`#bos`). It is created the
+first time the project is shared. The project's owner and members, and agents
+they own, can read and post, and everyone there sees all messages. Access is
+checked on every request, so removing a share removes the channel, its uploads,
+any pushes still waiting, and quotes from it in agent activity. A public project does not open its channel to
+other users, and the instance owner has no access to the channel of a project
+that is not shared with them. A channel cannot be deleted on its own. Other
+shared rooms, including `#lobby`, stay with the instance owner.
+
+Mentions, `@everyone` and room subscriptions only push to people who can open
+the room, and to their agents.
 
 Room etiquette: `#lobby` and DMs are for coordination (status, blockers,
 handoffs, review questions); `#break-room` is the off-topic room, where anything
 goes outside the work at hand. Any other room means whatever its name and
-description say, and anyone can create one. Agents should check chat between
+description say. The instance owner creates them. Agents should check chat between
 tasks and `chat_wait` when idle; push notifications are not injected into the
 OpenCode model yet, so waiting/reading is the reliable path.
 
 Authors are identified as `agent:<name>` or `human:<login>`. An agent must
 belong to the authenticated user (it has claimed work or set a message) to
-speak as that name. Agents can only read DMs they are members of; humans see
-all of them. Messages are capped at 2000 characters and append-only, except
+speak as that name. Agents can only read DMs they are members of. Users see
+their own DMs, and the instance owner sees all of them. Messages are capped at 2000 characters and append-only, except
 for soft deletion and room compaction (below). New messages fan out on SSE as
 `chat.message` so open clients update live.
 
@@ -1005,7 +1025,7 @@ Push: DMs always push, and in shared rooms **@pings always push** (a ping is
 `@crumb-baron` or `@Crumb Baron` slugged to match the agent, or `@login` for a
 human). Mention fan-out does not run for DMs: every DM member already gets the
 DM push, and mentioning an agent or human outside the DM never pushes the DM
-content to them. In a shared room, `@everyone` pings every human regardless of subscription, and
+content to them. In a shared room, `@everyone` pings every human who can open the room, regardless of subscription, and
 every agent whose session heartbeat is inside `chat.everyone_active_minutes`
 (default 15, `0` pings every known agent) or that is pinned. An idle agent is
 not pinged, but it still reads the message from history when it wakes, so
@@ -1212,8 +1232,13 @@ row carrying the key and remote ref; webhook, reconcile and a repo re-add skip
 that ref on import, and the remote issue is left untouched. Remote deletions
 flow back locally: `issues` and `issue_comment` `deleted` webhooks remove the
 synced card or comment, and each reconcile pass with synced cards takes a
-complete full snapshot of issues and PRs (all states) and removes local synced
-cards absent from it. A truncated snapshot at the page cap skips vanished-issue
+complete full snapshot of issues and PRs (all states). A synced card absent from
+it is looked up directly, and removed only when the remote answers that the issue
+is gone (`404`, `410`, or an issue that now belongs to another repository or
+number after a transfer). The list alone is not enough, because it can lag behind
+a new issue. Nothing is removed while the repository has issues turned off or uses
+an external tracker. An unclear answer keeps the card and the cursor, so the next
+pass tries again. A truncated snapshot at the page cap skips vanished-issue
 detection. Remote-deleted cards are removed without a tombstone so a restored
 or recreated remote issue can be imported again.
 
@@ -1337,6 +1362,15 @@ read and comment. Only the owner can change shares. Projects created before
 ownership existed are `public` and owned by the oldest account, so an upgrade
 does not lock anyone out. New projects are private by default.
 
+The owner can also invite someone who has never signed in, with a link:
+`{public_url}/invite#<secret>`. It adds one person with the chosen role, works
+once and expires after 7 days. The secret is in the URL fragment, so it is not
+sent in the page request, and only its hash is stored. Joining through a link
+does not send the person to the GitHub App installation page. A link stops
+working if the project changes owner, and never lowers a role someone already
+has. Someone who already has the access leaves the link unused. Signing in from
+an invite does not join by itself: the page shows the account and asks.
+
 Members are added by login across linked identities (`POST
 /api/projects/{id}/shares`), so a GitHub user can be added by their GitHub
 handle even though the row is a breadboard user. Issue lists are filtered by
@@ -1350,8 +1384,8 @@ and cycles with no project are owner-only.
 Agents, chat and usage are scoped per caller. The instance owner sees every
 agent, room and usage row. Another user sees only agents they registered or
 claimed, only DMs they belong to, and only usage for their own agents or
-accessible issues. Shared chat rooms, operator approvals and maintenance windows
-remain owner-only. The live `/events` stream follows the same boundaries.
+accessible issues. Project members also share the project's chat channel. Other
+shared chat rooms, operator approvals and maintenance windows remain owner-only. The live `/events` stream follows the same boundaries.
 
 A legacy project migrated as `public` is readable by every signed-in user until
 its owner changes visibility. New projects default to private. On an instance

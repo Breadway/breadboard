@@ -15,6 +15,8 @@
   let deletingRoom = $state<number | null>(null);
   let mentions = $state<ChatMention[]>([]);
   let mentionsLoading = $state(false);
+  // Who can be mentioned in one room. A project channel only lists its people.
+  let roomMentions = $state<{ room: number; list: ChatMention[] } | null>(null);
   let inputEl: HTMLTextAreaElement | undefined = $state();
   let mentionState = $state<{ start: number; query: string } | null>(null);
   let mentionIndex = $state(0);
@@ -91,7 +93,7 @@
     if (selected.kind === "room") {
       list.push({ name: "everyone", slug: "everyone", kind: "room" });
     }
-    list.push(...mentions);
+    list.push(...(roomMentions?.room === selected.id ? roomMentions.list : []));
 
     const latestAuthorAt = new Map<string, number>();
     const latestMentionAt = new Map<string, number>();
@@ -112,14 +114,16 @@
 
     return list
       .map((item) => {
-        const tier = mentionMatchTier(item.slug, current.query);
+        // Usernames keep their capitals; the query and lookup keys are lowercase.
+        const slug = item.slug.toLowerCase();
+        const tier = mentionMatchTier(slug, current.query);
         if (tier === null) return null;
-        let score = recency(latestAuthorAt.get(item.slug), 100) + recency(latestMentionAt.get(item.slug), 60);
-        const roster = rosterBySlug.get(item.slug);
+        let score = recency(latestAuthorAt.get(slug), 100) + recency(latestMentionAt.get(slug), 60);
+        const roster = rosterBySlug.get(slug);
         if (roster) {
           if (roster.live) score += 15;
           if (roster.exclusive_count > 0) score += 10 + Math.min(roster.exclusive_count, 10);
-          if (orchestrators.has(item.slug)) score += 20;
+          if (orchestrators.has(slug)) score += 20;
           if (roster.paused) score -= 15;
           if (roster.hidden) score -= 10;
           if (roster.abandoned) score -= 10;
@@ -241,6 +245,15 @@
     }
   }
 
+  async function loadRoomMentions(room: number) {
+    try {
+      const list = await api.chatMentions(room);
+      if (selectedId === room) roomMentions = { room, list };
+    } catch {
+      if (selectedId === room) roomMentions = { room, list: [] };
+    }
+  }
+
   function updateMention() {
     if (!inputEl) return;
     const caret = inputEl.selectionStart ?? draft.length;
@@ -261,7 +274,7 @@
     }
     mentionState = { start: at, query: query.toLowerCase() };
     mentionIndex = 0;
-    if (!mentions.length) void loadMentions();
+    if (selectedId != null && roomMentions?.room !== selectedId) void loadRoomMentions(selectedId);
   }
 
   function chooseMention(item: ChatMention) {
@@ -379,6 +392,10 @@
       if (pendingPick != null && Date.now() - pendingPickAt < 5_000) return;
       pendingPick = null;
       selectedId = next.find((r) => r.name === "lobby")?.id ?? next[0]?.id ?? null;
+      // The open room is gone, for example because a project was unshared. Do
+      // not leave its messages on screen under another room's name.
+      messages = [];
+      void loadMessages(selectedId);
     } catch {
       /* keep the current list */
     }
@@ -666,10 +683,12 @@
     {/each}
     {#if !dms.length}<p class="none">No DMs yet</p>{/if}
 
-    {#if store.isOwner}
+    {#if store.isOwner || shared.length}
       <header class="sect roomhead">
         <span class="sh">Rooms</span>
-        <button class="mini" title="New room" aria-label="New room" onclick={() => (newRoom = !newRoom)}>+</button>
+        {#if store.isOwner}
+          <button class="mini" title="New room" aria-label="New room" onclick={() => (newRoom = !newRoom)}>+</button>
+        {/if}
       </header>
     {/if}
 
@@ -704,9 +723,11 @@
           {#if selected.description}<p class="desc">{selected.description}</p>{/if}
         </div>
         {#if selected.kind === "room"}
-          <button class="compact" disabled={compacting} onclick={() => void compactRoom()}>
-            {compacting ? "compacting..." : "compact"}
-          </button>
+          {#if store.isOwner}
+            <button class="compact" disabled={compacting} onclick={() => void compactRoom()}>
+              {compacting ? "compacting..." : "compact"}
+            </button>
+          {/if}
           <button
             class="push"
             class:on={subs.includes(selected.id)}
@@ -720,7 +741,7 @@
             {subs.includes(selected.id) ? "push on" : "push off"}
           </button>
         {/if}
-        {#if !(selected.kind === "room" && selected.name === "lobby")}
+        {#if store.isOwner && selected.project_id == null && selected.name !== "lobby"}
           <button
             class="danger"
             disabled={deletingRoom === selected.id}
@@ -729,8 +750,8 @@
             {deletingRoom === selected.id ? "deleting..." : "delete"}
           </button>
         {/if}
-        <span class="members" title="Members">
-          {selected.kind === "dm" ? "DM" : `${shared.length ? "shared" : ""} room`}
+        <span class="members" title={selected.members.map(memberDisplay).join(", ") || "Members"}>
+          {selected.kind === "dm" ? "DM" : selected.project_id != null ? "project" : "shared room"}
         </span>
       </header>
 
@@ -798,13 +819,15 @@
               </div>
               <span class="at">
                 {when(m.created_at)}
-                <button
-                  class="msgdel"
-                  title="Delete message"
-                  aria-label="Delete message"
-                  disabled={deleting === m.id}
-                  onclick={() => void deleteMessage(m)}
-                >delete</button>
+                {#if store.isOwner || m.author_member === `human:${store.me?.login?.toLowerCase()}`}
+                  <button
+                    class="msgdel"
+                    title="Delete message"
+                    aria-label="Delete message"
+                    disabled={deleting === m.id}
+                    onclick={() => void deleteMessage(m)}
+                  >delete</button>
+                {/if}
               </span>
             </div>
           {/if}
@@ -1188,6 +1211,7 @@
   .attach {
     width: 30px;
     padding: 0;
+    justify-content: center;
     font-size: 16px;
     flex: none;
   }
@@ -1539,7 +1563,7 @@
   /* Mockup look. */
   .sect { background: transparent; }
   .sect .sh { font: 600 11.5px var(--font); text-transform: none; letter-spacing: 0; color: var(--faint); }
-  .mini { background: #ffffff09; border: 1px solid var(--line); border-radius: 7px; padding: 2px 9px; }
+  .mini { background: #ffffff09; border: 1px solid var(--line); border-radius: 7px; padding: 0; justify-content: center; }
   .room { border: 1px solid transparent; border-radius: 10px; padding: 9px 11px; }
   .room.on { background: var(--soft); border-color: #f0a15455; box-shadow: none; color: var(--accent); }
   .compact, .push { font: 500 12px var(--font); padding: 2px 9px; border-radius: 7px; }

@@ -11,12 +11,16 @@
   import Chat from "./lib/Chat.svelte";
   import Inbox from "./lib/Inbox.svelte";
   import Settings from "./lib/Settings.svelte";
+  import Invite, { isInvitePath } from "./lib/Invite.svelte";
   import IssueDrawer from "./lib/IssueDrawer.svelte";
   import CommandPalette from "./lib/CommandPalette.svelte";
   import ReleaseHandoff from "./lib/ReleaseHandoff.svelte";
+  import ViewIcon from "./lib/ui/ViewIcon.svelte";
   import { closeOpenMenu } from "./lib/ui/Menu.svelte";
 
   let devLoginName = $state("riley");
+  // /invite#<secret> takes over the page until the person joins or leaves.
+  let inviting = $state(isInvitePath());
 
   // A cold load of /chat?dm=<agent> opens that DM. The SPA fallback serves
   // index.html for the path, so this runs before the first paint of a view.
@@ -39,6 +43,7 @@
   // Project keys may contain digits (BB-200's fixture does), so accept them.
   let pendingKey = $state<string | null>(null);
   function onHash() {
+    if (inviting) return;
     const h = decodeURIComponent(location.hash.slice(1));
     if (!h) return;
     if (h === "new") {
@@ -128,7 +133,6 @@
     { v: "agents", label: "Agents" },
     { v: "chat", label: "Chat" },
     { v: "inbox", label: "Inbox" },
-    { v: "settings", label: "Settings" },
   ];
 </script>
 
@@ -141,7 +145,9 @@
   </svg>
 {/snippet}
 
-{#if store.auth === "loading"}
+{#if inviting}
+  <Invite onDone={() => (inviting = false)} />
+{:else if store.auth === "loading"}
   <div class="splash">
     {@render logo(40)}
     <p class="dim">Connecting…</p>
@@ -213,12 +219,18 @@
           {#if store.isOwner || t.v !== "approvals"}
             <button
               class:on={store.view === t.v}
+              aria-current={store.view === t.v ? "page" : undefined}
               onclick={() => {
                 store.view = t.v;
                 if (t.v !== "chat") store.updateChatUrl(null);
               }}
             >
-              {t.label}{#if t.v === "approvals" && store.approvalUnread}<span class="pill">{store.approvalUnread}</span>{/if}{#if t.v === "inbox" && store.unread}<span class="dot"></span>{/if}{#if t.v === "agents" && store.activeAgents}<span class="pill">{store.activeAgents}</span>{/if}
+              <ViewIcon v={t.v} size={19} />
+              <span>{t.label}</span>
+              {#if t.v === "approvals" && store.approvalUnread}<span class="pill">{store.approvalUnread}</span>{/if}
+              {#if t.v === "inbox" && store.unread}<span class="dot"></span>{/if}
+              {#if t.v === "chat" && store.chatUnread}<span class="pill">{store.chatUnread > 99 ? "99+" : store.chatUnread}</span>{/if}
+              {#if t.v === "agents" && store.activeAgents}<span class="pill live">{store.activeAgents}</span>{/if}
             </button>
           {/if}
         {/each}
@@ -378,10 +390,8 @@
       display: flex;
       justify-content: stretch;
       gap: 1px;
-      /* BB-203: seven labels must fit a 390px phone. Equal-width tabs with
-         tight type keep Settings on screen and make every target reachable
-         without discovering a horizontal swipe. If a future tab still
-         overflows, the bar scrolls and shows a thin scrollbar. */
+      /* BB-416: six icons with labels fit a 320px phone. Settings is the gear
+         in the top bar. */
       overflow-x: auto;
       scrollbar-width: thin;
       border-top: 1px solid var(--line);
@@ -399,40 +409,46 @@
       position: relative;
       flex: 1 1 0;
       min-width: 0;
-      min-height: 44px;
+      min-height: 50px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 4px;
       border: 0;
       background: none;
-      padding: 10px 0;
-      font-size: 11px;
-      color: var(--ink-3);
+      padding: 5px 0;
+      font-size: 10px;
+      line-height: 1.1;
+      color: var(--ink-dim);
       white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
     }
     .tabbar button.on {
       color: var(--accent);
     }
-    .tabbar .dot {
+    .tabbar .dot,
+    .tabbar .pill {
       position: absolute;
-      top: 8px;
-      right: 0;
-      width: 6px;
-      height: 6px;
-      border-radius: 50%;
+      top: 3px;
+      left: calc(50% + 5px);
+      border-radius: 99px;
       background: var(--accent);
     }
+    .tabbar .dot {
+      width: 8px;
+      height: 8px;
+    }
     .tabbar .pill {
-      display: inline-block;
-      margin-left: 2px;
-      min-width: 13px;
-      height: 13px;
-      line-height: 13px;
-      border-radius: 99px;
+      min-width: 16px;
+      height: 16px;
+      padding: 0 4px;
+      color: var(--on-accent);
+      font: 600 10px/16px var(--font-mono);
+      text-align: center;
+    }
+    .tabbar .pill.live {
       background: var(--ok);
       color: #0c0f0c;
-      font: 600 8px/13px var(--font-mono);
-      text-align: center;
-      padding: 0 2px;
     }
     .toast {
       bottom: 70px;

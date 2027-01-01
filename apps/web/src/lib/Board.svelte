@@ -1,6 +1,5 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { flip } from "svelte/animate";
   import { STATUSES, type Status } from "@breadboard/api-client";
   import { bare, isTyping, store, statusName } from "./store.svelte";
   import Card from "./Card.svelte";
@@ -21,7 +20,12 @@
   // byStatus() is sorted most-recently-updated first, so this keeps the
   // freshest completions visible. Done otherwise grows without bound since
   // issues never leave it; the full history is still one click away in Backlog.
-  const all = $derived(STATUSES.map((s) => store.byStatus(s)));
+  const live = $derived(STATUSES.map((s) => store.byStatus(s)));
+  let frozen = $state<ReturnType<typeof store.byStatus>[] | null>(null);
+  const all = $derived(store.filtersOpen && frozen ? frozen : live);
+  $effect(() => {
+    if (!store.filtersOpen) frozen = live;
+  });
   let allDone = $state(false);
   const columns = $derived(all.map((list, i) => (STATUSES[i] === "done" && !allDone ? list.slice(0, DONE_LIMIT) : list)));
   const points = $derived(all.map((list) => list.reduce((a, i) => a + (i.estimate ?? 0), 0)));
@@ -108,7 +112,7 @@
   });
 </script>
 
-<div class="boardwrap">
+<div class="boardwrap" class:behind-filter={store.filtersOpen}>
   {#if stripCycle}<CycleStrip cycle={stripCycle} />{/if}
   <div class="jump" aria-label="Jump to stage">
     {#each STATUSES as s (s)}<button class="tiny" onclick={() => jump(s)}>{statusName(s)}</button>{/each}
@@ -138,7 +142,7 @@
         </div>
         <div class="cards">
           {#each issues as issue, ri (issue.id)}
-            <div class="card-slot" animate:flip={{ duration: 260 }}>
+            <div class="card-slot">
               <Card {issue} keyboardSelected={kbActive && ci === col && ri === row} />
             </div>
           {:else}
