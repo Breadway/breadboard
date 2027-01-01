@@ -207,6 +207,7 @@ pub fn router(state: AppState) -> Router {
             "/chat/rooms/{id}",
             axum::routing::delete(api::delete_chat_room),
         )
+        .route("/chat/rooms/{id}/merge", post(api::merge_chat_rooms))
         .route("/chat/mentions", get(api::list_chat_mentions))
         .route("/chat/rooms/{id}/messages", get(api::chat_messages))
         .route("/chat/messages", post(api::post_chat_message))

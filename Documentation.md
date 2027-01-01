@@ -496,6 +496,7 @@ issues. Markdown imports use the same issue-creation rule.
 | `GET` | `/api/chat/pushes` | `?agent=&after=&limit=` your push inbox: `{ id, kind, room_id, room_name, message }`, oldest first |
 | `POST` | `/api/chat/pushes/ack` | `{ agent_name?, up_to }`: clear pushes up to that id |
 | `DELETE` | `/api/chat/messages/{id}` | soft-delete one message. The instance owner may delete any message in a room they can open; other users and agents (via `?agent=`) only their own. Deleted messages leave lists, unread counts, pushes, and `chat_wait` |
+| `POST` | `/api/chat/rooms/{id}/merge` | `{ source_room_ids, name?, description? }`: merge project channels into this room. Instance owner only; source rooms must be project channels, the target cannot be a DM or the lobby, and `source_room_ids` cannot include the target. Messages, reads, pushes and push subscriptions move to the target, source project links move to the target, source channels are deleted, and an optional `name` renames the target (`409` if taken). Emits `access.changed` to everyone on the merged projects. Returns the merged room |
 | `POST` | `/api/chat/rooms/{id}/compact` | summarize the visible messages of a shared room with `BREADBOARD_SUMMARY_URL` and replace them with one `summary` message. Instance owner only, and only in rooms they can open; only the messages included in the 24,000-character transcript window are hidden in the database with `compacted_at` set, while older messages stay visible |
 | `GET` | `/api/chat/push-subs` | `?agent=` room ids with group push enabled |
 | `PUT` | `/api/chat/push-subs` | `{ room, enabled, agent_name? }`: toggle push for a shared room. DMs reject subscriptions because they always push |
@@ -1063,8 +1064,8 @@ messages are never rewritten, so a repaired room still shows the old author
 display on old messages.
 
 MCP tools: `chat_rooms`, `chat_read` (`room` or `with`), `chat_send`
-(`room` or `to`, plus `uploads`), `chat_upload` (base64), and
-`chat_create_room`.
+(`room` or `to`, plus `uploads`), `chat_upload` (base64),
+`chat_create_room`, and `chat_merge_rooms`.
 
 ## Issue artifacts
 
@@ -1488,7 +1489,7 @@ for the process, so a non-OpenCode harness still has a working identity. Tools: 
 `add_repo` / `remove_repo`, `reconcile`, `import_markdown`,
 `name_agent` / `claim_issue` / `update_claim` (heartbeat) / `release_claim` /
 `resume_claims` / `set_agent_message` / `chat_rooms` / `chat_read` / `chat_send` /
-`chat_create_room` / `chat_upload` / `chat_wait` / `chat_push` / `chat_pushes` /
+`chat_create_room` / `chat_merge_rooms` / `chat_upload` / `chat_wait` / `chat_push` / `chat_pushes` /
 `list_agents` / `agent_status` / `suggest_agent_names`,
 `inbox` / `mark_notification_read` / `mark_all_notifications_read` /
 `get_notification_prefs` / `set_notification_prefs`. See `apps/mcp/README.md`.

@@ -26,6 +26,10 @@
   let newRoom = $state(false);
   let roomName = $state("");
   let roomDesc = $state("");
+  let mergeOpen = $state(false);
+  let mergeName = $state("");
+  let mergeSources = $state<number[]>([]);
+  let merging = $state(false);
   let dmPicker = $state(false);
   let dmTarget = $state("");
   let scroller: HTMLDivElement | undefined = $state();
@@ -52,6 +56,9 @@
     rooms
       .filter((r) => r.kind === "room")
       .sort((a, b) => (a.name === "lobby" ? -1 : b.name === "lobby" ? 1 : (a.name ?? "").localeCompare(b.name ?? ""))),
+  );
+  const mergeCandidates = $derived(
+    shared.filter((r) => r.id !== selectedId && (r.project_id != null || (r.project_ids?.length ?? 0) > 0)),
   );
   const dms = $derived(
     rooms
@@ -199,6 +206,38 @@
       store.flash(`Couldn't compact: ${errMsg(e)}`);
     } finally {
       compacting = false;
+    }
+  }
+
+  function openMerge() {
+    if (!selected || selected.kind !== "room" || selected.name === "lobby") return;
+    mergeName = selected.name ?? "";
+    mergeSources = [];
+    mergeOpen = true;
+  }
+
+  async function mergeRooms() {
+    if (!selected || merging) return;
+    if (!mergeSources.length) {
+      store.flash("Pick at least one project channel to merge");
+      return;
+    }
+    const name = mergeName.trim();
+    if (!name) {
+      store.flash("Channel name is required");
+      return;
+    }
+    merging = true;
+    try {
+      await api.mergeChatRooms(selected.id, mergeSources, { name });
+      mergeOpen = false;
+      await loadRooms();
+      await loadMessages(selected.id);
+      store.info("Channels merged");
+    } catch (e) {
+      store.flash(`Couldn't merge: ${errMsg(e)}`);
+    } finally {
+      merging = false;
     }
   }
 
@@ -723,6 +762,9 @@
           {#if selected.description}<p class="desc">{selected.description}</p>{/if}
         </div>
         {#if selected.kind === "room"}
+          {#if store.isOwner && selected.name !== "lobby"}
+            <button class="compact" onclick={openMerge}>merge</button>
+          {/if}
           {#if store.isOwner}
             <button class="compact" disabled={compacting} onclick={() => void compactRoom()}>
               {compacting ? "compacting..." : "compact"}
@@ -915,6 +957,51 @@
       <p class="empty">Pick a room.</p>
     {/if}
   </section>
+
+  {#if mergeOpen && selected}
+    <div class="mergeback" onclick={() => (mergeOpen = false)}>
+      <form
+        class="mergedlg"
+        onclick={(e) => e.stopPropagation()}
+        onsubmit={(e) => {
+          e.preventDefault();
+          void mergeRooms();
+        }}
+      >
+        <h3>Merge project channels</h3>
+        <label class="mlabel">
+          Channel name
+          <input class="field" bind:value={mergeName} aria-label="Merged channel name" />
+        </label>
+        <p class="mnote">
+          Pick project channels to fold into #{mergeName || selected.name}. Their messages move here,
+          and future messages from those projects land here. Anyone on any merged project can read
+          this channel. The source channels are removed.
+        </p>
+        <div class="mrow">
+          <span>Project channels ({mergeCandidates.length})</span>
+          <button type="button" class="linkbtn" onclick={() => (mergeSources = mergeCandidates.map((r) => r.id))}>select all</button>
+          <button type="button" class="linkbtn" onclick={() => (mergeSources = [])}>clear</button>
+        </div>
+        <div class="mlist">
+          {#each mergeCandidates as r (r.id)}
+            <label class="mcheck">
+              <input type="checkbox" bind:group={mergeSources} value={r.id} />
+              <span>#{r.name}</span>
+            </label>
+          {:else}
+            <p class="mnote">No other project channels to merge.</p>
+          {/each}
+        </div>
+        <div class="mactions">
+          <button type="button" class="btn sm" onclick={() => (mergeOpen = false)}>cancel</button>
+          <button type="submit" class="btn sm primary" disabled={merging || !mergeSources.length || !mergeName.trim()}>
+            {merging ? "merging..." : "merge"}
+          </button>
+        </div>
+      </form>
+    </div>
+  {/if}
 </div>
 
 <style>
@@ -1567,7 +1654,20 @@
   .room { border: 1px solid transparent; border-radius: 10px; padding: 9px 11px; }
   .room.on { background: var(--soft); border-color: #f0a15455; box-shadow: none; color: var(--accent); }
   .compact, .push { font: 500 12px var(--font); padding: 2px 9px; border-radius: 7px; }
-  .mhead .compact { margin-left: auto; }
+  .mhead .compact { margin-left: 8px; }
+  .mhead div + .compact { margin-left: auto; }
+  .mergeback { position: fixed; inset: 0; z-index: 60; display: flex; align-items: center; justify-content: center; background: #0008; }
+  .mergedlg { width: min(440px, 92vw); max-height: 82vh; overflow: auto; display: flex; flex-direction: column; gap: 12px; padding: 18px; border: 1px solid var(--line-2); border-radius: 14px; background: var(--surface); color: var(--ink); box-shadow: 0 18px 50px #000a; }
+  .mergedlg h3 { margin: 0; font: 600 16px var(--font); }
+  .mlabel { display: flex; flex-direction: column; gap: 6px; font: 500 12px var(--font); color: var(--ink-2); }
+  .mnote { margin: 0; font: 400 12px/1.45 var(--font); color: var(--ink-3); }
+  .mrow { display: flex; align-items: center; gap: 8px; font: 500 12px var(--font); color: var(--ink-2); }
+  .mrow span { flex: 1; }
+  .mlist { display: flex; flex-direction: column; gap: 2px; max-height: 260px; overflow-y: auto; padding: 6px; border: 1px solid var(--line); border-radius: 8px; background: var(--sunk); }
+  .mcheck { display: flex; align-items: center; gap: 8px; padding: 5px 6px; border-radius: 6px; font: 500 12px var(--font); color: var(--ink); cursor: pointer; }
+  .mcheck:hover { background: var(--raise); }
+  .linkbtn { border: 0; background: none; padding: 0 2px; color: var(--accent); font: 500 11px var(--font); cursor: pointer; }
+  .mactions { display: flex; justify-content: flex-end; gap: 8px; }
 
   .msg { display: flex; flex-direction: column; align-items: flex-start; gap: 3px; max-width: 72%; padding: 0; }
   .msg:hover { background: none; }

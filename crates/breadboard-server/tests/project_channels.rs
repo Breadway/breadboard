@@ -453,3 +453,68 @@ async fn a_refused_share_leaves_nothing_behind() {
             .unwrap();
     assert_eq!(channels, 0);
 }
+
+#[tokio::test]
+async fn merging_project_channels_moves_history_and_future_messages() {
+    let w = World::new().await;
+    let (bos_project, bos_room) = w.shared().await;
+    let bread_project = w.project(&w.owner, "BREAD").await;
+    let path = format!("/api/projects/{bread_project}/shares");
+    let body = json!({ "login": "friend", "role": "viewer" });
+    w.ok(&w.owner, Method::POST, &path, body).await;
+    let rooms = w.get(&w.friend, "/api/chat/rooms").await;
+    let bread_room = rooms
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["project_id"] == bread_project)
+        .expect("the second project's channel exists")
+        ["id"]
+        .as_i64()
+        .unwrap();
+
+    w.post(&w.owner, bos_room, "from bos").await;
+    w.post(&w.owner, bread_room, "from bread").await;
+
+    // Only the instance owner can merge shared rooms.
+    let merge = format!("/api/chat/rooms/{bos_room}/merge");
+    let body = json!({ "source_room_ids": [bread_room] });
+    let (status, _) = w.raw(&w.friend, Method::POST, &merge, body.clone()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let body = json!({ "source_room_ids": [bread_room], "name": "bos-dev" });
+    let merged = w.ok(&w.owner, Method::POST, &merge, body).await;
+    assert_eq!(merged["id"], bos_room);
+    assert_eq!(merged["name"], "bos-dev");
+    assert_eq!(merged["project_id"], bos_project);
+    assert_eq!(
+        merged["project_ids"],
+        json!([bos_project, bread_project])
+    );
+
+    // History from both channels is now in the destination, in id order.
+    let messages = w.get(&w.friend, &format!("/api/chat/rooms/{bos_room}/messages")).await;
+    let bodies: Vec<&str> = messages
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["body"].as_str().unwrap())
+        .collect();
+    assert_eq!(bodies, ["from bos", "from bread"]);
+
+    // The source channel is gone, and its project now resolves to the
+    // merged channel for future messages.
+    let old = format!("/api/chat/rooms/{bread_room}/messages");
+    let (status, _) = w.raw(&w.friend, Method::GET, &old, json!({})).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let open = format!("/api/projects/{bread_project}/channel");
+    let again = w.ok(&w.owner, Method::POST, &open, json!({})).await;
+    assert_eq!(again["id"], bos_room);
+    let posted = w.post(&w.owner, bos_room, "after merge").await;
+    assert_eq!(posted["room_id"], bos_room);
+
+    // Project people keep access through any merged project.
+    let rooms = w.get(&w.friend, "/api/chat/rooms").await;
+    assert_eq!(rooms.as_array().unwrap().len(), 1);
+    assert_eq!(rooms[0]["name"], "bos-dev");
+}

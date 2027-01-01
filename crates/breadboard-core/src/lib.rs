@@ -826,9 +826,12 @@ pub struct ChatRoom {
     pub name: Option<String>,
     /// Optional room blurb, e.g. what the silly room is for.
     pub description: Option<String>,
-    /// Set for a project's channel. Its members are the project's people.
+    /// Primary project for a project channel. Its members are the channel's people.
     #[serde(default)]
     pub project_id: Option<i64>,
+    /// Every project this channel serves; more than one after channels merge.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub project_ids: Vec<i64>,
     /// Member keys, e.g. `agent:crumb baron`.
     pub members: Vec<String>,
     /// Messages newer than the reader's cursor, excluding their own.

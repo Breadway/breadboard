@@ -8783,27 +8783,59 @@ async fn chat_members(db: &SqlitePool, room_id: i64) -> AppResult<Vec<String>> {
     .await?)
 }
 
+/// All people on every project served by a room, deduplicated and sorted.
+pub async fn room_people(db: &SqlitePool, room_id: i64) -> AppResult<Vec<(i64, String)>> {
+    Ok(sqlx::query_as(
+        "SELECT DISTINCT u.id, u.login FROM users u
+          JOIN (
+                SELECT project_id FROM chat_room_projects WHERE room_id = ?1
+                UNION
+                SELECT project_id FROM chat_rooms WHERE id = ?1 AND project_id IS NOT NULL
+          ) rp
+          JOIN projects p ON p.id = rp.project_id
+          WHERE p.owner_id = u.id
+             OR EXISTS (SELECT 1 FROM project_shares s
+                         WHERE s.project_id = p.id AND s.user_id = u.id)
+          ORDER BY u.login",
+    )
+    .bind(room_id)
+    .fetch_all(db)
+    .await?)
+}
+
 async fn hydrate_room(
     db: &SqlitePool,
     row: ChatRoomRow,
     reader: Option<&str>,
 ) -> AppResult<ChatRoom> {
-    let (members, description) = match row.project_id {
-        Some(project_id) => {
-            let name: String = sqlx::query_scalar("SELECT name FROM projects WHERE id = ?1")
-                .bind(project_id)
-                .fetch_one(db)
-                .await?;
-            (
-                project_people(db, project_id)
-                    .await?
-                    .into_iter()
-                    .map(|(_, login)| human_member(&login))
-                    .collect(),
-                Some(format!("Everyone on the {name} project")),
-            )
-        }
-        None => (chat_members(db, row.id).await?, row.description),
+    let project_ids = room_project_ids(db, row.id).await?;
+    let (members, description) = if project_ids.is_empty() {
+        (chat_members(db, row.id).await?, row.description)
+    } else {
+        let names: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM projects WHERE id IN (
+                 SELECT project_id FROM chat_room_projects WHERE room_id = ?1
+                 UNION SELECT project_id FROM chat_rooms WHERE id = ?1 AND project_id IS NOT NULL
+             ) ORDER BY id",
+        )
+        .bind(row.id)
+        .fetch_all(db)
+        .await?;
+        let description = if names.len() <= 1 {
+            names
+                .first()
+                .map(|name| format!("Everyone on the {name} project"))
+        } else {
+            Some(format!("Everyone on {} merged projects", names.len()))
+        };
+        (
+            room_people(db, row.id)
+                .await?
+                .into_iter()
+                .map(|(_, login)| human_member(&login))
+                .collect(),
+            description,
+        )
     };
     let unread = match reader {
         Some(member) => chat_unread(db, row.id, member).await?,
@@ -8828,6 +8860,7 @@ async fn hydrate_room(
         name: row.name,
         description,
         project_id: row.project_id,
+        project_ids,
         members,
         unread,
         last_message,
@@ -8951,16 +8984,58 @@ pub async fn project_people(db: &SqlitePool, project_id: i64) -> AppResult<Vec<(
     .await?)
 }
 
+/// All projects a room serves: the merged set plus its primary project.
+pub async fn room_project_ids(db: &SqlitePool, room_id: i64) -> AppResult<Vec<i64>> {
+    Ok(sqlx::query_scalar(
+        "SELECT project_id FROM chat_room_projects WHERE room_id = ?1
+         UNION
+         SELECT project_id FROM chat_rooms WHERE id = ?1 AND project_id IS NOT NULL
+         ORDER BY 1",
+    )
+    .bind(room_id)
+    .fetch_all(db)
+    .await?)
+}
+
+/// Whether `user_id` is the owner or a share member of any project a room
+/// serves. Rooms without a project are not checked here.
+pub async fn room_allows_user(db: &SqlitePool, room_id: i64, user_id: i64) -> AppResult<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (
+            SELECT 1 FROM (
+                SELECT project_id FROM chat_room_projects WHERE room_id = ?1
+                UNION SELECT project_id FROM chat_rooms WHERE id = ?1 AND project_id IS NOT NULL
+            ) rp JOIN projects p ON p.id = rp.project_id
+             WHERE p.owner_id = ?2
+                OR EXISTS (SELECT 1 FROM project_shares s
+                            WHERE s.project_id = p.id AND s.user_id = ?2))",
+    )
+    .bind(room_id)
+    .bind(user_id)
+    .fetch_one(db)
+    .await?)
+}
+
 /// The project's channel, created on first use and named after its key.
 pub async fn ensure_project_channel(db: &SqlitePool, project_id: i64) -> AppResult<ChatRoom> {
     let mut tx = crate::db::begin_write(db).await?;
-    let existing: Option<i64> =
-        sqlx::query_scalar("SELECT id FROM chat_rooms WHERE project_id = ?1")
-            .bind(project_id)
-            .fetch_optional(&mut *tx)
-            .await?;
+    let existing: Option<i64> = sqlx::query_scalar(
+        "SELECT room_id FROM chat_room_projects WHERE project_id = ?1",
+    )
+    .bind(project_id)
+    .fetch_optional(&mut *tx)
+    .await?;
     let id = match existing {
-        Some(id) => id,
+        Some(id) => {
+            sqlx::query(
+                "INSERT OR IGNORE INTO chat_room_projects (room_id, project_id) VALUES (?1, ?2)",
+            )
+            .bind(id)
+            .bind(project_id)
+            .execute(&mut *tx)
+            .await?;
+            id
+        }
         None => {
             let key: String = sqlx::query_scalar("SELECT key FROM projects WHERE id = ?1")
                 .bind(project_id)
@@ -8979,7 +9054,7 @@ pub async fn ensure_project_channel(db: &SqlitePool, project_id: i64) -> AppResu
             if taken {
                 name = format!("{name}_project_{project_id}");
             }
-            sqlx::query_scalar(
+            let id: i64 = sqlx::query_scalar(
                 "INSERT INTO chat_rooms (kind, name, project_id, created_at)
                  VALUES ('room', ?1, ?2, ?3) RETURNING id",
             )
@@ -8987,11 +9062,149 @@ pub async fn ensure_project_channel(db: &SqlitePool, project_id: i64) -> AppResu
             .bind(project_id)
             .bind(now_rfc3339())
             .fetch_one(&mut *tx)
-            .await?
+            .await?;
+            sqlx::query(
+                "INSERT OR IGNORE INTO chat_room_projects (room_id, project_id) VALUES (?1, ?2)",
+            )
+            .bind(id)
+            .bind(project_id)
+            .execute(&mut *tx)
+            .await?;
+            id
         }
     };
     tx.commit().await?;
     get_chat_room(db, id).await
+}
+
+/// Merge one or more project channels into `target_room_id`. Messages,
+/// read cursors, push subscriptions and pushes move to the target; the source
+/// rooms are removed and their projects are served by the target from then on.
+pub async fn merge_project_channels(
+    db: &SqlitePool,
+    target_room_id: i64,
+    source_room_ids: &[i64],
+    name: Option<&str>,
+    description: Option<&str>,
+) -> AppResult<ChatRoom> {
+    if source_room_ids.is_empty() {
+        return Err(AppError::BadRequest(
+            "choose at least one channel to merge".into(),
+        ));
+    }
+    let mut sources: Vec<i64> = source_room_ids.to_vec();
+    sources.sort_unstable();
+    sources.dedup();
+    if sources.contains(&target_room_id) {
+        return Err(AppError::BadRequest(
+            "a channel cannot be merged into itself".into(),
+        ));
+    }
+
+    let mut tx = crate::db::begin_write(db).await?;
+    let target: Option<(String, Option<i64>, Option<String>)> =
+        sqlx::query_as("SELECT kind, project_id, name FROM chat_rooms WHERE id = ?1")
+            .bind(target_room_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let (target_kind, target_primary, target_name) = target.ok_or(AppError::NotFound)?;
+    if target_kind != "room" {
+        return Err(AppError::BadRequest(
+            "direct messages cannot be merged".into(),
+        ));
+    }
+    if target_name.as_deref() == Some("lobby") {
+        return Err(AppError::BadRequest(
+            "the lobby cannot be merged into".into(),
+        ));
+    }
+
+    let mut project_ids: Vec<i64> =
+        sqlx::query_scalar("SELECT project_id FROM chat_room_projects WHERE room_id = ?1")
+            .bind(target_room_id)
+            .fetch_all(&mut *tx)
+            .await?;
+    if let Some(primary) = target_primary {
+        project_ids.push(primary);
+    }
+
+    for source_id in &sources {
+        let source: Option<(String, Option<i64>)> =
+            sqlx::query_as("SELECT kind, project_id FROM chat_rooms WHERE id = ?1")
+                .bind(source_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let (source_kind, source_primary) = source.ok_or(AppError::NotFound)?;
+        if source_kind != "room" {
+            return Err(AppError::BadRequest(
+                "only shared channels can be merged".into(),
+            ));
+        }
+        let mut source_projects: Vec<i64> =
+            sqlx::query_scalar("SELECT project_id FROM chat_room_projects WHERE room_id = ?1")
+                .bind(source_id)
+                .fetch_all(&mut *tx)
+                .await?;
+        if let Some(primary) = source_primary {
+            source_projects.push(primary);
+        }
+        source_projects.sort_unstable();
+        source_projects.dedup();
+        if source_projects.is_empty() {
+            return Err(AppError::BadRequest(
+                "only project channels can be merged".into(),
+            ));
+        }
+        move_room_data_tx(&mut tx, *source_id, target_room_id).await?;
+        sqlx::query("DELETE FROM chat_rooms WHERE id = ?1")
+            .bind(source_id)
+            .execute(&mut *tx)
+            .await?;
+        project_ids.extend(source_projects);
+    }
+
+    project_ids.sort_unstable();
+    project_ids.dedup();
+    for project_id in &project_ids {
+        sqlx::query(
+            "INSERT OR IGNORE INTO chat_room_projects (room_id, project_id) VALUES (?1, ?2)",
+        )
+        .bind(target_room_id)
+        .bind(project_id)
+        .execute(&mut *tx)
+        .await?;
+    }
+    if target_primary.is_none() {
+        if let Some(first) = project_ids.first() {
+            sqlx::query("UPDATE chat_rooms SET project_id = ?1 WHERE id = ?2")
+                .bind(first)
+                .bind(target_room_id)
+                .execute(&mut *tx)
+                .await?;
+        }
+    }
+    if let Some(name) = name {
+        sqlx::query("UPDATE chat_rooms SET name = ?1 WHERE id = ?2")
+            .bind(name)
+            .bind(target_room_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| match e {
+                sqlx::Error::Database(dbe) if dbe.is_unique_violation() => {
+                    AppError::Conflict(format!("room `{name}` already exists"))
+                }
+                other => AppError::Db(other),
+            })?;
+    }
+    if let Some(description) = description {
+        sqlx::query("UPDATE chat_rooms SET description = ?1 WHERE id = ?2")
+            .bind(description)
+            .bind(target_room_id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    get_chat_room(db, target_room_id).await
 }
 
 /// Agents taking part in a project's channel: they have posted in it, or hold
@@ -8999,9 +9212,8 @@ pub async fn ensure_project_channel(db: &SqlitePool, project_id: i64) -> AppResu
 pub async fn project_channel_agents(
     db: &SqlitePool,
     room_id: i64,
-    project_id: i64,
 ) -> AppResult<Vec<String>> {
-    let people: HashSet<i64> = project_people(db, project_id)
+    let people: HashSet<i64> = room_people(db, room_id)
         .await?
         .into_iter()
         .map(|(id, _)| id)
@@ -9011,10 +9223,11 @@ pub async fn project_channel_agents(
           WHERE room_id = ?1 AND author_kind = 'agent' AND deleted_at IS NULL
          UNION
          SELECT DISTINCT lower(c.agent_name) FROM agent_claims c
-           JOIN issues i ON i.id = c.issue_id WHERE i.project_id = ?2",
+           JOIN issues i ON i.id = c.issue_id WHERE i.project_id IN (
+                SELECT project_id FROM chat_room_projects WHERE room_id = ?1
+                UNION SELECT project_id FROM chat_rooms WHERE id = ?1 AND project_id IS NOT NULL)",
     )
     .bind(room_id)
-    .bind(project_id)
     .fetch_all(db)
     .await?;
     let mut out = Vec::new();
@@ -9202,8 +9415,8 @@ pub async fn create_chat_pushes(
     // other shared room. DMs are limited to their members below.
     let users: Option<HashSet<i64>> = match (room.kind, room.project_id) {
         (ChatRoomKind::Dm, _) => None,
-        (ChatRoomKind::Room, Some(project_id)) => Some(
-            project_people(db, project_id)
+        (ChatRoomKind::Room, Some(_)) => Some(
+            room_people(db, room.id)
                 .await?
                 .into_iter()
                 .map(|(id, _)| id)
@@ -9407,10 +9620,13 @@ pub async fn list_chat_pushes(
             AND (r.kind = 'dm'
               OR (r.project_id IS NULL AND ?4 = (SELECT MIN(id) FROM users))
               OR EXISTS (
-                SELECT 1 FROM projects pr
-                 WHERE pr.id = r.project_id AND (pr.owner_id = ?4 OR EXISTS (
+                SELECT 1 FROM (
+                    SELECT project_id FROM chat_room_projects WHERE room_id = r.id
+                    UNION SELECT r.project_id
+                ) rp JOIN projects pr ON pr.id = rp.project_id
+                 WHERE pr.owner_id = ?4 OR EXISTS (
                     SELECT 1 FROM project_shares s
-                     WHERE s.project_id = pr.id AND s.user_id = ?4))))
+                     WHERE s.project_id = pr.id AND s.user_id = ?4)))
           ORDER BY p.id ASC LIMIT ?3",
     )
     .bind(member)
@@ -9518,7 +9734,7 @@ async fn chat_identity_counts_tx(
 /// same `dm_key`. Messages keep their ids, authors and displays; membership,
 /// read cursors, push subscriptions and pushes move to the destination room so
 /// the history stays reachable and no duplicate DM remains.
-async fn merge_dm_room_tx(
+async fn move_room_data_tx(
     tx: &mut sqlx::Transaction<'static, sqlx::Sqlite>,
     from_id: i64,
     into_id: i64,
@@ -9582,6 +9798,15 @@ async fn merge_dm_room_tx(
         .bind(from_id)
         .execute(&mut **tx)
         .await?;
+    Ok(())
+}
+
+async fn merge_dm_room_tx(
+    tx: &mut sqlx::Transaction<'static, sqlx::Sqlite>,
+    from_id: i64,
+    into_id: i64,
+) -> AppResult<()> {
+    move_room_data_tx(tx, from_id, into_id).await?;
     sqlx::query("DELETE FROM chat_rooms WHERE id = ?1")
         .bind(from_id)
         .execute(&mut **tx)
@@ -9839,10 +10064,16 @@ async fn require_channel_access_tx(
 ) -> AppResult<()> {
     let allowed: bool = sqlx::query_scalar(
         "SELECT NOT EXISTS (
-            SELECT 1 FROM chat_rooms r JOIN projects p ON p.id = r.project_id
-             WHERE r.id = ?1 AND p.owner_id IS NOT ?2
-               AND NOT EXISTS (SELECT 1 FROM project_shares s
-                                WHERE s.project_id = p.id AND s.user_id = ?2))",
+            SELECT 1 FROM chat_rooms r
+             WHERE r.id = ?1 AND r.project_id IS NOT NULL
+               AND NOT EXISTS (
+                 SELECT 1 FROM (
+                    SELECT project_id FROM chat_room_projects WHERE room_id = r.id
+                    UNION SELECT r.project_id
+                 ) rp JOIN projects p ON p.id = rp.project_id
+                  WHERE p.owner_id = ?2
+                     OR EXISTS (SELECT 1 FROM project_shares s
+                                 WHERE s.project_id = p.id AND s.user_id = ?2)))",
     )
     .bind(room_id)
     .bind(user_id)

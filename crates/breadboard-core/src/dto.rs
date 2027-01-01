@@ -597,6 +597,18 @@ pub struct NewChatRoom {
     pub description: Option<String>,
 }
 
+/// `POST /api/chat/rooms/{id}/merge`: fold other project channels
+/// into one shared channel. Messages, reads and push subscriptions move.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MergeChatRooms {
+    pub source_room_ids: Vec<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
 /// Room names are slugs: lowercase letters, digits, single hyphens.
 pub fn normalize_room_name(s: &str) -> Result<String, String> {
     let mut out = String::new();
