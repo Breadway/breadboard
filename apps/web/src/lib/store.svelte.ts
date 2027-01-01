@@ -201,7 +201,9 @@ class Store {
   /** Sign-in providers the server has credentials for. */
   githubLoginAllowed = $state(false);
   forgejoLoginAllowed = $state(false);
-  issues = $state<Issue[]>([]);
+  // Raw: thousands of issues do not need deep proxies, and reading their fields
+  // through Svelte's proxy made every filter pass and facet count expensive.
+  issues = $state.raw<Issue[]>([]);
   projects = $state<Project[]>([]);
   cycles = $state<Cycle[]>([]);
   epics = $state<EpicView[]>([]);
@@ -296,6 +298,12 @@ class Store {
   #chatRoomsApplied = 0;
   #everLive = false;
   #issuesGen = 0;
+  #issueIndex: {
+    issues: Issue[];
+    ids: Map<number, Issue>;
+    prIssueIds: Set<number>;
+    linkBlockedIds: Set<number>;
+  } | null = null;
   incompleteOffset = $state<number | null>(null);
   #deleting = new Set<string>();
   #retry: ReturnType<typeof setTimeout> | undefined;
@@ -406,16 +414,24 @@ class Store {
             .map((a) => [a.issue_id, a] as const),
         )
       : null;
-    const ids = new Map(this.issues.map((i) => [i.id, i] as const));
-    const prIssueIds = new Set<number>();
-    const blockedIds = new Set<number>();
-    for (const i of this.issues) {
-      for (const l of i.links) {
-        const t = ids.get(l.target_id);
-        if (t?.type === "pr") prIssueIds.add(i.id);
-        if (l.kind === "blocked-by" && t && t.status !== "done") blockedIds.add(i.id);
+    let index = this.#issueIndex;
+    if (!index || index.issues !== this.issues) {
+      const ids = new Map(this.issues.map((i) => [i.id, i] as const));
+      const prIssueIds = new Set<number>();
+      const linkBlockedIds = new Set<number>();
+      for (const i of this.issues) {
+        for (const l of i.links) {
+          const t = ids.get(l.target_id);
+          if (t?.type === "pr") prIssueIds.add(i.id);
+          if (l.kind === "blocked-by" && t && t.status !== "done") linkBlockedIds.add(i.id);
+        }
       }
+      index = { issues: this.issues, ids, prIssueIds, linkBlockedIds };
+      this.#issueIndex = index;
     }
+    const ids = index.ids;
+    const prIssueIds = index.prIssueIds;
+    const blockedIds = new Set(index.linkBlockedIds);
     for (const c of this.agents) if (c.state === "blocked") blockedIds.add(c.issue_id);
     return {
       blocked: f.blocked,
@@ -1338,7 +1354,11 @@ class Store {
   #upsert(issue: Issue) {
     const idx = this.issues.findIndex((i) => i.id === issue.id);
     if (idx === -1) this.issues = [...this.issues, issue];
-    else this.issues[idx] = issue;
+    else {
+      const next = this.issues.slice();
+      next[idx] = issue;
+      this.issues = next;
+    }
   }
 
   /** Coalesce a burst of chat events into one push check. */
@@ -1372,7 +1392,10 @@ class Store {
     const issue = this.issues.find((i) => i.key === key);
     if (!issue || issue.status === status) return;
     const prev = issue.status;
-    issue.status = status; // optimistic
+    const setStatus = (next: Status) => {
+      this.issues = this.issues.map((i) => (i.key === key ? { ...i, status: next } : i));
+    };
+    setStatus(status); // optimistic
     try {
       const updated = await api.patchIssue(key, { status });
       this.#upsert(updated);
@@ -1380,7 +1403,7 @@ class Store {
         this.info(`Moved ${key} to ${statusName(status)}`, () => void this.move(key, prev, { undoable: false }));
       }
     } catch (e) {
-      issue.status = prev; // revert
+      setStatus(prev); // revert
       this.flash(`Couldn't move ${key}: ${errMsg(e)}`);
     }
   }
