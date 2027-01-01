@@ -1645,6 +1645,34 @@ tool(
 );
 
 tool(
+  "chat_merge_rooms",
+  "Merge one or more project channels into a target room (instance owner only). History, reads " +
+    "and push subscriptions move to the target, future messages for those projects land there, " +
+    "and the source channels are removed. Pass an optional name to rename the target.",
+  {
+    target: z.string().describe("target room name or id"),
+    sources: z.array(z.string()).describe("project channel names or ids to merge into target"),
+    name: z.string().optional().describe("new name for the merged channel"),
+    description: z.string().optional().describe("optional new description, max 160 chars"),
+  },
+  ({ target, sources, name, description }) =>
+    run(async () => {
+      const rooms = await client.listChatRooms();
+      const idFor = (key: string) => rooms.find((r) => String(r.id) === key || r.name === key)?.id;
+      const targetId = idFor(target);
+      if (targetId == null) throw new Error(`no room ${target}`);
+      if (!Array.isArray(sources) || sources.length === 0) throw new Error("pass at least one source channel");
+      const sourceIds = sources.map((source: string) => {
+        const id = idFor(source);
+        if (id == null) throw new Error(`no room ${source}`);
+        if (id === targetId) throw new Error("cannot merge a channel into itself");
+        return id;
+      });
+      return client.mergeChatRooms(targetId, sourceIds, { name, description });
+    }),
+);
+
+tool(
   "suggest_agent_names",
   "Get the server's curated agent name list: this session's assigned name plus a few free " +
     "alternatives. Names are characters, not hosts: pass your pick to name_agent, then reuse it " +

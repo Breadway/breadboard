@@ -1630,11 +1630,13 @@ pub(crate) async fn require_chat_room_access(
     room: &breadboard_core::ChatRoom,
 ) -> AppResult<()> {
     // A project's channel belongs to the project's people, so the instance
-    // owner has no way in to a project that is not shared with them.
-    if let Some(project_id) = room.project_id {
-        return match access::role_for(&app.db, user.id, project_id).await? {
-            Some(_) => Ok(()),
-            None => Err(AppError::Forbidden),
+    // owner has no way in to a project that is not shared with them. A merged
+    // channel belongs to the people of every project it serves.
+    if room.project_id.is_some() || !room.project_ids.is_empty() {
+        return if store::room_allows_user(&app.db, room.id, user.id).await? {
+            Ok(())
+        } else {
+            Err(AppError::Forbidden)
         };
     }
     if auth::is_instance_owner(app, user.id).await? {
@@ -1826,7 +1828,7 @@ pub async fn list_chat_rooms(
             .map(|name| agent_key(&name))
             .collect();
         rooms.retain(|room| {
-            if room.project_id.is_some() {
+            if room.project_id.is_some() || !room.project_ids.is_empty() {
                 return true;
             }
             room.kind == breadboard_core::ChatRoomKind::Dm
@@ -1839,13 +1841,10 @@ pub async fn list_chat_rooms(
     }
     let mut visible = Vec::with_capacity(rooms.len());
     for room in rooms {
-        if let Some(project_id) = room.project_id {
-            if access::role_for(&app.db, user.id, project_id)
-                .await?
-                .is_none()
-            {
-                continue;
-            }
+        if (room.project_id.is_some() || !room.project_ids.is_empty())
+            && !store::room_allows_user(&app.db, room.id, user.id).await?
+        {
+            continue;
         }
         visible.push(room);
     }
@@ -1878,6 +1877,67 @@ pub async fn create_chat_room(
     Ok((StatusCode::CREATED, Json(room)))
 }
 
+/// Fold other project channels into this shared room: move their messages,
+/// reads and push subscriptions, relink their projects, and delete the source
+/// rooms. Instance-owner only, like creating and deleting shared rooms.
+pub async fn merge_chat_rooms(
+    State(app): State<AppState>,
+    user: AuthUser,
+    Path(id): Path<i64>,
+    Json(body): Json<breadboard_core::dto::MergeChatRooms>,
+) -> AppResult<Json<breadboard_core::ChatRoom>> {
+    if !auth::is_instance_owner(&app, user.0.id).await? {
+        return Err(AppError::Forbidden);
+    }
+    let name = match body
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+    {
+        Some(raw) => Some(
+            breadboard_core::dto::normalize_room_name(raw)
+                .map_err(crate::error::AppError::BadRequest)?,
+        ),
+        None => None,
+    };
+    let description = body
+        .description
+        .as_deref()
+        .map(str::trim)
+        .filter(|d| !d.is_empty());
+    if let Some(d) = description {
+        if d.chars().count() > 160 {
+            return Err(crate::error::AppError::bad_request(
+                "description must be 160 characters or fewer",
+            ));
+        }
+    }
+    let room = store::merge_project_channels(
+        &app.db,
+        id,
+        &body.source_room_ids,
+        name.as_deref(),
+        description,
+    )
+    .await?;
+    let mut affected = std::collections::BTreeSet::new();
+    for project_id in store::room_project_ids(&app.db, room.id).await? {
+        for (user_id, _) in store::project_people(&app.db, project_id).await? {
+            affected.insert(user_id);
+        }
+    }
+    if !affected.is_empty() {
+        app.bus.publish_to(
+            BoardEvent::AccessChanged {
+                project_id: room.project_id.unwrap_or_default(),
+            },
+            affected.into_iter().collect(),
+        );
+    }
+    Ok(Json(room))
+}
+
 #[derive(serde::Serialize)]
 pub struct ChatMention {
     pub name: String,
@@ -1900,14 +1960,14 @@ pub async fn list_chat_mentions(
     if let Some(id) = q.room {
         let room = store::get_chat_room(&app.db, id).await?;
         require_chat_room_access(&app, &user.0, &room).await?;
-        if let Some(project_id) = room.project_id {
+        if room.project_id.is_some() || !room.project_ids.is_empty() {
             let mut agents: std::collections::BTreeSet<String> =
-                store::project_channel_agents(&app.db, room.id, project_id)
+                store::project_channel_agents(&app.db, room.id)
                     .await?
                     .into_iter()
                     .collect();
             agents.extend(store::owned_agent_names(&app.db, user.0.id).await?);
-            let people = store::project_people(&app.db, project_id).await?;
+            let people = store::room_people(&app.db, room.id).await?;
             return Ok(Json(mention_list(
                 agents.into_iter().collect(),
                 people.into_iter().map(|(_, login)| login).collect(),
