@@ -52,6 +52,15 @@
     }
   }
 
+  // Freeze the board behind the filter dialog so picking values only updates
+  // the dialog instead of re-rendering every card on the board.
+  $effect(() => {
+    store.filtersOpen = open;
+    return () => {
+      if (open) store.filtersOpen = false;
+    };
+  });
+
   // Claim Escape before App's global handler closes something underneath.
   $effect(() => {
     if (!open) return;

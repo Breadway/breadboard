@@ -261,6 +261,7 @@ class Store {
    *  room and scroll to this message (when present). */
   chatFocus = $state<{ room: number; message: number | null } | null>(null);
   paletteOpen = $state(false);
+  filtersOpen = $state(false);
   paletteStatus = $state<Status | null>(null);
   /** Every facet is multi-select; facets combine with AND, values within a
    *  facet with OR. */
